@@ -3013,16 +3013,18 @@ client_path_starts_standby(const mqvpn_client_t *c, const path_entry_t *p)
 
 /* PR4 — Call xqc_conn_create_path() and classify per spec §6.6.
  * On OK, *out_path_id receives the new xqc-side path_id; on fail it is 0.
+ * *out_ret (may be NULL) receives xquic's return code.
  * The caller passes the classification + path_id into path_on_event()'s
  * ctx (ACTIVATE_REQUESTED / RETRY_TIMER / MANUAL_REACTIVATE). */
 static activate_result_t
 activate_via_xquic_classify(mqvpn_client_t *c, const path_entry_t *p,
-                            uint64_t *out_path_id)
+                            uint64_t *out_path_id, xqc_int_t *out_ret)
 {
     int path_status = client_path_starts_standby(c, p) ? 1 : 0;
     *out_path_id = 0;
     xqc_int_t ret =
         xqc_conn_create_path(c->engine, &c->conn->cid, out_path_id, path_status);
+    if (out_ret) *out_ret = ret;
     if (ret == 0) return ACTIVATE_OK;
     if (mqvpn_path_error_is_create_budget_exhausted((int)ret))
         return ACTIVATE_PERMANENT_FAIL;
@@ -3114,14 +3116,24 @@ client_apply_path_assignments(mqvpn_client_t *c, path_entry_t *p, activate_resul
  * mutation happens inside path_on_event(ACTIVATE_REQUESTED) per spec §6.6.
  * Backup paths, and every secondary under backup_fec (whose scheduler then
  * routes only FEC repair symbols to it), are created STANDBY: see
- * client_path_starts_standby(). */
-static void
+ * client_path_starts_standby().
+ *
+ * Returns 0 when xquic has no path ID for it yet (-XQC_EMP_NO_AVAIL_PATH_ID):
+ * the slot stays PENDING, spends no retry, and the next
+ * ready_to_create_path_notify activates it (xquic fires one as soon as a
+ * path ID becomes available). Returns 1 otherwise. */
+static int
 client_activate_path(mqvpn_client_t *c, path_entry_t *p, int idx)
 {
-    if (p->xquic_path_live) return;
+    if (p->xquic_path_live) return 1;
 
     uint64_t new_id = 0;
-    activate_result_t r = activate_via_xquic_classify(c, p, &new_id);
+    xqc_int_t ret = 0;
+    activate_result_t r = activate_via_xquic_classify(c, p, &new_id, &ret);
+    if (ret == -XQC_EMP_NO_AVAIL_PATH_ID && p->state == PATH_LC_PENDING) {
+        LOG_I(c, "path[%d] activate: no path ID available yet, waiting", idx);
+        return 0;
+    }
     LOG_I(c, "path[%d] activate: result=%s id=%llu", idx,
           r == ACTIVATE_OK               ? "OK"
           : r == ACTIVATE_PERMANENT_FAIL ? "PERMANENT"
@@ -3156,6 +3168,7 @@ client_activate_path(mqvpn_client_t *c, path_entry_t *p, int idx)
     path_on_event(c, p, PATH_EVENT_ACTIVATE_REQUESTED, &ctx);
 
     client_apply_path_assignments(c, p, r, new_id);
+    return 1;
 }
 
 /* Activate every path currently in PATH_LC_PENDING.
@@ -3163,14 +3176,19 @@ client_activate_path(mqvpn_client_t *c, path_entry_t *p, int idx)
  * PR3 translator: the legacy predicate (xquic_path_live=0 && transport_attached=1)
  * is now expressed by the PENDING lifecycle state. CREATE_WAIT slots (also
  * have xquic_path_live=0) are correctly skipped — they wait for their retry
- * timer in tick(), not for re-activation here. */
+ * timer in tick(), not for re-activation here.
+ *
+ * Stops at the first slot xquic has no path ID for: the client's connection
+ * IDs for each further path ID are acknowledged one at a time after the
+ * handshake, so the later slots would fail the same way (each sending a
+ * PATHS_BLOCKED) and wait 5 s for their retry timer (mp0rta/mqvpn#517). */
 static void
 activate_pending_paths(mqvpn_client_t *c)
 {
     for (int i = 0; i < c->n_paths; i++) {
         path_entry_t *p = &c->paths[i];
         if (p->state != PATH_LC_PENDING) continue;
-        client_activate_path(c, p, i);
+        if (!client_activate_path(c, p, i)) return;
     }
 }
 
@@ -4101,11 +4119,12 @@ mqvpn_client_disconnect(mqvpn_client_t *c)
  *
  * @invariant post-activate: s ∈ {
  *     VALIDATING, ACTIVE, STANDBY,    // sync success (xqc path live)
+ *     PENDING,                         // no path ID yet: deferred (OK)
  *     CREATE_WAIT,                     // sync transient failure
  *     CLOSED_RECOVERABLE               // sync permanent failure (budget/OOM)
  * }
  * activate_pending_paths -> client_activate_path always lands the slot in
- * one of these 5 states. The other 4 (PENDING, DEGRADED, CLOSED_DROPPED,
+ * one of these 6 states. The other 3 (DEGRADED, CLOSED_DROPPED,
  * CLOSED_FREE) only occur if an upstream invariant is violated — fail
  * loud in debug/ASAN builds, fall back to OK in release so a freshly-
  * added handle still reports "stored, will activate later" semantics
@@ -4120,10 +4139,10 @@ add_path_outcome_from_state(path_lifecycle_t s)
     switch (s) {
     case PATH_LC_VALIDATING:
     case PATH_LC_ACTIVE:
-    case PATH_LC_STANDBY: return MQVPN_ADD_PATH_OK;
+    case PATH_LC_STANDBY:
+    case PATH_LC_PENDING: return MQVPN_ADD_PATH_OK;
     case PATH_LC_CREATE_WAIT: return MQVPN_ADD_PATH_TRANSIENT_FAIL;
     case PATH_LC_CLOSED_RECOVERABLE: return MQVPN_ADD_PATH_PERMANENT_FAIL;
-    case PATH_LC_PENDING:
     case PATH_LC_DEGRADED:
     case PATH_LC_CLOSED_DROPPED:
     case PATH_LC_CLOSED_FREE:
@@ -4440,7 +4459,7 @@ mqvpn_client_reactivate_path(mqvpn_client_t *c, mqvpn_path_handle_t handle)
           path_lifecycle_name(p->state));
 
     uint64_t new_id = 0;
-    activate_result_t r = activate_via_xquic_classify(c, p, &new_id);
+    activate_result_t r = activate_via_xquic_classify(c, p, &new_id, NULL);
     path_event_ctx_t ctx = {
         .result = r,
         .new_xqc_path_id = new_id,
@@ -4981,7 +5000,7 @@ tick_drive_retry_timer(mqvpn_client_t *c, path_entry_t *p, int idx, uint64_t now
     if (p->recreate_after_us == 0 || now < p->recreate_after_us) return;
 
     uint64_t new_id = 0;
-    activate_result_t r = activate_via_xquic_classify(c, p, &new_id);
+    activate_result_t r = activate_via_xquic_classify(c, p, &new_id, NULL);
     LOG_I(c, "path[%d] retry: result=%s retries=%d/%d", idx,
           r == ACTIVATE_OK               ? "OK"
           : r == ACTIVATE_PERMANENT_FAIL ? "PERMANENT"

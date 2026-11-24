@@ -3575,27 +3575,33 @@ TEST(client_reconnect_clears_backpressure)
  * network that comes back takes a new path ID. The status has room for
  * MQVPN_MAX_PATHS paths, so the paths still open come first. */
 
+#define STATUS_CHURN_MAX_PATHS 4
+
 typedef struct {
     int svr_fd;
     void *svr_tctx;
     mqvpn_server_t *svr;
     mqvpn_client_t *cli;
-    int cli_fd[2];
-    void *cli_tctx[2];
-    mqvpn_path_handle_t ph[2];
+    int cli_fd[STATUS_CHURN_MAX_PATHS];
+    void *cli_tctx[STATUS_CHURN_MAX_PATHS];
+    mqvpn_path_handle_t ph[STATUS_CHURN_MAX_PATHS];
 } status_churn_t;
 
 static void
 status_churn_pump(status_churn_t *f, int ms)
 {
     for (int elapsed = 0; elapsed < ms;) {
-        drain_and_tick2(f->svr, f->svr_tctx, f->cli, f->cli_tctx, f->ph);
-        struct pollfd pfds[3] = {
-            {.fd = f->svr_fd, .events = POLLIN},
-            {.fd = f->cli_fd[0], .events = POLLIN},
-            {.fd = f->cli_fd[1], .events = POLLIN},
-        };
-        int w = poll(pfds, 3, 10);
+        mqvpn_bind_posix_server_drain(f->svr_tctx, f->svr, 64);
+        for (int k = 0; k < STATUS_CHURN_MAX_PATHS; k++)
+            if (f->cli_tctx[k])
+                mqvpn_bind_posix_path_drain(f->cli_tctx[k], f->cli, f->ph[k], 64);
+        mqvpn_server_tick(f->svr);
+        mqvpn_client_tick(f->cli);
+        struct pollfd pfds[1 + STATUS_CHURN_MAX_PATHS] = {
+            {.fd = f->svr_fd, .events = POLLIN}};
+        for (int k = 0; k < STATUS_CHURN_MAX_PATHS; k++)
+            pfds[1 + k] = (struct pollfd){.fd = f->cli_fd[k], .events = POLLIN};
+        int w = poll(pfds, 1 + STATUS_CHURN_MAX_PATHS, 10);
         elapsed += (w == 0) ? 10 : 1;
     }
 }
@@ -3644,66 +3650,88 @@ status_churn_open_path(status_churn_t *f, int k)
     f->cli_tctx[k] = tctx;
 }
 
-TEST(server_status_lists_live_paths_after_path_churn)
+/* Server and client on loopback, the client with npaths paths, connected
+ * with the tunnel up. max_path_id 0 keeps the default path ID limit. */
+static void
+status_churn_start(status_churn_t *f, int npaths, uint64_t max_path_id)
 {
-    status_churn_t f;
     reset_mocks();
     g_cli_tunnel_ready_called = 0;
-    memset(&f, 0, sizeof(f));
-    f.cli_fd[0] = f.cli_fd[1] = -1;
+    memset(f, 0, sizeof(*f));
+    for (int k = 0; k < STATUS_CHURN_MAX_PATHS; k++)
+        f->cli_fd[k] = -1;
 
-    f.svr_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
-    ASSERT_NE(f.svr_fd, -1);
+    f->svr_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    ASSERT_NE(f->svr_fd, -1);
     struct sockaddr_in svr_addr;
     memset(&svr_addr, 0, sizeof(svr_addr));
     svr_addr.sin_family = AF_INET;
     svr_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    ASSERT_EQ(bind(f.svr_fd, (struct sockaddr *)&svr_addr, sizeof(svr_addr)), 0);
+    ASSERT_EQ(bind(f->svr_fd, (struct sockaddr *)&svr_addr, sizeof(svr_addr)), 0);
     socklen_t alen = sizeof(svr_addr);
-    getsockname(f.svr_fd, (struct sockaddr *)&svr_addr, &alen);
+    getsockname(f->svr_fd, (struct sockaddr *)&svr_addr, &alen);
 
-    /* 16 path IDs up front on both ends, so no re-creation below waits for
-     * a MAX_PATH_ID grant. */
     mqvpn_config_t *svr_cfg = make_server_config();
     mqvpn_config_set_multipath(svr_cfg, 1);
-    ASSERT_EQ(mqvpn_config_set_init_max_path_id(svr_cfg, 16), MQVPN_OK);
+    if (max_path_id)
+        ASSERT_EQ(mqvpn_config_set_init_max_path_id(svr_cfg, max_path_id), MQVPN_OK);
     mqvpn_server_callbacks_t svr_cbs = MQVPN_SERVER_CALLBACKS_INIT;
     svr_cbs.tun_output = mock_tun_output;
     svr_cbs.tunnel_config_ready = mock_tunnel_config_ready;
-    f.svr = mqvpn_server_new(svr_cfg, &svr_cbs, NULL);
-    ASSERT_NOT_NULL(f.svr);
+    f->svr = mqvpn_server_new(svr_cfg, &svr_cbs, NULL);
+    ASSERT_NOT_NULL(f->svr);
     mqvpn_config_free(svr_cfg);
     mqvpn_bind_posix_opts_t svr_bopts = {0};
     svr_bopts.struct_size = sizeof(svr_bopts);
     svr_bopts.socket_buf_bytes = -1;
-    ASSERT_EQ(mqvpn_bind_posix_server_new(f.svr_fd, &svr_bopts, &f.svr_tctx), MQVPN_OK);
-    ASSERT_EQ(mqvpn_server_set_transport(f.svr, mqvpn_bind_posix_server_ops(), f.svr_tctx,
-                                         (struct sockaddr *)&svr_addr, sizeof(svr_addr)),
+    ASSERT_EQ(mqvpn_bind_posix_server_new(f->svr_fd, &svr_bopts, &f->svr_tctx), MQVPN_OK);
+    ASSERT_EQ(mqvpn_server_set_transport(f->svr, mqvpn_bind_posix_server_ops(),
+                                         f->svr_tctx, (struct sockaddr *)&svr_addr,
+                                         sizeof(svr_addr)),
               MQVPN_OK);
-    ASSERT_EQ(mqvpn_server_start(f.svr), MQVPN_OK);
+    ASSERT_EQ(mqvpn_server_start(f->svr), MQVPN_OK);
 
     mqvpn_config_t *cli_cfg = mqvpn_config_new();
     mqvpn_config_set_server(cli_cfg, "127.0.0.1", ntohs(svr_addr.sin_port));
     mqvpn_config_set_insecure(cli_cfg, 1);
     mqvpn_config_set_multipath(cli_cfg, 1);
-    ASSERT_EQ(mqvpn_config_set_init_max_path_id(cli_cfg, 16), MQVPN_OK);
+    if (max_path_id)
+        ASSERT_EQ(mqvpn_config_set_init_max_path_id(cli_cfg, max_path_id), MQVPN_OK);
     mqvpn_config_set_log_level(cli_cfg, MQVPN_LOG_ERROR);
     mqvpn_client_callbacks_t cli_cbs = MQVPN_CLIENT_CALLBACKS_INIT;
     cli_cbs.tun_output = mock_cli_tun_output;
     cli_cbs.tunnel_config_ready = mock_cli_tunnel_ready;
-    f.cli = mqvpn_client_new(cli_cfg, &cli_cbs, NULL);
-    ASSERT_NOT_NULL(f.cli);
+    f->cli = mqvpn_client_new(cli_cfg, &cli_cbs, NULL);
+    ASSERT_NOT_NULL(f->cli);
     mqvpn_config_free(cli_cfg);
 
-    status_churn_open_path(&f, 0);
-    status_churn_open_path(&f, 1);
-    mqvpn_client_set_server_addr(f.cli, (struct sockaddr *)&svr_addr, sizeof(svr_addr));
-    ASSERT_EQ(mqvpn_client_connect(f.cli), MQVPN_OK);
+    for (int k = 0; k < npaths; k++)
+        status_churn_open_path(f, k);
+    mqvpn_client_set_server_addr(f->cli, (struct sockaddr *)&svr_addr, sizeof(svr_addr));
+    ASSERT_EQ(mqvpn_client_connect(f->cli), MQVPN_OK);
     for (int elapsed = 0; elapsed < 15000 && g_cli_tunnel_ready_called == 0;
          elapsed += 20)
-        status_churn_pump(&f, 20);
+        status_churn_pump(f, 20);
     ASSERT_EQ(g_cli_tunnel_ready_called, 1);
-    mqvpn_client_set_tun_active(f.cli, 1, -1);
+    mqvpn_client_set_tun_active(f->cli, 1, -1);
+}
+
+static void
+status_churn_stop(status_churn_t *f)
+{
+    mqvpn_client_destroy(f->cli);
+    mqvpn_server_destroy(f->svr);
+    close(f->svr_fd);
+    for (int k = 0; k < STATUS_CHURN_MAX_PATHS; k++)
+        if (f->cli_fd[k] >= 0) close(f->cli_fd[k]);
+}
+
+TEST(server_status_lists_live_paths_after_path_churn)
+{
+    status_churn_t f;
+    /* 16 path IDs up front on both ends, so no re-creation below waits for
+     * a MAX_PATH_ID grant. */
+    status_churn_start(&f, 2, 16);
     ASSERT_EQ(status_churn_pump_until_active(&f, 2, 15000), 1);
 
     /* Eight times, the second path's network goes away and comes back. */
@@ -3732,11 +3760,20 @@ TEST(server_status_lists_live_paths_after_path_churn)
     }
     ASSERT_EQ(active, 2);
 
-    mqvpn_client_destroy(f.cli);
-    mqvpn_server_destroy(f.svr);
-    close(f.svr_fd);
-    for (int k = 0; k < 2; k++)
-        if (f.cli_fd[k] >= 0) close(f.cli_fd[k]);
+    status_churn_stop(&f);
+}
+
+/* mp0rta/mqvpn#517: with 3 or more paths, the paths after the second came
+ * up only at their 5 s retry. The first ready_to_create_path notify
+ * activated every PENDING slot while xquic had a path ID for the first one
+ * only, so the others went to CREATE_WAIT. With the default path ID limit,
+ * all four are ACTIVE well before the retry. */
+TEST(client_four_paths_active_without_retry_wait)
+{
+    status_churn_t f;
+    status_churn_start(&f, 4, 0);
+    ASSERT_EQ(status_churn_pump_until_active(&f, 4, 3000), 1);
+    status_churn_stop(&f);
 }
 
 TEST(server_max_clients_config)
@@ -3863,6 +3900,7 @@ main(void)
     run_client_reconnect_clears_backpressure();
 
     run_server_status_lists_live_paths_after_path_churn();
+    run_client_four_paths_active_without_retry_wait();
 
     /* max_clients config boundary */
     run_server_max_clients_config();
