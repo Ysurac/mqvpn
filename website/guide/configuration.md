@@ -209,7 +209,7 @@ sudo mqvpn --config /etc/mqvpn/server.json
 | `NoRoutes` | Skip all automatic route setup and manage routes yourself (client only; CLI `--no-routes`). Equivalent to `ManageRoutes = false`. | `false` |
 | `RouteViaServer` | Route all traffic through the server's tunnel address instead of the tunnel interface: installs the catch-all routes `0.0.0.0/1` and `128.0.0.0/1` via the server's tunnel IP (client only; CLI `--route-via-server`). The host's own default route is left untouched. | `false` |
 | `MTU` | TUN MTU (1280–9000). Client: cap — if the negotiated MTU is lower, the negotiated value is used. Server: sets the TUN MTU directly. | auto (client ~1382 negotiated, server 1382) |
-| `PathMTU` | Largest IP packet the network between client and server carries without fragmenting (1280–9000). mqvpn sizes its QUIC packets to fit, assuming an IPv6 header so the value is safe for IPv4 too. Set the same value on both ends. See [Using a larger tunnel MTU](#using-a-larger-tunnel-mtu). | `0` (1400-byte packets) |
+| `PathMTU` | Largest IP packet the network between client and server carries without fragmenting (1280–9000). mqvpn sizes its QUIC packets to fit, assuming an IPv6 header so the value is safe for IPv4 too. Each end tells the other a value below 1500, so a client's smaller value also limits what the server sends it. See [Using a larger tunnel MTU](#using-a-larger-tunnel-mtu). | `0` (1400-byte packets) |
 | `PMTUD` | Discover the path MTU instead of trusting a fixed size. Packets start small and grow while larger probes get through; `PathMTU`, when set, is the upper limit. Both ends must enable it. See [Discovering the path MTU](#discovering-the-path-mtu). | `false` |
 
 Give `Subnet` and `Subnet6` as network addresses (`10.0.0.0/24`, `2001:db8:1::/112`). An address that is not the start of its network is used as given, not rounded down: the server takes the next address and clients the ones after it, so the whole pool is shifted. For IPv6, a shifted pool that no longer fits in the prefix is refused at startup; for IPv4 the pool is cut short at the prefix's last host (with a warning), so fewer client addresses are available.
@@ -431,7 +431,12 @@ the cap is hit, both differ.
 | Binding resource | RAM — worst case `TcpMaxFlows` × 0.75 MiB (≈ 192 MiB at the default 256, ≈ 3.0 GiB at 4096) | the **fd budget** — `TcpMaxGlobalFlows` is checked first, but size the RAM too: worst case `TcpMaxGlobalFlows` × 32 KiB (≈ 128 MiB at 4096) once every admitted flow has paused once in each direction |
 | Clamped | to **half** the lwIP TCP pcb pool (below) | not clamped (no lwIP involved) |
 
-On both sides, a flow whose receiver has stopped reading (a slow LAN device on the client, a slow target on the server) also holds data inside the QUIC stack: at most 256 KiB of unread data plus that stream's QUIC receive window (sized to the flow's throughput, up to 16 MiB). Past that, QUIC flow control stops the sender, so memory stays bounded.
+**When a receiver stops reading:** if the application on the client side, or the
+destination on the server side, stops reading a TCP connection, mqvpn stops the sender.
+Until then the receiving side can hold up to about 16 MiB of unread data for that
+connection, on top of the figures in the table. Worst case, if every connection stalls
+this way: the number of connections × 16 MiB. A client with
+[`RecvRateLimit`](#advanced) holds about 16 MiB in total plus 68 KiB per connection instead.
 
 **Client-side clamp:** the honored value is capped at half the lwIP TCP pcb pool —
 `4096` on desktop/router builds (Linux, Windows, macOS), `256` on Android, `64`
@@ -452,7 +457,7 @@ In JSON, the section is a `"hybrid"` object with snake_case keys (`enabled`, `tc
 
 | Key | Description | Default |
 |-----|-------------|---------|
-| `RecvRateLimit` | Conn-level receive-rate cap in bytes/sec; bounds the aggregate QUIC receive window to `rate x RTT`. Client-side only — the server ignores it (a server-side cap would throttle client upload). Maximum `10000000000` (10 GB/s); larger values are rejected with a warning and the key falls back to `0`. Leave `0` unless memory-constrained (mobile clients set this internally) | `0` (off) |
+| `RecvRateLimit` | Limits how much received data the client keeps in memory, given as a rate in bytes/sec. It is meant for memory-constrained devices (mobile clients set it internally); leave `0` otherwise. It affects only TCP connections carried in [hybrid mode](./hybrid-mode); other tunnel traffic is not slowed. Each of those TCP connections gets roughly a quarter of this rate, so a single download is slower than the rate, while several together can use all of it. In return, up to three connections whose application stops reading do not block the others. With more, every TCP connection in hybrid mode can stall until the stalled ones are closed or time out (`TcpIdleTimeoutSec`). Client-side only — the server ignores it (a server-side cap would throttle client upload). Maximum `10000000000` (10 GB/s); larger values are rejected with a warning and the key falls back to `0` | `0` (off) |
 | `UdpGso` | Batches UDP sends with kernel GSO for lower CPU use at high throughput. Automatically falls back to regular batched sends on kernels without support (< 4.18). Linux and Android only; no effect elsewhere. Set to `false` to restore the previous per-packet send path | `true` |
 | `UdpGro` | Lets the kernel hand over received packets in batches, lowering CPU use at high throughput. Automatically falls back to one-at-a-time receives on kernels without support (< 5.0). Linux only; no effect elsewhere. Set to `false` to restore the previous receive path | `true` |
 | `TunOffload` | Lets the kernel hand large batches of traffic to the tunnel interface in one read; mqvpn splits them, lowering CPU use at high throughput. Automatically falls back to one packet per read when the kernel does not support it. Linux only; no effect elsewhere. Set to `false` to restore the previous tunnel interface | `true` |
@@ -531,6 +536,8 @@ PathMTU                    1500 bytes
 ```
 
 A packet at the upper limit never carries an ACK frame. Below it, mqvpn also leaves 16 bytes of room for one, so `PathMTU = 1492` gives 1412-byte packets and a TUN MTU of 1394. The QUIC library caps packets at 1436 bytes, so values above 1500 give the same result. If `PathMTU` is larger than what the network really carries, full-size packets get fragmented or dropped, so only set it when you know the path.
+
+A value below 1500 is also sent to the other end as the largest packet this end receives, and the other end keeps its packets within it. One server with `PathMTU = 1500` can then serve clients on smaller paths: each client sets its own `PathMTU`, and gets packets sized for it.
 
 When an explicit `MTU` exceeds the available inner packet size, the client warns and limits it. The server also warns, but keeps the configured TUN MTU; oversized tunnel packets may be dropped.
 
@@ -666,7 +673,7 @@ All commands return a JSON response with an `"ok"` field. Each connection handle
 
 ## systemd
 
-If you installed via the deb package or install.sh, the systemd units are already in place. For source builds, install manually:
+If you installed the debs or used install.sh, the systemd units are already in place: the `mqvpn` deb has the client unit, and the `mqvpn-server` deb has the server unit. For source builds, install manually:
 
 ```bash
 sudo cmake --install build --prefix /usr/local
@@ -674,7 +681,18 @@ sudo cmake --install build --prefix /usr/local
 
 ### Server
 
-If you used install.sh, `/etc/mqvpn/server.conf` is already generated. To configure manually, copy the example:
+If the `mqvpn-server` deb reported that setup failed, it created no `server.conf` and did not start the server. Fix the error that the install showed, then run `sudo dpkg-reconfigure mqvpn-server`. It uses the answers from the install, such as the port, but it does not keep settings that you gave as environment variables: give them again, for example `sudo env MQVPN_SUBNET=10.8.0.0/24 dpkg-reconfigure mqvpn-server`. If it reports no error, run `sudo systemctl enable --now mqvpn-server`, or `sudo systemctl start mqvpn-server` if the server must not start at boot.
+
+If you installed the `mqvpn-server` deb or used install.sh, `/etc/mqvpn/server.conf` is already generated and contains the auth key that your clients use. Do not replace it with the example: edit it, then restart the server so that the changes take effect:
+
+```bash
+sudo vi /etc/mqvpn/server.conf
+sudo systemctl restart mqvpn-server
+```
+
+If the server does not start at boot (for example, you turned off autostart during the install), run `sudo systemctl enable mqvpn-server`.
+
+If there is no `server.conf` (for example, after a source build), copy the example:
 
 ```bash
 sudo cp /etc/mqvpn/server.conf.example /etc/mqvpn/server.conf

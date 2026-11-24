@@ -5,7 +5,7 @@
  * libmqvpn — Multipath QUIC VPN library
  *
  * Public API header (single file).
- * Version: 0.19.2 (callback ABI version 3)
+ * Version: 0.20.0 (callback ABI version 3)
  *
  * Thread safety: All functions must be called from a single thread
  * (the "tick thread"). Debug builds assert this (ASSERT_TICK_THREAD inside the library).
@@ -38,8 +38,8 @@ extern "C" {
 /* ─── Version ─── */
 
 #define MQVPN_VERSION_MAJOR 0
-#define MQVPN_VERSION_MINOR 19
-#define MQVPN_VERSION_PATCH 2
+#define MQVPN_VERSION_MINOR 20
+#define MQVPN_VERSION_PATCH 0
 
 /* ─── ABI ─── */
 
@@ -930,9 +930,13 @@ MQVPN_API int mqvpn_config_set_hybrid_egress_acl(mqvpn_config_t *cfg, const char
                                                  int n_deny);
 
 /* Conn-level receive-rate cap in bytes/sec (0 = library default, no cap).
- * Bounds the aggregate QUIC transport receive window to rate x srtt.
- * CLIENT-ONLY: the server connection-settings path ignores it — a
- * server-side cap would throttle every client's uplink.
+ * Sizes the aggregate QUIC transport receive window from rate x srtt.
+ * The window starts at rate x 60 ms (at least 63000 bytes), follows the
+ * largest measured srtt (across paths) upward, is capped at 16 MiB and never shrinks.
+ * Each hybrid TCP-lane flow is also limited to about a quarter of this rate, so one
+ * stalled flow holds at most a quarter of the window. CLIENT-ONLY: the server
+ * connection-settings path ignores it — a server-side cap would throttle every client's
+ * uplink.
  *
  * Values above MQVPN_RECV_RATE_LIMIT_MAX are rejected
  * (MQVPN_ERR_INVALID_ARG): the transport computes the window as
@@ -1267,7 +1271,12 @@ MQVPN_API int mqvpn_client_set_tun_active(mqvpn_client_t *client, int active, in
  * a consumer that ticks on a coarse timer adds up to one tick period of
  * latency to every packet accepted here. (Before the deferred flush every
  * call flushed synchronously, so this obligation is new as of UdpGso
- * batching — same contract as mqvpn_server_on_egress_fd_ready.) */
+ * batching — same contract as mqvpn_server_on_egress_fd_ready.)
+ *
+ * MQVPN_ERR_AGAIN is backpressure: the packet is dropped, not queued, and
+ * the client keeps refusing packets with MQVPN_ERR_AGAIN until it can send
+ * again. Stop reading the TUN until mqvpn_client_get_interest() reports
+ * tun_readable; ready_for_tun (when set) is only a hint that it changed. */
 MQVPN_API int mqvpn_client_on_tun_packet(mqvpn_client_t *client, const uint8_t *pkt,
                                          size_t len);
 

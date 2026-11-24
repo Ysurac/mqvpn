@@ -480,7 +480,7 @@ svr_tcp_egress_respond(xqc_h3_request_t *h3_request, int status, uint8_t fin)
 /* Read and drop whatever request body xquic holds for a stream no flow
  * will ever relay (rejected at request time, or its connect failed).
  * Left unread, the body would sit in xquic until the stream closes: up to
- * MQVPN_H3_RECV_BODY_HIGH_WATER in the h3 buffer, then the rest held in
+ * MQVPN_STREAM_BODY_BUF_BYTES in the h3 buffer, then the rest held in
  * the QUIC stream with the client stalled on flow control. Draining keeps
  * the memory flat and lets the client finish; the bytes are discarded.
  * Never runs the engine. */
@@ -582,8 +582,8 @@ typedef struct svr_tcp_egress_flow_s {
      *
      * Once ACTIVE, a downlink pause (egress socket full) stops reading
      * recv_body, and that is what pushes back on the client: when
-     * MQVPN_H3_RECV_BODY_HIGH_WATER of body sits unread in xquic's h3
-     * buffer (recv_body_buf_high_water, set in mqvpn_server.c), xquic stops
+     * MQVPN_STREAM_BODY_BUF_BYTES of body sits unread in xquic's h3
+     * buffer (max_body_buf_per_stream, set in mqvpn_conn_settings.c), xquic stops
      * reading the QUIC stream, returns no more flow-control credit, and the
      * client stalls instead of server memory growing for as long as the
      * pause lasts. The resume path (writable -> flush_downlink_retry ->
@@ -1188,7 +1188,11 @@ svr_tcp_egress_try_uplink_fin(mqvpn_server_t *server, svr_tcp_egress_flow_t *ef)
  * normalizes that to a zero-byte accept before calling this). Drops
  * want_read via the interest helper: xquic's own per-stream flow control
  * then backpressures whatever is upstream of the egress socket, mirroring
- * the downlink direction's backpressure the other way. Returns 1 if `ef`
+ * the downlink direction's backpressure the other way. send_body
+ * stalls here only because the client also sets max_body_buf_per_stream
+ * (MQVPN_STREAM_BODY_BUF_BYTES): its H3 layer stops reading the stream once
+ * its lane stops taking data, so the stream window fills.
+ * Returns 1 if `ef`
  * is still alive, 0 if the alloc-failure path tore it down — same boolean
  * convention as svr_tcp_egress_stash_downlink. */
 static int

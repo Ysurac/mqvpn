@@ -592,9 +592,11 @@ mqvpn_tcp_lane_tick(mqvpn_tcp_lane_t *lane, uint64_t now_us)
                  * and the xquic-context driver (tcp_lane_downlink_pump_status's
                  * paused branch) only fires on a new READ_BODY/EMPTY_FIN
                  * notify — if the flow's own sndbuf is already empty (no
-                 * more ACKs coming) AND no new response body arrives (the
-                 * server has nothing more to send, or xquic already holds
-                 * MQVPN_H3_RECV_BODY_HIGH_WATER unread and has stopped
+                 * more ACKs coming) AND xquic's per-stream flow-control
+                 * window has filled (we stopped consuming recv_body, so
+                 * those notifies stopped too; the window fills because
+                 * max_body_buf_per_stream, set from
+                 * MQVPN_STREAM_BODY_BUF_BYTES, makes the H3 layer stop
                  * reading the stream), NEITHER driver ever fires
                  * again and the flow would stall holding its stash until
                  * idle eviction (or forever with tcp_idle_timeout_sec == 0).
@@ -935,16 +937,13 @@ tcp_lane_downlink_pump_held(mqvpn_tcp_flow_t *f)
         }
         if (f->downlink_paused) {
             /* Still not enough sndbuf room — this xquic-side notify alone
-             * can't force it open; wait for the next lwIP sent-notify. No
-             * data loss — the bytes stay in xquic. Backpressure comes from
-             * xquic, not from here: once MQVPN_H3_RECV_BODY_HIGH_WATER of
-             * body sits unread in its h3 buffer (recv_body_buf_high_water,
-             * set in mqvpn_client.c), it stops reading the QUIC stream, so
-             * no stream flow-control credit goes back and the server stalls
-             * instead of the buffer growing. The resume path (sent-notify
-             * -> stash retry -> tcp_lane_downlink_drain) calls recv_body
-             * again, and taking the buffer below the mark is what makes
-             * xquic read the stream again; no extra call is needed here.
+             * can't force it open; wait for the next lwIP sent-notify. Not
+             * data loss: xquic's own per-stream flow control backpressures
+             * the server the same way the uplink's EAGAIN path does in the
+             * other direction. That holds because
+             * max_body_buf_per_stream (MQVPN_STREAM_BODY_BUF_BYTES) caps
+             * what the H3 layer reads ahead; without the cap it would keep
+             * reading and the window would never fill.
              * A FIN cannot be lost across the pause,
              * in either shape: (a) fin still UNREAD in xquic's buffer at
              * pause time — the resumed drain simply reaches it on a later
@@ -955,7 +954,7 @@ tcp_lane_downlink_pump_held(mqvpn_tcp_flow_t *f)
              * re-report at the resumed drain (MQVPN_TCP_LANE_H3_RECV_*
              * contract in tcp_lane.h: xquic re-reports *fin=1 on every
              * call once the transport FIN arrived,
-             * xqc_h3_request.c:795-801). */
+             * xqc_h3_request_recv_body() in xqc_h3_request.c). */
             return TCP_LANE_FLOW_LIVE;
         }
         /* Stash flushed — fall through to resume draining recv_body below,
