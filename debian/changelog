@@ -1,3 +1,53 @@
+mqvpn (0.20.0+20261124-1) UNRELEASED; urgency=medium
+
+  * Merge of upstream 0.20.0 (up to 04f85df).
+  * feat(packaging)!: the debs built with CPack are split into mqvpn
+    (client), mqvpn-server and mqvpn-dev, versioned above the 0.19.2 debs
+    that still held everything. A host that runs the server from a 0.19.2
+    deb needs mqvpn-server installed after the upgrade. This fork keeps
+    /etc/mqvpn at mode 0750 in both runtime debs, and the mqvpn deb's
+    prerm stops only the mqvpn-client@ units.
+  * feat(hybrid): when the receiving app of a TCP-lane flow stops
+    reading, the sender is paused instead of the data piling up in
+    between, and one stalled flow no longer holds up the others. The
+    HTTP/3 receive buffer is bounded per stream at 64 KiB (this fork's
+    256 KiB high-water mark is replaced by it).
+  * feat(multipath): a PathMTU below 1500 is sent to the peer, so a
+    server with a larger PathMTU sends each client packets that fit its
+    path. At 1500 and above nothing changes.
+  * fix(client): the third and later paths come up at once instead of
+    about 5 s after the first two (mp0rta/mqvpn#517).
+  * fix(client): the uplink resumes after a reconnect that happened while
+    it was paused by backpressure.
+  * fix(android, ios): the TUN uplink is bounded and waits when the core
+    is full, instead of queueing without limit and dropping the rest of
+    the batch.
+  * fix(android, ios): picking backup_fec or wlb_udp_pin selects that
+    scheduler; the apps sent upstream's numbers, so backup_fec selected
+    backup.
+  * fix(android): no more blank screen when the app reopens; a settings
+    load failure shows a retry, and the connection status stays in step
+    with the VPN service.
+  * build: the libmqvpn.so link fails on an unresolved symbol (except in
+    sanitizer builds).
+  * xquic: bump to 0af24d4 (mqvpn-omr-main; mqvpn-main a808ec5):
+    - a dead path's data is resent on the paths that work, stream data
+      and probes stay off dead paths, and idle backup paths stay quiet;
+    - PATHS_BLOCKED is sent on draft-21 connections only;
+    - persistent congestion is judged from the lost packets' send times,
+      and an app-limited pacing restart gets at least 1 ms of credit;
+    - HTTP/3 request bodies are buffered up to max_body_buf_per_stream,
+      rate-limited stream windows keep within their share of the
+      connection window, and adjacent small STREAM frames are joined;
+    - the minrtt, backup and backup_fec schedulers and loss detection no
+      longer walk the path list once per path for each packet, so their
+      cost no longer grows with the square of the number of paths;
+    - the path weight, DSCP and scheduler API this fork adds is exported
+      from libxquic.so;
+    - BoringSSL 0.20261105.0.
+
+ -- mqvpn maintainers <maintainers@example.com>  Tue, 24 Nov 2026 10:00:00 +0100
+
 mqvpn (0.19.2+20261112-1) UNRELEASED; urgency=medium
 
   * Merge of upstream 0.19.2 (up to 13de90f).
