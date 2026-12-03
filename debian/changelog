@@ -1,3 +1,59 @@
+mqvpn (0.21.0+20261203-1) UNRELEASED; urgency=medium
+
+  * Merge of upstream 0.21.0 (up to 74b8436).
+  * feat(tls): the tunnel's key exchange is post-quantum hybrid
+    (X25519MLKEM768) when client and server both run this version or
+    later, so traffic recorded today stays protected against a future
+    quantum computer. Older clients and servers keep connecting with a
+    classic key exchange (P-256 or X25519). The handshake log lines name
+    the group that was used. Certificates and PinnedPubkey are unchanged.
+  * feat(server)!: MaxClients accepts 1 to 254 and still defaults to 253;
+    the server takes up to 254 named users. --max-clients and the library
+    setter refuse any other value; in a config file an out-of-range value
+    is warned about and the default is used.
+  * feat(server): a user can be given a fixed tunnel address as
+    NAME:KEY:IP (User=, --user, JSON "users"), with "ip" in a JSON user
+    object, or with "ip" in the control API's add_user. This fork's
+    fixed_ip keys keep working. A user line NAME:KEY: with an empty
+    address is now an error, and a fixed address outside the subnet
+    stops the server from starting.
+  * feat(client): connect with a link: the server prints an mqvpn:// link
+    and QR code with --show-link (--host, --link-user), and the client
+    connects with --connect LINK. --pin pins the server by its public key
+    (one 43-character pin); PinnedPubkey / --pinned-pubkey work as before,
+    and both are checked when both are set.
+  * feat(multipath): "failover" is accepted as another name for the
+    backup scheduler. The apps offer it as "Backup", with cellular as the
+    backup path.
+  * feat: when the paths cannot carry the load, datagrams wait in one
+    queue per flow and the largest flow loses packets first, so one heavy
+    flow no longer slows the others. This replaces pausing the TUN when
+    every session is blocked.
+  * fix(client): a packet whose TTL runs out at the client is answered
+    with an ICMP Time Exceeded, rate-limited, instead of being delivered.
+  * fix(icmp): no ICMP error is sent where the RFCs forbid one (for
+    example about another ICMP error, or for the subnet's broadcast
+    address). Time Exceeded and Unreachable are rate-limited apart from
+    Packet Too Big, so a flood of them cannot hold back path MTU
+    discovery.
+  * fix(hybrid): the TCP lane refuses to connect to the server's own
+    addresses, also when they are written as NAT64 or 6to4 addresses.
+  * fix(linux): the cleanup also runs on SIGHUP and when the log pipe is
+    gone; helper programs get only stdio, not the TUN or the sockets;
+    IPv6 is enabled on the TUN only, not host-wide.
+  * feat(android, ios): import the server's connection link, a PMTUD
+    switch in the advanced settings.
+  * xquic: bump to b922268 (mqvpn-omr-main; mqvpn-main d5d5fea):
+    - the DATAGRAMs waiting to be sent are capped;
+    - WLB checks an evicted path with a PING, not with payload;
+    - no PATHS_BLOCKED while unused path IDs are left;
+    - a new path keeps the anti-amplification limit;
+    - the RTT sample of an ACK is kept after persistent congestion;
+    - an idle path is not demoted because its PMTUD probes were lost;
+    - the Repair Key and Repair Symbol of FEC REPAIR frames are bounded.
+
+ -- mqvpn maintainers <maintainers@example.com>  Thu, 03 Dec 2026 18:00:00 +0100
+
 mqvpn (0.20.0+20261124-1) UNRELEASED; urgency=medium
 
   * Merge of upstream 0.20.0 (up to 04f85df).
