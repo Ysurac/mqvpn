@@ -180,8 +180,20 @@ if [ "$up" -ne 1 ]; then
 fi
 echo "PASS: tunnel up, IPv4 and IPv6"
 
-# full-size packets must reach mqvpn so that it, not the kernel, answers
-$C ip link set mqvpn0 mtu 1500
+# full-size packets must reach mqvpn so that it, not the kernel, answers.
+# This fork's client puts its negotiated MTU back when it is changed
+# externally (netlink_mon.c), up to 20 times a minute: raise it until it
+# stays.
+for _ in $(seq 1 30); do
+    $C ip link set mqvpn0 mtu 1500
+    sleep 0.2
+    $C ip link show mqvpn0 | grep -q ' mtu 1500 ' && sleep 0.3 &&
+        $C ip link show mqvpn0 | grep -q ' mtu 1500 ' && break
+done
+if ! $C ip link show mqvpn0 | grep -q ' mtu 1500 '; then
+    echo "FAIL: client TUN MTU did not stay at 1500"
+    exit 1
+fi
 $S ip link set mqvpn0 mtu 1500
 
 # ── helpers ──

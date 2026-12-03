@@ -245,7 +245,8 @@ ip netns exec "$NS_SERVER" iperf3 -s -B "$TUNNEL_IP" -p "$IPERF_PORT" -D
 sleep 1
 
 echo "=== Test 1: scheduler and path roles ==="
-if grep -q "client requested scheduler failover: applied" "${WORK_DIR}/server.log"; then
+# This fork logs the backup scheduler by its canonical name, "backup".
+if grep -q -E "client requested scheduler (failover|backup): applied" "${WORK_DIR}/server.log"; then
     pass "server runs failover for this client"
 else
     fail "server did not apply the failover request"
