@@ -42,15 +42,14 @@
 
 #include "platform_internal.h"
 #include "log.h"
+#include "helper_proc.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <signal.h>
-#include <sys/wait.h>
 
 /* -w: wait for the xtables lock instead of failing when another tool
  * (firewalld, docker, a concurrent mqvpn) holds it. */
@@ -78,23 +77,7 @@ run_iptables(int v6, int quiet, const char *const args[])
         argv[n++] = args[i];
     argv[n] = NULL;
 
-    pid_t pid = fork();
-    if (pid < 0) return -1;
-    if (pid == 0) {
-        if (quiet) {
-            int devnull = open("/dev/null", O_WRONLY);
-            if (devnull >= 0) {
-                dup2(devnull, STDERR_FILENO);
-                close(devnull);
-            }
-        }
-        execvp(argv[0], (char *const *)argv);
-        _exit(127);
-    }
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0)
-        if (errno != EINTR) return -1;
-    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+    return helper_run(argv, (helper_opts_t){.stdout_fd = -1, .discard_stderr = quiet});
 }
 
 /* Delete one rule spec until iptables reports it gone (duplicates included). */
@@ -112,27 +95,15 @@ capture_rules(int v6, const char *chain)
 {
     int fds[2];
     if (pipe(fds) < 0) return NULL;
-    pid_t pid = fork();
+    const char *argv[] = {
+        v6 ? "ip6tables" : "iptables", "-w", KS_LOCK_WAIT_SEC, "-S", chain, NULL};
+    pid_t pid =
+        helper_spawn(argv, (helper_opts_t){.stdout_fd = fds[1], .discard_stderr = 1});
+    close(fds[1]);
     if (pid < 0) {
         close(fds[0]);
-        close(fds[1]);
         return NULL;
     }
-    if (pid == 0) {
-        const char *argv[] = {
-            v6 ? "ip6tables" : "iptables", "-w", KS_LOCK_WAIT_SEC, "-S", chain, NULL};
-        close(fds[0]);
-        if (dup2(fds[1], STDOUT_FILENO) < 0) _exit(127);
-        close(fds[1]);
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
-        }
-        execvp(argv[0], (char *const *)argv);
-        _exit(127);
-    }
-    close(fds[1]);
 
     size_t cap = 8192, used = 0;
     char *buf = malloc(cap);
@@ -162,13 +133,8 @@ capture_rules(int v6, const char *chain)
     }
     close(fds[0]);
 
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0)
-        if (errno != EINTR) {
-            failed = 1;
-            break;
-        }
-    if (failed || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    if (helper_wait(pid) != 0) failed = 1;
+    if (failed) {
         free(buf);
         return NULL;
     }

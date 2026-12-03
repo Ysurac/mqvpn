@@ -277,6 +277,42 @@ test_subnet_size_28(void)
     ASSERT_TRUE(mqvpn_addr_pool_alloc(&pool, &ip) < 0, "/28 pool exhausted");
 }
 
+/* The subnet's broadcast and network addresses, from any base in it. */
+static void
+test_is_broadcast(void)
+{
+    mqvpn_addr_pool_t pool;
+    struct in_addr a;
+    ASSERT_EQ_INT(mqvpn_addr_pool_init(&pool, "10.0.0.0/25"), 0, "pool init /25");
+    const char *bcast[] = {"10.0.0.127", "10.0.0.0"};
+    const char *other[] = {"10.0.0.1",   "10.0.0.126",      "10.0.0.128",
+                           "10.0.0.255", "255.255.255.255", "10.0.1.127"};
+    for (size_t i = 0; i < sizeof(bcast) / sizeof(bcast[0]); i++) {
+        inet_pton(AF_INET, bcast[i], &a);
+        ASSERT_TRUE(mqvpn_addr_pool_is_broadcast(&pool, &a), bcast[i]);
+    }
+    for (size_t i = 0; i < sizeof(other) / sizeof(other[0]); i++) {
+        inet_pton(AF_INET, other[i], &a);
+        ASSERT_TRUE(!mqvpn_addr_pool_is_broadcast(&pool, &a), other[i]);
+    }
+
+    ASSERT_EQ_INT(mqvpn_addr_pool_init(&pool, "172.16.5.9/16"), 0, "pool init /16");
+    inet_pton(AF_INET, "172.16.255.255", &a);
+    ASSERT_TRUE(mqvpn_addr_pool_is_broadcast(&pool, &a), "/16 broadcast");
+    inet_pton(AF_INET, "172.16.0.0", &a);
+    ASSERT_TRUE(mqvpn_addr_pool_is_broadcast(&pool, &a), "/16 network");
+    inet_pton(AF_INET, "172.16.0.255", &a);
+    ASSERT_TRUE(!mqvpn_addr_pool_is_broadcast(&pool, &a), "/16 x.x.0.255 is a host");
+
+    /* A non-aligned base: dev's pool stops at the prefix, so the subnet's
+     * broadcast address is recognised but never handed out. */
+    ASSERT_EQ_INT(mqvpn_addr_pool_init(&pool, "10.0.0.5/24"), 0, "pool init 10.0.0.5/24");
+    inet_pton(AF_INET, "10.0.0.255", &a);
+    ASSERT_TRUE(mqvpn_addr_pool_is_broadcast(&pool, &a), "10.0.0.5/24: .255 broadcast");
+    ASSERT_TRUE(mqvpn_addr_pool_offset(&pool, &a) == 0,
+                "10.0.0.5/24: .255 not handed out");
+}
+
 static void
 test_subnet_size_16(void)
 {
@@ -945,6 +981,69 @@ test_alloc_at_interleave_with_sequential(void)
     ASSERT_EQ_INT(hit_9, 0, "pinned offset 9 not returned by sequential alloc");
 }
 
+static struct in_addr
+ip4(const char *s)
+{
+    struct in_addr a;
+    inet_pton(AF_INET, s, &a);
+    return a;
+}
+
+static void
+test_reserve_skipped_by_alloc(void)
+{
+    mqvpn_addr_pool_t pool;
+    mqvpn_addr_pool_init(&pool, "10.0.0.0/29");
+    struct in_addr r = ip4("10.0.0.2"), a;
+    ASSERT_EQ_INT(mqvpn_addr_pool_reserve(&pool, &r), 0, "reserve .2");
+    const char *want[] = {"10.0.0.3", "10.0.0.4", "10.0.0.5", "10.0.0.6"};
+    for (int i = 0; i < 4; i++) {
+        ASSERT_EQ_INT(mqvpn_addr_pool_alloc(&pool, &a), 0, "alloc around reservation");
+        char str[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &a, str, sizeof(str));
+        ASSERT_EQ_STR(str, want[i], "alloc skips reserved .2");
+    }
+    ASSERT_TRUE(mqvpn_addr_pool_alloc(&pool, &a) < 0, "fifth alloc exhausted");
+    ASSERT_EQ_INT(mqvpn_addr_pool_claim(&pool, &r), 0, "claim reserved");
+    ASSERT_EQ_INT(mqvpn_addr_pool_claim(&pool, &r), -1, "claim already used");
+    mqvpn_addr_pool_release(&pool, &r);
+    ASSERT_EQ_INT(mqvpn_addr_pool_claim(&pool, &r), 0, "reservation outlives release");
+}
+
+static void
+test_reserve_range(void)
+{
+    mqvpn_addr_pool_t pool;
+    mqvpn_addr_pool_init(&pool, "10.0.0.0/29");
+    const char *bad[] = {"0.0.0.0", "10.0.0.0", "10.0.0.1", "10.0.0.7", "10.0.1.2"};
+    for (int i = 0; i < 5; i++) {
+        struct in_addr b = ip4(bad[i]);
+        ASSERT_EQ_INT(mqvpn_addr_pool_reserve(&pool, &b), -1, bad[i]);
+    }
+    struct in_addr r = ip4("10.0.0.4"), a;
+    ASSERT_EQ_INT(mqvpn_addr_pool_reserve(&pool, &r), 0, "reserve .4");
+    ASSERT_EQ_INT(mqvpn_addr_pool_reserve(&pool, &r), -1, "reserve twice");
+    ASSERT_EQ_INT(mqvpn_addr_pool_offset(&pool, &r), 4, "offset .4");
+    struct in_addr o1 = ip4("10.0.0.1"), o7 = ip4("10.0.0.7");
+    ASSERT_EQ_INT(mqvpn_addr_pool_offset(&pool, &o1), 0, "offset .1");
+    ASSERT_EQ_INT(mqvpn_addr_pool_offset(&pool, &o7), 0, "offset .7");
+    mqvpn_addr_pool_unreserve(&pool, &r);
+    ASSERT_EQ_INT(mqvpn_addr_pool_claim(&pool, &r), -1, "claim after unreserve");
+    int seen = 0;
+    for (int i = 0; i < 5; i++)
+        if (mqvpn_addr_pool_alloc(&pool, &a) == 0 && a.s_addr == r.s_addr) seen = 1;
+    ASSERT_TRUE(seen, "alloc can return unreserved .4");
+}
+
+static void
+test_claim_unreserved(void)
+{
+    mqvpn_addr_pool_t pool;
+    mqvpn_addr_pool_init(&pool, "10.0.0.0/29");
+    struct in_addr a = ip4("10.0.0.3");
+    ASSERT_EQ_INT(mqvpn_addr_pool_claim(&pool, &a), -1, "claim without reservation");
+}
+
 int
 main(void)
 {
@@ -958,6 +1057,7 @@ main(void)
     test_invalid_cidr_bad_ip();
     test_invalid_cidr_empty_prefix();
     test_subnet_size_28();
+    test_is_broadcast();
     test_subnet_size_16();
     test_release_outside_range();
     test_release_double_free();
@@ -995,6 +1095,10 @@ main(void)
     test_alloc_at_beyond_pool_size_rejected();
     test_alloc_at_release_realloc();
     test_alloc_at_interleave_with_sequential();
+    /* Fixed-address reservations */
+    test_reserve_skipped_by_alloc();
+    test_reserve_range();
+    test_claim_unreserved();
 
     printf("\n=== test_session: %d passed, %d failed ===\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

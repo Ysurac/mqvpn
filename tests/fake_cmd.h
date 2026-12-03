@@ -2,15 +2,14 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 /*
- * fake_cmd.h — PATH-injected fake command harness for the Darwin platform
- * twin integration tests (test_dns_state_darwin.c, test_routing_seq_darwin.c,
- * test_killswitch_rules_darwin.c).
+ * fake_cmd.h — PATH-injected fake command harness for the Darwin and Linux
+ * platform integration tests (test_dns_state_darwin.c,
+ * test_routing_seq_darwin.c, test_killswitch_rules_darwin.c,
+ * test_routing_linux.c, test_killswitch_rules_linux.c).
  *
- * The twins under test (darwin/dns.c, darwin/routing.c, darwin/killswitch.c)
- * drive external commands (networksetup / route / pfctl) via fork+execvp;
- * built with MQVPN_DARWIN_EXEC_VIA_PATH (CMakeLists.txt), they pass the bare
- * command name, which execvp resolves through $PATH (production passes an
- * absolute path). This harness creates a
+ * The platform code under test (dns.c, routing.c, killswitch.c) drives
+ * external commands (networksetup / route / pfctl / ip / iptables) via fork+execvp,
+ * which resolves the command name through $PATH. This harness creates a
  * temp dir, writes an executable "#!/bin/sh" script there named after the
  * real command, and prepends the dir to PATH so execvp() finds the fake
  * instead. Each installed script:

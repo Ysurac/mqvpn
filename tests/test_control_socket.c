@@ -25,6 +25,8 @@
 #include <stdint.h>
 #include <inttypes.h>
 
+#include "addr_pool.h" /* MQVPN_ADDR_POOL_MAX, the most clients a server holds */
+
 /* ── Concrete bodies for the two opaque server/client types ─────────────── *
  * libmqvpn.h forward-declares these as "struct mqvpn_server_s" etc.        *
  * We only use them via pointer in dispatch(), so a dummy body suffices.     */
@@ -54,7 +56,7 @@ mqvpn_log_set_level(mqvpn_log_level_t level)
 }
 
 /* ── Stub state ──────────────────────────────────────────────────────────── */
-static mqvpn_internal_fec_entry_t g_fec_entries[MQVPN_MAX_USERS];
+static mqvpn_internal_fec_entry_t g_fec_entries[MQVPN_ADDR_POOL_MAX];
 static int g_fec_n = 0; /* entry count; -1 = FEC not built */
 
 /* Configurable return values for user management stubs */
@@ -76,6 +78,8 @@ static mqvpn_internal_client_reinject_t g_reinject_tmpl; /* configured per test 
 static int g_reinject_n = 1;           /* copies the reinject getter returns */
 static int g_sched_n = 1;              /* entries the sched getter returns */
 static char g_sched_label[16] = "wlb"; /* scheduler name each entry carries */
+static char g_sched_vpn_ip[16] = "10.0.0.7";
+static char g_sched_vpn_ip6[46] = "";
 
 
 static int g_reorder_rc = 0;
@@ -235,6 +239,8 @@ mqvpn_server_get_reorder_stats(const mqvpn_server_t *s, mqvpn_reorder_stats_t *o
     if (out) {
         memset(out, 0, sizeof(*out));
         out->delivered_count = 55;
+        out->gap_overflow_count = 3;
+        out->window_slide_count = 77;
         out->residence_max_us = g_reorder_max_us;
     }
     return g_reorder_rc;
@@ -304,8 +310,11 @@ mqvpn_server_get_client_sched(const mqvpn_server_t *s, mqvpn_internal_client_sch
     (void)s;
     if (g_sched_n < 0) return -1;
     int n = g_sched_n < max ? g_sched_n : max;
-    for (int i = 0; i < n; i++)
+    for (int i = 0; i < n; i++) {
         snprintf(out[i].scheduler, sizeof(out[i].scheduler), "%s", g_sched_label);
+        snprintf(out[i].vpn_ip, sizeof(out[i].vpn_ip), "%s", g_sched_vpn_ip);
+        snprintf(out[i].vpn_ip6, sizeof(out[i].vpn_ip6), "%s", g_sched_vpn_ip6);
+    }
     return n;
 }
 
@@ -508,6 +517,14 @@ static int g_passed = 0;
         }                                                                               \
     } while (0)
 
+#define ASSERT_TRUE(cond)                                               \
+    do {                                                                \
+        if (!(cond)) {                                                  \
+            printf("FAIL\n    %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            exit(1);                                                    \
+        }                                                               \
+    } while (0)
+
 /* Stand-in for the platform's transport getter (ctrl_rx_stats_fn). Non-zero
  * and unequal so a get_stats regression that hardcodes 0 or swaps the pair
  * cannot pass. */
@@ -671,6 +688,40 @@ TEST(add_user_server_failure)
     ASSERT_CONTAINS(resp, "\"ok\":false");
     ASSERT_CONTAINS(resp, "add_user failed");
     g_add_user_rc = MQVPN_OK;
+}
+
+/* Ported from upstream (#397): "ip" is upstream's name for fixed_ip and takes
+ * dev's atomic path (availability check, add, then set). */
+TEST(add_user_ip_alias_of_fixed_ip)
+{
+    g_add_user_rc = MQVPN_OK;
+    g_list_users_n = 0;
+    g_add_user_calls = g_set_fixed_ip_calls = g_fixed_ip_avail_calls = 0;
+    char resp[256];
+    call_dispatch("{\"cmd\":\"add_user\",\"name\":\"alice\",\"key\":\"k\","
+                  "\"ip\":\"10.0.0.10\"}",
+                  resp, sizeof(resp));
+    ASSERT_STR_EQ(resp, "{\"ok\":true}");
+    ASSERT_TRUE(g_add_user_calls == 1 && g_fixed_ip_avail_calls == 1 &&
+                g_set_fixed_ip_calls == 1);
+
+    call_dispatch("{\"cmd\":\"add_user\",\"name\":\"alice\",\"key\":\"k\"}", resp,
+                  sizeof(resp));
+    ASSERT_TRUE(g_add_user_calls == 2 && g_set_fixed_ip_calls == 1);
+}
+
+TEST(add_user_rejects_bad_ip)
+{
+    g_add_user_calls = 0;
+    char resp[256];
+    call_dispatch("{\"cmd\":\"add_user\",\"name\":\"alice\",\"key\":\"k\",\"ip\":5}",
+                  resp, sizeof(resp));
+    ASSERT_CONTAINS(resp, "ip must be an IPv4 address string");
+    call_dispatch("{\"cmd\":\"add_user\",\"name\":\"alice\",\"key\":\"k\","
+                  "\"ip\":\"255.255.255.255junk\"}",
+                  resp, sizeof(resp));
+    ASSERT_CONTAINS(resp, "ip must be an IPv4 address string");
+    ASSERT_TRUE(g_add_user_calls == 0);
 }
 
 TEST(add_user_with_fixed_ip_success)
@@ -885,7 +936,8 @@ TEST(get_status_one_client_with_path)
     ASSERT_CONTAINS(resp, "\"endpoint\":\"1.2.3.4:443\"");
     ASSERT_CONTAINS(resp, "\"path_id\":7");
     ASSERT_CONTAINS(resp, "\"state_label\":\"active\"");
-    ASSERT_CONTAINS(resp, "\"endpoint\":\"1.2.3.4:443\",\"scheduler\":\"wlb\"");
+    ASSERT_CONTAINS(resp, "\"endpoint\":\"1.2.3.4:443\",\"vpn_ip\":\"10.0.0.7\","
+                          "\"vpn_ip6\":\"\",\"scheduler\":\"wlb\"");
     g_client_info_n = 0;
 }
 
@@ -901,6 +953,7 @@ TEST(get_status_scheduler_missing)
         char resp[8192];
         call_dispatch("{\"cmd\":\"get_status\"}", resp, sizeof(resp));
         ASSERT_CONTAINS(resp, "\"scheduler\":\"unknown\"");
+        ASSERT_CONTAINS(resp, "\"vpn_ip\":\"\",\"vpn_ip6\":\"\"");
     }
     g_sched_n = 1;
     g_client_info_n = 0;
@@ -1174,6 +1227,9 @@ TEST(get_reorder_stats)
     call_dispatch("{\"cmd\":\"get_reorder_stats\"}", resp, sizeof(resp));
     ASSERT_CONTAINS(resp, "\"reorder\":{");
     ASSERT_CONTAINS(resp, "\"delivered_count\":55");
+    ASSERT_CONTAINS(resp, "\"too_far_ahead_drop_count\":0"); /* kept for old readers */
+    ASSERT_CONTAINS(resp, "\"gap_overflow_count\":3");
+    ASSERT_CONTAINS(resp, "\"window_slide_count\":77");
     ASSERT_CONTAINS(resp, "\"added_latency_p99_ms\":");
 }
 
@@ -1910,14 +1966,6 @@ parse_resp(const char *resp)
     return yyjson_read(resp, strlen(resp), YYJSON_READ_ALLOW_INVALID_UNICODE);
 }
 
-#define ASSERT_TRUE(cond)                                               \
-    do {                                                                \
-        if (!(cond)) {                                                  \
-            printf("FAIL\n    %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-            exit(1);                                                    \
-        }                                                               \
-    } while (0)
-
 TEST(response_strings_escaped)
 {
     char resp[4096];
@@ -1990,7 +2038,7 @@ TEST(reorder_stats_fixed3)
     g_reorder_max_us = 0;
 }
 
-/* MQVPN_MAX_USERS clients x MQVPN_MAX_PATHS paths, every number at its widest
+/* MQVPN_ADDR_POOL_MAX clients x MQVPN_MAX_PATHS paths, every number at its widest
  * and every string at its longest. */
 static void
 seed_worst_case(void)
@@ -2014,11 +2062,15 @@ seed_worst_case(void)
         g_reinject_tmpl.paths[p].path_id = (uint64_t)p;
         g_reinject_tmpl.paths[p].reinject_tx_bytes = UINT64_MAX;
     }
-    g_client_info_n = MQVPN_MAX_USERS;
-    g_reinject_n = MQVPN_MAX_USERS;
-    g_sched_n = MQVPN_MAX_USERS;
+    g_client_info_n = MQVPN_ADDR_POOL_MAX;
+    g_reinject_n = MQVPN_ADDR_POOL_MAX;
+    g_sched_n = MQVPN_ADDR_POOL_MAX;
     memset(g_sched_label, 's', 15);
     g_sched_label[15] = '\0';
+    memset(g_sched_vpn_ip, '4', 15);
+    g_sched_vpn_ip[15] = '\0';
+    memset(g_sched_vpn_ip6, '6', 45);
+    g_sched_vpn_ip6[45] = '\0';
 }
 
 static void
@@ -2044,9 +2096,9 @@ TEST(get_status_worst_case_fits)
 
     yyjson_doc *d = parse_resp(resp);
     yyjson_val *root = yyjson_doc_get_root(d);
-    ASSERT_TRUE(yyjson_get_int(yyjson_obj_get(root, "n_clients")) == MQVPN_MAX_USERS);
+    ASSERT_TRUE(yyjson_get_int(yyjson_obj_get(root, "n_clients")) == MQVPN_ADDR_POOL_MAX);
     yyjson_val *last =
-        yyjson_arr_get(yyjson_obj_get(root, "clients"), MQVPN_MAX_USERS - 1);
+        yyjson_arr_get(yyjson_obj_get(root, "clients"), MQVPN_ADDR_POOL_MAX - 1);
     yyjson_val *paths = yyjson_obj_get(last, "paths");
     for (int p = 0; p < MQVPN_MAX_PATHS; p++) {
         yyjson_val *rb =
@@ -2054,6 +2106,39 @@ TEST(get_status_worst_case_fits)
         ASSERT_TRUE(yyjson_is_uint(rb) && yyjson_get_uint(rb) == UINT64_MAX);
     }
     yyjson_doc_free(d);
+    free(resp);
+    unseed_worst_case();
+}
+
+/* Ported from upstream (#555): every client the server can hold is listed,
+ * not only the first MQVPN_MAX_USERS (the cap on configured users). */
+TEST(status_lists_every_client)
+{
+    memset(&g_client_info_tmpl, 0, sizeof(g_client_info_tmpl));
+    strcpy(g_client_info_tmpl.username, "alice");
+    g_client_info_n = g_reinject_n = g_sched_n = MQVPN_ADDR_POOL_MAX;
+    char *resp = malloc(CTRL_MAX_RESP_BYTES);
+    ASSERT_TRUE(resp != NULL);
+    call_dispatch("{\"cmd\":\"get_status\"}", resp, CTRL_MAX_RESP_BYTES);
+    yyjson_doc *d = parse_resp(resp);
+    yyjson_val *root = yyjson_doc_get_root(d);
+    ASSERT_TRUE(yyjson_get_int(yyjson_obj_get(root, "n_clients")) == MQVPN_ADDR_POOL_MAX);
+    ASSERT_TRUE(yyjson_arr_size(yyjson_obj_get(root, "clients")) == MQVPN_ADDR_POOL_MAX);
+    yyjson_doc_free(d);
+
+    memset(g_fec_entries, 0, sizeof(g_fec_entries));
+    for (int i = 0; i < MQVPN_ADDR_POOL_MAX; i++) {
+        snprintf(g_fec_entries[i].user, sizeof(g_fec_entries[i].user), "u%d", i);
+        g_fec_entries[i].stats.mp_state_label = "single_path";
+    }
+    g_fec_n = MQVPN_ADDR_POOL_MAX;
+    call_dispatch("{\"cmd\":\"get_all_fec_stats\"}", resp, CTRL_MAX_RESP_BYTES);
+    d = parse_resp(resp);
+    root = yyjson_doc_get_root(d);
+    ASSERT_TRUE(yyjson_get_int(yyjson_obj_get(root, "n_clients")) == MQVPN_ADDR_POOL_MAX);
+    ASSERT_TRUE(yyjson_arr_size(yyjson_obj_get(root, "clients")) == MQVPN_ADDR_POOL_MAX);
+    yyjson_doc_free(d);
+    g_fec_n = 0;
     free(resp);
     unseed_worst_case();
 }
@@ -2347,6 +2432,8 @@ main(void)
     run_add_user_missing_name();
     run_add_user_missing_key();
     run_add_user_server_failure();
+    run_add_user_ip_alias_of_fixed_ip();
+    run_add_user_rejects_bad_ip();
     run_add_user_with_fixed_ip_success();
     run_add_user_with_fixed_ip_failure();
 
@@ -2449,6 +2536,7 @@ main(void)
     run_response_strings_escaped();
     run_response_invalid_utf8_passthrough();
     run_reorder_stats_fixed3();
+    run_status_lists_every_client();
     run_get_status_worst_case_fits();
     run_get_status_too_large_envelope();
     run_exact_shapes();

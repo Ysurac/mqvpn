@@ -52,6 +52,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         let hybrid = HybridSettings(providerConfiguration: providerConfig) ?? .disabled
         let split = SplitSettings(providerConfiguration: providerConfig)
         let protection = ProtectionSettings(providerConfiguration: providerConfig)
+        let packetSize = PacketSizeSettings(providerConfiguration: providerConfig)
         let policy = PathPolicy(providerConfiguration: providerConfig)
         guard policy.anyEnabled else {
             throw NSError(domain: "org.mqvpn.app", code: 13,
@@ -84,7 +85,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             // (2) Locals, not properties (D6 rule 4): nothing below reads
             // self.engine & co. until the publish in (3).
             let engine = MqvpnEngine()
-            let binder = PathBinder(engine: engine, policy: policy)
+            let binder = PathBinder(engine: engine, policy: policy, usesBackupPaths: split.usesBackupPaths)
             let metrics = GateMetrics(engine: engine, binder: binder)
             let snapshot = SnapshotCache(engine: engine, binder: binder)
 
@@ -123,7 +124,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 engine.perform { binder.reconcile() }
             }
             engine.start(server: server, reorder: reorder, hybrid: hybrid,
-                         split: split, protection: protection, serverAddr: resolved)
+                         split: split, protection: protection, packetSize: packetSize,
+                         serverAddr: resolved)
             binder.start()
 
             // (3) Publish, or fold the locals if a stop or failure already

@@ -15,13 +15,14 @@
 #include <stddef.h> /* size_t */
 
 #include "libmqvpn.h"          /* for MQVPN_MAX_PATHS, MQVPN_MAX_USERS */
+#include "mqvpn_pin.h"         /* MQVPN_PIN_STR_LEN */
 #include "reorder.h"           /* for embedded mqvpn_reorder_config_t (§16.1 INI) */
 #include "hybrid/classifier.h" /* for embedded mqvpn_hybrid_config_t ([Hybrid]) */
 #include "mqvpn_path_label.h" /* for MQVPN_PATH_LABEL_IFACE_MAX (path_policy.iface cap) */
 
 #define MQVPN_CONFIG_MAX_PATHS MQVPN_MAX_PATHS
 #define MQVPN_CONFIG_MAX_DNS   4
-#define MQVPN_CONFIG_MAX_USERS 253
+#define MQVPN_CONFIG_MAX_USERS 254
 _Static_assert(MQVPN_CONFIG_MAX_PATHS == MQVPN_MAX_PATHS,
                "Config path cap must equal library cap (libmqvpn.h)");
 _Static_assert(MQVPN_CONFIG_MAX_USERS == MQVPN_MAX_USERS,
@@ -61,7 +62,8 @@ typedef struct mqvpn_file_config_s {
     char server_addr[280]; /* "host:port" */
     char tls_server_name[256];
     int insecure;
-    char pinned_pubkey[256]; /* PinnedPubkey: up to 4 ';'-separated pins */
+    char pinned_pubkey[256];                /* PinnedPubkey: up to 4 ';'-separated pins */
+    char server_pin[MQVPN_PIN_STR_LEN + 1]; /* Pin: "" = no pin */
 
     /* [Auth] — client */
     char auth_key[256];
@@ -87,9 +89,8 @@ typedef struct mqvpn_file_config_s {
 
     /* [Multipath] */
     char paths[MQVPN_CONFIG_MAX_PATHS][32];
+    int path_backup[MQVPN_CONFIG_MAX_PATHS]; /* 1 = BackupPath / backup_paths */
     int n_paths;
-    char backup_paths[MQVPN_CONFIG_MAX_PATHS][32]; /* failover-only interfaces */
-    int n_backup_paths;
     char scheduler[16];
     int reinjection_control;      /* 1=enable reinjection, 0=off */
     char reinjection_mode[16];    /* default|deadline|dgram */

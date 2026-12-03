@@ -42,6 +42,7 @@ import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import com.mqvpn.app.data.DemoSettings
+import com.mqvpn.app.data.ServerAddressField
 import com.mqvpn.app.ui.screens.HomeScreen
 import com.mqvpn.app.ui.screens.HybridDetailScreen
 import com.mqvpn.app.ui.screens.RedundantDetailScreen
@@ -73,6 +74,8 @@ fun AppShell(vm: MqvpnViewModel, settingsVm: SettingsViewModel, nav: NavHostCont
     }
     // Frozen at first load: saving a server later must not re-route the live NavHost.
     val start = rememberSaveable { startDestination(settings) }
+    val prompt by settingsVm.linkPrompt.collectAsState()
+    val editable by settingsVm.isEditable.collectAsState()
     NavHost(nav, startDestination = start) {
         composable("setup") {
             SetupScreen(vm, settingsVm, onDone = {
@@ -84,6 +87,14 @@ fun AppShell(vm: MqvpnViewModel, settingsVm: SettingsViewModel, nav: NavHostCont
         composable("reorderDetail") { ReorderDetailScreen(settingsVm, onBack = { nav.popBackStack() }) }
         composable("redundantDetail") { RedundantDetailScreen(settingsVm, onBack = { nav.popBackStack() }) }
         composable("hybridDetail") { HybridDetailScreen(settingsVm, onBack = { nav.popBackStack() }) }
+    }
+    prompt?.let {
+        LinkPromptDialog(
+            it,
+            current = settings.takeIf { s -> s.serverAddress.isNotBlank() }
+                ?.let { s -> ServerAddressField.format(s.serverAddress, s.serverPort) },
+            canApply = editable, onConfirm = settingsVm::confirmLink, onDismiss = settingsVm::dismissLink,
+        )
     }
 }
 
@@ -116,7 +127,7 @@ private fun MainTabs(vm: MqvpnViewModel, settingsVm: SettingsViewModel, nav: Nav
             Tab.HOME -> HomeScreen(vm, settingsVm, { tab = Tab.PATHS }, { tab = Tab.SETTINGS }, m)
             Tab.PATHS -> PathsScreen(vm, settingsVm, m)
             Tab.STATS -> StatsScreen(vm, settingsVm, { tab = Tab.HOME }, m)
-            Tab.SETTINGS -> SettingsScreen(vm, settingsVm, { nav.navigate(it) }, m)
+            Tab.SETTINGS -> SettingsScreen(vm, settingsVm, { nav.navigate(it) }, { tab = Tab.PATHS }, m)
         }
     }
 }

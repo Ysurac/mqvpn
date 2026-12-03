@@ -195,6 +195,7 @@ platform_path_fill_desc(const platform_win_ctx_t *p, const platform_path_t *s,
     memset(desc, 0, sizeof(*desc));
     desc->struct_size = sizeof(*desc);
     snprintf(desc->iface, sizeof(desc->iface), "%s", s->iface);
+    if (s->backup) desc->flags |= MQVPN_PATH_FLAG_BACKUP;
     struct sockaddr_storage ss;
     int len = wildcard_addr(p->server_addr.ss_family, &ss);
     memcpy(desc->local_addr, &ss, (size_t)len);
@@ -730,7 +731,11 @@ win_platform_run_client(const mqvpn_client_cfg_t *cfg)
 
     /* Shared CLI→library bridge (vpn_client.h) — the per-platform copy this
      * replaces once dropped InitMaxPathId on Windows only. */
-    mqvpn_platform_apply_client_config(lib_cfg, cfg);
+    if (mqvpn_platform_apply_client_config(lib_cfg, cfg) != MQVPN_OK) {
+        LOG_ERR("invalid server pin; refusing to start");
+        mqvpn_config_free(lib_cfg);
+        return 1;
+    }
     if (cfg->pinned_pubkey &&
         mqvpn_config_set_pinned_pubkey(lib_cfg, cfg->pinned_pubkey) != MQVPN_OK) {
         LOG_ERR("invalid PinnedPubkey \"%s\": expected base64 SHA-256 pins "
@@ -803,6 +808,7 @@ win_platform_run_client(const mqvpn_client_cfg_t *cfg)
         for (int i = 0; i < want; i++) {
             const char *iface = cfg->n_paths > 0 ? cfg->path_ifaces[i] : NULL;
             platform_path_t *s = platform_path_append(&ctx, iface);
+            if (s) s->backup = cfg->n_paths > 0 && cfg->path_backup[i];
             if (!s) {
                 LOG_ERR("path_mgr: max paths (%d) reached", MQVPN_MAX_PATHS);
             } else {

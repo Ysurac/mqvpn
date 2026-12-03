@@ -103,10 +103,11 @@ ring_empty(const struct ring *r)
     return r->count == 0;
 }
 
-/* §13.4 off-by-one: window is [expected, expected+cap); seq is far-ahead (drop)
- * when (seq - expected) >= cap. Works with slots==NULL (pure cap arithmetic,
- * §24.9 "seq - expected >= cap still works before lazy allocation"). Callers
- * gate this before insert; ahead packets only (seq >= expected). */
+/* §13.4 off-by-one: window is [expected, expected+cap); seq is far-ahead (the
+ * window slides to take it in, see slide_window_to) when (seq - expected) >= cap. Works
+ * with slots==NULL (pure cap arithmetic, §24.9 "seq - expected >= cap still works before
+ * lazy allocation"). Callers gate this before insert; ahead packets only (seq >=
+ * expected). */
 static int
 ring_far_ahead(const struct ring *r, uint64_t seq, uint64_t expected)
 {
@@ -325,11 +326,10 @@ typedef struct mqvpn_reorder_flow {
 
 /* §11.3 process result enum (source of truth: spec §11.3). */
 typedef enum {
-    REORDER_DELIVERED,         /* in-order / cold-start: delivered immediately */
-    REORDER_BUFFERED,          /* ahead: buffered */
-    REORDER_DROPPED_LATE,      /* seq < expected */
-    REORDER_DROPPED_FAR_AHEAD, /* seq - expected >= cap */
-    REORDER_DROPPED_LIMIT,     /* per-flow limit / pool exhaustion / duplicate */
+    REORDER_DELIVERED,     /* in-order / cold-start: delivered immediately */
+    REORDER_BUFFERED,      /* ahead: buffered */
+    REORDER_DROPPED_LATE,  /* seq < expected */
+    REORDER_DROPPED_LIMIT, /* per-flow limit / pool exhaustion / duplicate */
 } reorder_process_result;
 
 struct mqvpn_reorder_rx {
@@ -404,6 +404,7 @@ mqvpn_reorder_stats_accumulate(mqvpn_reorder_stats_t *dst,
         dst->residence_bucket[i] += src->residence_bucket[i];
     if (src->residence_max_us > dst->residence_max_us)
         dst->residence_max_us = src->residence_max_us;
+    dst->window_slide_count += src->window_slide_count;
 }
 
 /* ─────────────────────────── flow table (§14.1) ───────────────────────────
@@ -855,6 +856,7 @@ slide_window_to(mqvpn_reorder_rx_t *rx, mqvpn_reorder_flow_t *f, uint64_t seq,
                 uint64_t now_us)
 {
     uint64_t origin = seq - f->buffer.cap + 1;
+    uint64_t delivered = f->stats.delivered_count;
     /* Every buffered seq lies in [expected, expected + size), so the scan
      * stops at the ring size however far the window moves. */
     uint64_t end = origin;
@@ -872,7 +874,13 @@ slide_window_to(mqvpn_reorder_rx_t *rx, mqvpn_reorder_flow_t *f, uint64_t seq,
     }
     f->expected = origin;
     drain_contiguous(rx, f, now_us);
-    f->last_progress_us = now_us;
+    f->stats.window_slide_count++;
+    /* Progress is a delivery, not the move itself: if the arrival is then
+     * refused (a byte limit below one packet, or a failed allocation), the
+     * flow must still idle out and cold-start instead of sliding forever. */
+    if (f->stats.delivered_count != delivered) {
+        f->last_progress_us = now_us;
+    }
     period_end_if_done(f, &f->stats.gap_overflow_count);
     period_start_if_needed(rx, f, now_us);
 }
@@ -1095,9 +1103,26 @@ buffer_insert_committed(mqvpn_reorder_rx_t *rx, mqvpn_reorder_flow_t *f, uint64_
     return REORDER_BUFFERED;
 }
 
+/* The packet is the expected one: deliver it and whatever it makes contiguous.
+ * §12.2: cohort complete → filled (+ restart if more is buffered); cohort
+ * incomplete → the anchored timer keeps its deadline. */
+static reorder_process_result
+deliver_in_order(mqvpn_reorder_rx_t *rx, mqvpn_reorder_flow_t *f, const uint8_t *pkt,
+                 uint16_t len, uint64_t now_us)
+{
+    deliver_pkt(rx, pkt, len, f, now_us, now_us);
+    f->expected++;
+    f->last_progress_us = now_us;
+    drain_contiguous(rx, f, now_us);
+    period_end_if_done(f, &f->stats.gap_filled_count);
+    period_start_if_needed(rx, f, now_us);
+    return REORDER_DELIVERED;
+}
+
 /* §11.3 reclassify after an overflow_flush moved `expected`: the current packet
- * must be re-checked against the new window (late / in-order+drain / far-ahead /
- * duplicate). Returns the post-flush result. Caller has already flushed. */
+ * must be re-checked against the new window (late / in-order+drain /
+ * duplicate; it was in the window before the flush, so it cannot be beyond the
+ * window after it). Returns the post-flush result. Caller has already flushed. */
 static reorder_process_result
 reclassify_after_flush(mqvpn_reorder_rx_t *rx, mqvpn_reorder_flow_t *f, uint64_t seq,
                        const uint8_t *pkt, uint16_t len, uint64_t now_us)
@@ -1107,17 +1132,7 @@ reclassify_after_flush(mqvpn_reorder_rx_t *rx, mqvpn_reorder_flow_t *f, uint64_t
         return REORDER_DROPPED_LATE;
     }
     if (seq == f->expected) {
-        deliver_pkt(rx, pkt, len, f, now_us, now_us);
-        f->expected++;
-        f->last_progress_us = now_us;
-        drain_contiguous(rx, f, now_us);
-        period_end_if_done(f, &f->stats.gap_filled_count);
-        period_start_if_needed(rx, f, now_us);
-        return REORDER_DELIVERED;
-    }
-    if (ring_far_ahead(&f->buffer, seq, f->expected)) {
-        f->stats.too_far_ahead_drop_count++;
-        return REORDER_DROPPED_FAR_AHEAD;
+        return deliver_in_order(rx, f, pkt, len, now_us);
     }
     if (ring_contains(&f->buffer, seq)) {
         f->stats.duplicate_drop_count++;
@@ -1149,7 +1164,7 @@ buffer_admit(mqvpn_reorder_rx_t *rx, mqvpn_reorder_flow_t *f, uint64_t seq,
         overflow_flush(rx, f, now_us);
         reorder_process_result r = reclassify_after_flush(rx, f, seq, pkt, len, now_us);
         if (r != REORDER_BUFFERED) {
-            return r; /* late / in-order+drain / far-ahead / duplicate resolved it */
+            return r; /* late / in-order+drain / duplicate resolved it */
         }
         /* One flush frees at least one packet but not necessarily `len` bytes:
          * re-check before falling through, like the pool branch below. */
@@ -1207,15 +1222,7 @@ process_reorder_packet(mqvpn_reorder_rx_t *rx, mqvpn_reorder_flow_t *f, uint64_t
     }
 
     if (seq == f->expected) { /* in-order */
-        deliver_pkt(rx, pkt, len, f, now_us, now_us);
-        f->expected++;
-        f->last_progress_us = now_us;
-        drain_contiguous(rx, f, now_us);
-        /* §12.2: cohort complete → filled (+ restart if more is buffered);
-         * cohort incomplete → the anchored timer keeps its deadline. */
-        period_end_if_done(f, &f->stats.gap_filled_count);
-        period_start_if_needed(rx, f, now_us);
-        return REORDER_DELIVERED;
+        return deliver_in_order(rx, f, pkt, len, now_us);
     }
 
     if (seq < f->expected) { /* late */
@@ -1276,7 +1283,7 @@ on_reordered(mqvpn_reorder_rx_t *rx, mqvpn_reorder_flow_t *f, uint64_t seq, uint
     reorder_process_result res = process_reorder_packet(rx, f, seq, pkt, len, now_us);
 
     /* 4. ACK demotion (§11.6). Only real traffic (delivered / buffered / late)
-     *    feeds the classifier; anomalous drops (too_far_ahead / limit / pool /
+     *    feeds the classifier; anomalous drops (limit / pool /
      *    duplicate) neither count nor trigger demote (§24.9 line 1122).
      *    classify_update returns a JUDGMENT only; on CLASSIFY_DEMOTED the caller
      *    flushes the REMAINING buffer (the current packet was already handled by

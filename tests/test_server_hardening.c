@@ -875,11 +875,13 @@ scenario_backpressure(void)
     CHECK(tun_send(&e, ip_b) == MQVPN_OK && dgram_sent(&e) == before + 1,
           "B's downlink still forwarded while A is blocked");
 
-    /* Block B as well: now every session is blocked, TUN reading pauses. */
+    /* Flood B as well: each session's datagram queue absorbs the overload
+     * and drops from its largest flow, so TUN reading never pauses (the
+     * all-blocked pause is left to a session that has no queue). */
     again = 0;
-    for (int i = 0; i < 200000 && !again; i++)
+    for (int i = 0; i < 20000 && !again; i++)
         again = (tun_send(&e, ip_b) == MQVPN_ERR_AGAIN);
-    CHECK(again && tun_readable(&e) == 0, "all sessions blocked -> TUN paused");
+    CHECK(!again && tun_readable(&e) == 1, "both flooded: queues drop, no TUN pause");
 
     env_stop(&e);
 }

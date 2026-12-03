@@ -75,7 +75,9 @@ data class MqvpnConfig(
      * Discover the path MTU: packets start at a size every path carries and
      * grow while larger probes get through, and go back down if the path
      * gets smaller. The server must enable it too. Android sets the TUN MTU
-     * once, when the tunnel comes up, so it stays at 1280 here: the tunnel
+     * once, when the tunnel comes up, and keeps that value: normally 1280
+     * with this on (less on an IPv4-only tunnel over a path that carries
+     * less), below the roughly 1382 it gets with this off. The tunnel
      * survives a path that gets smaller, but uploads do not use a larger
      * discovered size.
      */
@@ -87,6 +89,23 @@ data class MqvpnConfig(
     val cellularPathEnabled: Boolean = true,
     /** Use Ethernet networks as paths. Fixed when the tunnel starts. */
     val ethernetPathEnabled: Boolean = true,
+    /**
+     * Wi-Fi networks join as backup paths under [Scheduler.FAILOVER], used
+     * only while no other path works. Fixed when the tunnel starts.
+     */
+    val wifiPathBackup: Boolean = false,
+    /** Cellular networks are backups; see [wifiPathBackup]. */
+    val cellularPathBackup: Boolean = true,
+    /** Ethernet networks are backups; see [wifiPathBackup]. */
+    val ethernetPathBackup: Boolean = false,
+    /** Bluetooth networks are backups; see [wifiPathBackup]. */
+    val bluetoothPathBackup: Boolean = false,
+    /**
+     * Pin of the server's public key (43 base64url characters, as in an mqvpn:// link).
+     * When set, the server is accepted only if its certificate key matches; the CA
+     * store and the certificate's names are not consulted. Cannot be combined with [insecure].
+     */
+    val serverPin: String? = null,
 ) : Parcelable {
 
     @Serializable
@@ -95,6 +114,9 @@ data class MqvpnConfig(
         WLB(1),
         BACKUP_FEC(3), // this fork's mqvpn_scheduler_t values
         WLB_UDP_PIN(5),
+
+        /** One path carries the traffic; networks marked as backups (cellular by default) are used only while no other path works. */
+        FAILOVER(2), // this fork's MQVPN_SCHED_BACKUP
     }
 
     @Serializable

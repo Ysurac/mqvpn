@@ -359,7 +359,7 @@ setup_killswitch(platform_ctx_t *p)
      * loaded anchor. "active=0 but rules loaded" would be unrecoverable
      * until the next startup flush (cleanup_killswitch early-returns on
      * !killswitch_active), so take the conservative Linux-canon shape
-     * (killswitch.c:57-60) on load failure too: mark active and unwind.
+     * (Linux's setup_killswitch()) on load failure too: mark active and unwind.
      * One extra flush of an empty/absent anchor is harmless. */
     p->ks_pf_token[0] = '\0'; /* before the failure path below can reach cleanup */
     const char *load_argv[] = {"pfctl", "-a", MQVPN_PF_ANCHOR, "-f", "-", NULL};
@@ -378,7 +378,7 @@ setup_killswitch(platform_ctx_t *p)
      * the anchor flush and leave the block-everything rules resident (and
      * live, if pf happens to already be enabled by another holder), with
      * no later call site left to remove them. Exactly the pattern Linux's
-     * setup_killswitch uses on its own first failure (killswitch.c:57-60). */
+     * setup_killswitch uses on its own first failure (linux/killswitch.c). */
     char cap[256];
     const char *enable_argv[] = {"pfctl", "-E", NULL};
     if (run_pfctl_capture(enable_argv, cap, sizeof(cap)) < 0) {

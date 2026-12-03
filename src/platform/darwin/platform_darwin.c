@@ -9,7 +9,7 @@
  *   - utun device creation and I/O (tun_utun.c)
  *   - UDP path sockets, one slot each (path_table.c); datagrams go through the bundled
  *     POSIX transport (mqvpn_bind_posix), one syscall per datagram here
- *   - Signal handling (SIGINT/SIGTERM)
+ *   - Signal handling (posix/stop_signals.h)
  *
  * Structurally cloned from platform_linux.c's client run loop. Client mode
  * is fully wired: routing, killswitch, and DNS are ported (routing.c,
@@ -207,8 +207,8 @@ cb_tunnel_config_ready(const mqvpn_tunnel_info_t *info, void *user_ctx)
 
     /* Start periodic dropped-path re-add timer. Carrier-up route events
      * fire only once and `netmon_try_readd_removed_path()` can fail synchronously
-     * (e.g. xqc_conn_create_path returning -XQC_EMP_NO_AVAIL_PATH_ID before
-     * the server has distributed enough CIDs). Without this timer the slot
+     * (e.g. re-adding is deferred while the interface has no route to the
+     * server yet). Without this timer the slot
      * would sit in CLOSED_DROPPED indefinitely — no further route event
      * arrives because IP and link state never change again. The library's
      * tick_drive_retry_timer only services CREATE_WAIT/DEGRADED, not
@@ -235,7 +235,7 @@ fail:
      * connection dropping, not a host the client cannot configure. Mark fatal
      * so the event loop exits non-zero once the disconnect below reaches
      * CLOSED, and leave it to the supervisor. Same as the Windows twin
-     * (platform_windows.c:232-238, its rc at :703). */
+     * (platform_windows.c cb_tunnel_config_ready, its rc in win_platform_run_client). */
     p->fatal_error = PLATFORM_FATAL_TUNNEL_SETUP;
     p->shutting_down = 1;
     mqvpn_client_disconnect(p->client);
@@ -271,8 +271,7 @@ cb_state_changed(mqvpn_client_state_t old_state, mqvpn_client_state_t new_state,
          * to reset here. Library handles slot recycling across reconnects.
          * Each slot's recover_failures IS reset — Level-2 reconnect creates
          * a fresh xquic conn with fresh path_id namespace, so prior failures
-         * (e.g. -XQC_EMP_NO_AVAIL_PATH_ID due to CID lag) shouldn't count
-         * against the new connection's retry budget. */
+         * shouldn't count against the new connection's retry budget. */
         for (int i = 0; i < p->n_paths; i++)
             p->paths[i].recover_failures = 0;
         if (p->ev_status) event_del(p->ev_status); /* pause — reused on reconnect */
@@ -560,7 +559,7 @@ darwin_platform_run_client(const mqvpn_client_cfg_t *cfg)
      * default disposition killed cleanup's `pfctl -F all` on its ALTQ
      * banner before the flush ran (hardware-reproduced), leaving the kill
      * switch loaded after exit. */
-    signal(SIGPIPE, SIG_IGN);
+    mqvpn_ignore_sigpipe();
 
     int rc = 1;
     platform_ctx_t ctx;
@@ -628,7 +627,11 @@ darwin_platform_run_client(const mqvpn_client_cfg_t *cfg)
     }
 
     /* Shared CLI→library bridge (vpn_client.h). */
-    mqvpn_platform_apply_client_config(lib_cfg, cfg);
+    if (mqvpn_platform_apply_client_config(lib_cfg, cfg) != MQVPN_OK) {
+        LOG_ERR("invalid server pin; refusing to start");
+        mqvpn_config_free(lib_cfg);
+        return 1;
+    }
     if (cfg->pinned_pubkey &&
         mqvpn_config_set_pinned_pubkey(lib_cfg, cfg->pinned_pubkey) != MQVPN_OK) {
         LOG_ERR("invalid PinnedPubkey \"%s\": expected base64 SHA-256 pins "
@@ -670,7 +673,8 @@ darwin_platform_run_client(const mqvpn_client_cfg_t *cfg)
     }
 
     /* Create UDP sockets: one slot per configured interface, or one "any" slot */
-    if (platform_paths_open(&ctx, cfg->n_paths, cfg->path_ifaces) < 0) goto cleanup;
+    if (platform_paths_open(&ctx, cfg->n_paths, cfg->path_ifaces, cfg->path_backup) < 0)
+        goto cleanup;
 
     /* Register paths with library and create socket events */
     for (int i = 0; i < ctx.n_paths; i++) {
@@ -724,10 +728,7 @@ darwin_platform_run_client(const mqvpn_client_cfg_t *cfg)
     setup_route_socket(&ctx);
 
     /* Signal handlers */
-    ctx.ev_sigint = evsignal_new(ctx.eb, SIGINT, on_signal, &ctx);
-    ctx.ev_sigterm = evsignal_new(ctx.eb, SIGTERM, on_signal, &ctx);
-    event_add(ctx.ev_sigint, NULL);
-    event_add(ctx.ev_sigterm, NULL);
+    mqvpn_stop_signals_add(&ctx.stop_signals, ctx.eb, on_signal, &ctx);
 
     /* Tick timer */
     ctx.ev_tick = event_new(ctx.eb, -1, 0, on_tick_timer, &ctx);
@@ -802,14 +803,7 @@ cleanup:
         event_del(ctx.ev_tick);
         event_free(ctx.ev_tick);
     }
-    if (ctx.ev_sigint) {
-        event_del(ctx.ev_sigint);
-        event_free(ctx.ev_sigint);
-    }
-    if (ctx.ev_sigterm) {
-        event_del(ctx.ev_sigterm);
-        event_free(ctx.ev_sigterm);
-    }
+    mqvpn_stop_signals_free(&ctx.stop_signals);
     if (ctx.ev_status) {
         event_del(ctx.ev_status);
         event_free(ctx.ev_status);

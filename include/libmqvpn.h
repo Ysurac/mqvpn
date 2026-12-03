@@ -5,7 +5,7 @@
  * libmqvpn — Multipath QUIC VPN library
  *
  * Public API header (single file).
- * Version: 0.20.0 (callback ABI version 3)
+ * Version: 0.21.0 (callback ABI version 3)
  *
  * Thread safety: All functions must be called from a single thread
  * (the "tick thread"). Debug builds assert this (ASSERT_TICK_THREAD inside the library).
@@ -38,7 +38,7 @@ extern "C" {
 /* ─── Version ─── */
 
 #define MQVPN_VERSION_MAJOR 0
-#define MQVPN_VERSION_MINOR 20
+#define MQVPN_VERSION_MINOR 21
 #define MQVPN_VERSION_PATCH 0
 
 /* ─── ABI ─── */
@@ -48,10 +48,10 @@ extern "C" {
 /* ─── Capacity constants ─── */
 
 /* Named users (auth table) and the per-call client arrays of the status
- * API. 253 = every client address a /24 pool can hand out (.1 is the
- * server's), so get_status can report every concurrent session. Not part
- * of any public struct layout: the arrays are caller-bounded. */
-#define MQVPN_MAX_USERS 253
+ * API. 254 = MQVPN_ADDR_POOL_MAX, the largest MaxClients, so get_status can
+ * report every concurrent session. Not part of any public struct layout:
+ * the arrays are caller-bounded. */
+#define MQVPN_MAX_USERS 254
 /* ABI-FROZEN per platform — do not bump. MQVPN_MAX_PATHS is baked into the
  * layout of public structs (mqvpn_client_info_t embeds
  * paths[MQVPN_MAX_PATHS] by value), and the library fills that array
@@ -234,6 +234,9 @@ typedef enum {
     MQVPN_SCHED_MINRTT = 0,
     MQVPN_SCHED_WLB = 1,
     MQVPN_SCHED_BACKUP = 2,
+    /* Upstream mqvpn's name for MQVPN_SCHED_BACKUP (its value there is 4,
+     * which is MQVPN_SCHED_RAP here). */
+    MQVPN_SCHED_FAILOVER = MQVPN_SCHED_BACKUP,
     MQVPN_SCHED_BACKUP_FEC =
         3, /* FEC repair on standby path. Requires XQC_ENABLE_FEC build. */
     MQVPN_SCHED_RAP = 4,
@@ -337,8 +340,9 @@ MQVPN_API const char *mqvpn_client_state_string(mqvpn_client_state_t state);
  *               with the path PENDING (CLOSED on a permanent create failure).
  *   ACTIVE    → validated and usable. Entered only from PENDING, once
  *               validation completes asynchronously.
- *   STANDBY   → validated backup path: under MQVPN_SCHED_BACKUP_FEC, paths
- *               validated after connection setup land here instead of ACTIVE.
+ *   STANDBY   → validated backup path: under MQVPN_SCHED_FAILOVER and
+ *               MQVPN_SCHED_BACKUP_FEC, a backup path (MQVPN_PATH_FLAG_BACKUP)
+ *               lands here instead of ACTIVE.
  *   DEGRADED  → xquic closed a validated path (xquic_path_live==0); the
  *               transport is still attached and the library retries it.
  *   CLOSED    → one of:
@@ -378,15 +382,18 @@ MQVPN_API const char *mqvpn_path_status_string(mqvpn_path_status_t status);
  *                     created; PATH_CHALLENGE validation will complete async
  *                     and the slot will land in ACTIVE/STANDBY when xquic
  *                     reports XQC_PATH_STATE_ACTIVE), OR multipath wasn't
- *                     ready yet and activation will fire from
- *                     cb_ready_to_create_path when handshake completes.
- *                     In both cases the caller keeps the transport (the ctx
+ *                     ready yet, or xquic had no path ID for a new path yet
+ *                     (-XQC_EMP_NO_AVAIL_PATH_ID: the server has not yet
+ *                     acknowledged our CIDs for the next path ID, or granted
+ *                     more path IDs), and activation will fire from
+ *                     cb_ready_to_create_path once xquic has one.
+ *                     In every case the caller keeps the transport (the ctx
  *                     stays installed; the library releases it via
  *                     mqvpn_client_on_platform_path_released() or destroy()).
  *
- *   TRANSIENT_FAIL  — xqc_conn_create_path returned a recoverable error
- *                     (e.g. -XQC_EMP_NO_AVAIL_PATH_ID — server hasn't
- *                     distributed CIDs yet). The library's tick recovery
+ *   TRANSIENT_FAIL  — xqc_conn_create_path returned another recoverable
+ *                     error (e.g. -XQC_CLOSING while the connection
+ *                     closes). The library's tick recovery
  *                     loop will retry with exponential backoff. A handle
  *                     was allocated, so the library owns the ctx: a
  *                     platform that rolls back here must do it with
@@ -722,6 +729,21 @@ typedef struct {
     void (*egress_fd_register)(int fd, int want_read, int want_write, void *fd_ctx,
                                void *user_ctx);
     void (*egress_fd_unregister)(int fd, void *user_ctx);
+
+    /* The server's own addresses, for the connect-tcp egress ACL — appended
+     * under ABI 3 (additive struct_size growth; OPTIONAL). Called once per
+     * connect-tcp request for each destination it reaches: the target, and
+     * the IPv4 address inside a NAT64 64:ff9b::/96 or 6to4 2002::/16 target.
+     * dst is an AF_INET or AF_INET6 sockaddr with port 0. Return 1 if
+     * packets to dst would be delivered to this host, 0 if not, < 0 if that
+     * cannot be told. A local destination is refused like the built-in
+     * private ranges unless EgressAllow covers it, and < 0 counts as local
+     * (fail closed). NULL disables the check: a platform that leaves it NULL
+     * lets clients reach services on the server host through its own
+     * addresses. Runs on the tick thread, so it must answer without waiting;
+     * the Linux platform asks the kernel with one RTM_GETROUTE. */
+    int (*egress_dst_is_local)(const struct sockaddr *dst, socklen_t dst_len,
+                               void *user_ctx);
 } mqvpn_server_callbacks_t;
 
 #define MQVPN_SERVER_CALLBACKS_INIT                      \
@@ -744,6 +766,13 @@ MQVPN_API int mqvpn_config_set_auth_key(mqvpn_config_t *cfg, const char *key);
 MQVPN_API int mqvpn_config_set_auth_username(mqvpn_config_t *cfg, const char *username);
 MQVPN_API int mqvpn_config_add_user(mqvpn_config_t *cfg, const char *username,
                                     const char *key);
+/* Like mqvpn_config_add_user, with an optional fixed tunnel IPv4 ("a.b.c.d") for the
+ * user. ip == NULL keeps an existing user's address (a new user gets none). An invalid
+ * address, 0.0.0.0, one already held by another user, an address for the name
+ * "(global)" (the identity of global-key logins), or a name of 64 bytes or more
+ * returns MQVPN_ERR_INVALID_ARG and changes nothing. */
+MQVPN_API int mqvpn_config_add_user_ip(mqvpn_config_t *cfg, const char *username,
+                                       const char *key, const char *ip);
 MQVPN_API int mqvpn_config_remove_user(mqvpn_config_t *cfg, const char *username);
 /* Set a fixed (pinned) IPv4 address for a user. The address is excluded from the
  * dynamic pool so other clients cannot receive it.  Pass ip="" to clear. */
@@ -781,6 +810,24 @@ MQVPN_API int mqvpn_config_set_request_server_scheduler(mqvpn_config_t *cfg, int
 MQVPN_API int mqvpn_config_set_cc(mqvpn_config_t *cfg, mqvpn_cc_t cc);
 MQVPN_API int mqvpn_config_set_fec(mqvpn_config_t *cfg, int enable);
 MQVPN_API int mqvpn_config_set_fec_scheme(mqvpn_config_t *cfg, mqvpn_fec_scheme_t scheme);
+
+/* A parsed mqvpn://HOST[:PORT]?key=<auth key>[&pin=<pin>] connection link. */
+typedef struct mqvpn_link_s {
+    uint32_t struct_size; /* caller sets sizeof(mqvpn_link_t) before the call */
+    char host[256];       /* IPv4, IPv6 without brackets, or hostname */
+    int port;             /* 443 when the link has none */
+    char auth_key[256];   /* percent-decoded */
+    char pin[44];         /* "" when the link has no pin */
+} mqvpn_link_t;
+
+/* Parse only; touches no config. Form: mqvpn://HOST[:PORT]?key=...&pin=...
+ * (an IPv6 host is written in brackets in the link and returned without them).
+ * key is required, pin optional. Values are percent-decoded once; outside an
+ * escape only A-Z a-z 0-9 - . _ ~ may appear. key and pin are the only
+ * parameters, matched exactly in lower case: any other name (PIN, xpin, an
+ * empty one, ...) is rejected. Strict: anything ambiguous or malformed is an
+ * error. On error returns MQVPN_ERR_INVALID_ARG and leaves *out unchanged. */
+MQVPN_API int mqvpn_link_parse(const char *link, mqvpn_link_t *out);
 
 /* Reinjection (speculative multipath duplication of unacked data). OFF by
  * default. The deadline-mode params are validated as a group: srtt_factor_pct
@@ -1035,9 +1082,9 @@ MQVPN_API int mqvpn_config_set_clock(mqvpn_config_t *cfg, mqvpn_clock_fn clock_f
  * full TLS handshake, on the thread that drives tick(); it must not re-enter
  * libmqvpn. A resumed TLS 1.3 session would reuse the original decision
  * without calling it again (the client does not feed session tickets back
- * today, so every handshake is a full one). When set, the verifier is the
- * sole judge of chain and hostname — the library's root store is not
- * consulted. When unset, the library verifies against its default root
+ * today, so every handshake is a full one). When set and no pin is set, the
+ * verifier is the sole judge of chain and hostname — the library's root store
+ * is not consulted. When unset, the library verifies against its default root
  * paths (by default /etc/ssl/cert.pem and /etc/ssl/certs from the
  * build-time OPENSSLDIR, overridable with SSL_CERT_FILE / SSL_CERT_DIR; on
  * macOS that is the system-provided bundle, not the Keychain). Platforms
@@ -1049,13 +1096,26 @@ MQVPN_API int mqvpn_config_set_clock(mqvpn_config_t *cfg, mqvpn_clock_fn clock_f
  * client then goes to CLOSED even with reconnect enabled. insecure=1
  * checks nothing, so it never reports MQVPN_ERR_TLS, and
  * takes precedence over a verifier (a WARN is logged at client creation).
- * Passing fn=NULL restores library-side verification (ctx is ignored). ctx
+ * Passing fn=NULL restores library-side verification when no pin is set
+ * (ctx is ignored). ctx
  * must stay valid until the client is destroyed (the config is copied at
- * client creation). */
+ * client creation). When a server pin is set (mqvpn_config_set_server_pin),
+ * the verifier is not called: the pin is the sole judge (hostname, expiry and
+ * issuer are not looked at). The pin is checked on every full handshake;
+ * whoever adds session resumption must not skip the check on a pinned
+ * connection. */
 typedef int (*mqvpn_cert_verify_fn)(const uint8_t *const certs[], const size_t cert_len[],
                                     size_t n_certs, const char *hostname, void *ctx);
 MQVPN_API int mqvpn_config_set_cert_verifier(mqvpn_config_t *cfg, mqvpn_cert_verify_fn fn,
                                              void *ctx);
+
+/* Client only. Pin the server by its public key: pin is the 43-character
+ * base64url SHA-256 of the server leaf certificate's SubjectPublicKeyInfo.
+ * NULL or "" clears it. A malformed pin returns MQVPN_ERR_INVALID_ARG and
+ * changes nothing: the caller MUST check the result and not create a client,
+ * or the connection is unpinned. Precedence: insecure > pin > verifier > root
+ * store. See mqvpn_config_set_cert_verifier for what a pin replaces. */
+MQVPN_API int mqvpn_config_set_server_pin(mqvpn_config_t *cfg, const char *pin);
 
 /* Server-only config */
 MQVPN_API int mqvpn_config_set_listen(mqvpn_config_t *cfg, const char *addr, int port);
@@ -1064,6 +1124,8 @@ MQVPN_API int mqvpn_config_set_subnet6(mqvpn_config_t *cfg, const char *cidr6);
 MQVPN_API int mqvpn_config_set_tls_cert(mqvpn_config_t *cfg, const char *cert,
                                         const char *key);
 MQVPN_API int mqvpn_config_set_tls_ciphers(mqvpn_config_t *cfg, const char *ciphers);
+/* max is 1..254, the size of the server's address pool; any other value returns
+ * MQVPN_ERR_INVALID_ARG and changes nothing. */
 MQVPN_API int mqvpn_config_set_max_clients(mqvpn_config_t *cfg, int max);
 /* Most established tunnels one credential may hold at once (0 = unlimited,
  * the default). The credential is the configured user, or the global key
@@ -1254,7 +1316,9 @@ MQVPN_API int mqvpn_client_on_platform_path_released(mqvpn_client_t *client,
  * recovery timer is cancelled. Retry counter resets after 30s stability.
  *
  * Returns MQVPN_OK, MQVPN_ERR_INVALID_ARG, MQVPN_ERR_INVALID_STATE, or
- * MQVPN_ERR_ENGINE.
+ * MQVPN_ERR_ENGINE. MQVPN_ERR_ENGINE means xquic refused the new path; when
+ * it refused only because it has no path ID for it yet, the library creates
+ * the path once xquic has one, without a second call.
  * Thread safety: must be called from the tick thread (same as all other APIs).
  */
 MQVPN_API int mqvpn_client_reactivate_path(mqvpn_client_t *client,
@@ -1312,7 +1376,11 @@ MQVPN_API int mqvpn_client_get_paths(const mqvpn_client_t *client, mqvpn_path_in
 MQVPN_API int mqvpn_client_get_interest(const mqvpn_client_t *client,
                                         mqvpn_interest_t *out);
 
-/* Set resolved server address (must be called before connect) */
+/* Set resolved server address (must be called before connect). It is also
+ * the address the hybrid classifier keeps on the raw lane (TCP to it never
+ * enters the TCP lane), and calling this again replaces it for both. An
+ * addrlen shorter than a sockaddr_in or longer than a sockaddr_storage
+ * returns MQVPN_ERR_INVALID_ARG and changes nothing. */
 MQVPN_API int mqvpn_client_set_server_addr(mqvpn_client_t *client,
                                            const struct sockaddr *addr,
                                            socklen_t addrlen);
@@ -1408,11 +1476,18 @@ MQVPN_API int mqvpn_server_get_n_clients(const mqvpn_server_t *server);
 MQVPN_API int mqvpn_server_add_user(mqvpn_server_t *server, const char *username,
                                     const char *key);
 
-/* Remove a user and close its active sessions. A server that was created with
- * a credential, or that had one added, keeps requiring auth after the last
- * credential is removed: every new request is then refused until a user is
- * added. Only a server that never had a credential admits clients without
- * auth. */
+/* Like mqvpn_server_add_user, with an optional fixed tunnel IPv4 for the user; ip as in
+ * mqvpn_config_add_user_ip, and it must also be a client address of the server's pool
+ * (else MQVPN_ERR_INVALID_ARG, nothing changed). ip == NULL on an existing user changes
+ * only the key. When the user's address changes, its live sessions are closed so they
+ * reconnect, and a session of another user holding the new address is closed too. */
+MQVPN_API int mqvpn_server_add_user_ip(mqvpn_server_t *server, const char *username,
+                                       const char *key, const char *ip);
+
+/* Remove a user and close its sessions. A server that has held a credential
+ * (a global key or a user) keeps requiring one: after the last user of a
+ * server without a global key is removed, every client is refused until a
+ * user is added again. */
 MQVPN_API int mqvpn_server_remove_user(mqvpn_server_t *server, const char *username);
 
 /* Assign or clear a fixed (pinned) IP for a user at runtime.

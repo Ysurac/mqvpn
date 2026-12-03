@@ -42,7 +42,8 @@ setup() {
     mapfile -t nat_values <<< "$nat_config"
     local SUBNET="${nat_values[0]}" SUBNET6="${nat_values[1]}" TUN_NAME="${nat_values[2]:-mqvpn0}"
 
-    sysctl -w net.ipv4.ip_forward=1 >/dev/null
+    # Already on: skip the write (read-only inside a container).
+    [ "$(sysctl -n net.ipv4.ip_forward)" = 1 ] || sysctl -w net.ipv4.ip_forward=1 >/dev/null
 
     # MASQUERADE by source subnet on every egress except the tunnel itself,
     # not on the interface that held the default route at start: that one
@@ -59,7 +60,8 @@ setup() {
 
     # IPv6 forwarding + FORWARD + NAT66 rules
     if [ -n "$SUBNET6" ]; then
-        sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null
+        [ "$(sysctl -n net.ipv6.conf.all.forwarding)" = 1 ] ||
+            sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null
         ip6tables -I FORWARD -i "$TUN_NAME" -s "$SUBNET6" -j ACCEPT \
             -m comment --comment "$COMMENT"
         ip6tables -I FORWARD -o "$TUN_NAME" -d "$SUBNET6" -j ACCEPT \

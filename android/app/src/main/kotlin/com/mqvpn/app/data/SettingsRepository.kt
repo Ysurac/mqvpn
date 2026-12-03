@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
@@ -50,6 +51,9 @@ class SettingsRepository @Inject constructor(
         val PATH_ETHERNET = booleanPreferencesKey("path_ethernet")
         val AUTO_RECONNECT = booleanPreferencesKey("auto_reconnect")
         val SCHEDULER = stringPreferencesKey("scheduler")
+        val BACKUP_PATHS = stringSetPreferencesKey("backup_paths")
+        val SERVER_PIN = stringPreferencesKey("server_pin")
+        val PMTUD = booleanPreferencesKey("pmtud")
         val SCHEMA = intPreferencesKey("settings_schema_version")
     }
 
@@ -104,6 +108,9 @@ class SettingsRepository @Inject constructor(
                 pathEthernet = prefs[Keys.PATH_ETHERNET] ?: defaults.pathEthernet,
                 autoReconnect = prefs[Keys.AUTO_RECONNECT] ?: defaults.autoReconnect,
                 scheduler = prefs[Keys.SCHEDULER] ?: defaults.scheduler,
+                backupPaths = prefs[Keys.BACKUP_PATHS] ?: defaults.backupPaths,
+                serverPin = prefs[Keys.SERVER_PIN] ?: defaults.serverPin,
+                pmtud = prefs[Keys.PMTUD] ?: defaults.pmtud,
             )
         }
 
@@ -112,6 +119,7 @@ class SettingsRepository @Inject constructor(
             prefs[Keys.SERVER_ADDRESS] = newSettings.serverAddress
             prefs[Keys.SERVER_PORT] = newSettings.serverPort
             prefs[Keys.TLS_SERVER_NAME] = newSettings.tlsServerName
+            prefs[Keys.SERVER_PIN] = newSettings.serverPin
             prefs[Keys.AUTH_KEY] = newSettings.authKey
             prefs[Keys.INSECURE] = newSettings.insecure
             prefs[Keys.KILL_SWITCH] = newSettings.killSwitch
@@ -128,6 +136,8 @@ class SettingsRepository @Inject constructor(
             prefs[Keys.PATH_ETHERNET] = newSettings.pathEthernet
             prefs[Keys.AUTO_RECONNECT] = newSettings.autoReconnect
             prefs[Keys.SCHEDULER] = newSettings.scheduler
+            prefs[Keys.BACKUP_PATHS] = newSettings.backupPaths
+            prefs[Keys.PMTUD] = newSettings.pmtud
         }
     }
 }

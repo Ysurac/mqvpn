@@ -57,6 +57,7 @@ _Static_assert(MQVPN_MAX_USERS >= MQVPN_ADDR_POOL_MAX - 1,
 #include "json_util.h" /* mqvpn_user_name_ok */
 #include "flow_sched.h"
 #include "mqvpn_path_label.h"
+#include "dgram_fq.h"
 #include "icmp.h"
 #include "reorder.h"
 #include "reorder_gate.h"
@@ -68,9 +69,7 @@ _Static_assert(MQVPN_MAX_USERS >= MQVPN_ADDR_POOL_MAX - 1,
 
 /* ─── Constants ─── */
 
-#define PACKET_BUF_SIZE  65536
-#define MASQUE_FRAME_BUF (PACKET_BUF_SIZE + 16)
-#define MAX_CAPSULE_BUF  65536
+#define MAX_CAPSULE_BUF 65536
 
 /* ─── Forward declarations ─── */
 
@@ -177,7 +176,17 @@ struct svr_conn_s {
     size_t dgram_mss;
     uint64_t dgram_lost_cnt;
     uint64_t dgram_acked_cnt;
-    uint64_t dgram_dropped_cnt; /* refused by xquic (-XQC_EAGAIN) */
+    uint64_t dgram_dropped_cnt; /* refused by xquic, or dropped by dgram_fq */
+    /* Datagrams xquic could not take yet, one FIFO per flow (dgram_fq.h);
+     * created on the first refusal, freed with the session. */
+    mqvpn_dgram_fq_t *dgram_fq;
+    uint64_t dgram_fq_dropped_logged;
+    uint64_t dgram_fq_dropped_counted; /* queue drops in dgram_dropped_cnt */
+    uint64_t src_mismatch_cnt;         /* inner src not the assigned address (v4 + v6) */
+    /* Bumped by svr_session_release. A datagram send can run the connection
+     * logic and end the session, so a sender checks it before it touches
+     * what it took from the session (the reorder peek) before the send. */
+    uint32_t session_gen;
 
     /* Wall-clock time the CONNECT-IP request was accepted (control API) */
     uint64_t connected_at_us;
@@ -185,9 +194,11 @@ struct svr_conn_s {
     /* ICMP error rate limit for errors this session's traffic causes (both
      * directions), so one client cannot use up the budget, and with it the
      * PTB / Frag-Needed signals, of every other client. The server-wide
-     * s->ptb_bucket now only covers errors no session can be charged with
-     * (destination not assigned to anyone). */
+     * s->err_bucket only covers errors no session can be charged with
+     * (destination not assigned to anyone). Packet Too Big has its own
+     * bucket, so expiring packets cannot starve path MTU discovery. */
     mqvpn_ptb_bucket_t icmp_bucket;
+    mqvpn_ptb_bucket_t ptb_bucket;
 
     /* Peer-triggered log lines (svr_log_rl_allow): spoofed inner source,
      * per-capsule INFO. And failed auth attempts on this connection, which is
@@ -233,6 +244,8 @@ static void svr_reorder_deliver(const uint8_t *pkt, size_t len, void *ctx);
 /* Forward decl: per-conn context teardown (defined with the H3 close path) —
  * cb_refuse frees pre-H3 contexts through it, ahead of its definition. */
 static void svr_conn_free(svr_conn_t *conn);
+
+static void svr_fq_count_drops(svr_conn_t *conn);
 
 /* Role of an inbound H3 request stream, decided at header parse.
  * Unrecognized requests keep ROLE_UNKNOWN, which now gets an explicit 501
@@ -353,8 +366,9 @@ struct mqvpn_server_s {
     int tun_mtu;
 
     /* ICMP error rate limit for errors no session can be charged with
-     * (destination not assigned); per-session errors use conn->icmp_bucket. */
-    mqvpn_ptb_bucket_t ptb_bucket;
+     * (destination not assigned); per-session errors use conn->icmp_bucket
+     * and conn->ptb_bucket. */
+    mqvpn_ptb_bucket_t err_bucket;
 
     /* Stats */
     uint64_t bytes_tx;
@@ -485,21 +499,6 @@ svr_compute_egress_fd_budget(uint32_t configured_max)
     return budget;
 }
 
-static int64_t
-now_ms_mono(void)
-{
-#ifdef _WIN32
-    LARGE_INTEGER freq, cnt;
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&cnt);
-    return (int64_t)(cnt.QuadPart * 1000 / freq.QuadPart);
-#else
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-#endif
-}
-
 #ifndef _MSC_VER
 static void server_log(mqvpn_server_t *s, mqvpn_log_level_t level, const char *fmt, ...)
     __attribute__((format(printf, 3, 4)));
@@ -586,7 +585,7 @@ static int
 svr_log_rl_allow(mqvpn_server_t *s, svr_log_rl_t *rl, uint32_t burst,
                  mqvpn_log_level_t level, const char *what)
 {
-    int64_t now = now_ms_mono();
+    int64_t now = mqvpn_clock_mono_ms();
     if (rl->count == 0 || now - rl->window_start_ms >= SVR_LOG_RL_WINDOW_MS) {
         if (rl->suppressed > 0)
             server_log(s, level, "%s: %u similar log lines suppressed", what,
@@ -623,22 +622,32 @@ svr_conn_set_dgram_blocked(mqvpn_server_t *s, svr_conn_t *conn, int blocked)
     s->n_dgram_blocked += blocked ? 1 : -1;
 }
 
-/* ─── ICMP PTB rate limiter ───
- * Thin wrapper around the shared bucket (src/reorder_gate.h, also used by
- * mqvpn_client.c) so the many call sites below stay untouched; only the
- * struct field and the refill logic itself moved. */
-
+/* ─── ICMP errors ───
+ * Send an ICMP(v6) Time Exceeded or Destination Unreachable about pkt from the
+ * pool's server address, rate-limited by `bucket`: the session the error is
+ * charged to (conn->icmp_bucket), or s->err_bucket when there is none (Packet
+ * Too Big goes through mqvpn_rgate_send_ptb). icmp.c refuses the packets no
+ * error may be sent about, except one to the pool subnet's broadcast address,
+ * which only the server can recognise (RFC 1812 4.3.2.7). Callers pass ip_ver
+ * 6 only with an IPv6 pool. Returns 1 if sent, so the caller can log it. */
 static int
-ptb_rate_allow(mqvpn_server_t *s)
+svr_send_icmp(mqvpn_server_t *s, mqvpn_ptb_bucket_t *bucket, mqvpn_tun_output_fn cb,
+              void *ctx, uint8_t ip_ver, uint8_t type, uint8_t code, const uint8_t *pkt,
+              size_t len)
 {
-    return mqvpn_ptb_bucket_allow(&s->ptb_bucket, now_ms_mono());
-}
-
-/* Per-session counterpart: errors caused by one session's traffic. */
-static int
-svr_conn_icmp_allow(svr_conn_t *conn)
-{
-    return mqvpn_ptb_bucket_allow(&conn->icmp_bucket, now_ms_mono());
+    if (ip_ver == 4) {
+        struct in_addr srv, dst;
+        memcpy(&dst.s_addr, pkt + 16, 4);
+        if (mqvpn_addr_pool_is_broadcast(&s->pool, &dst)) return 0;
+        mqvpn_addr_pool_server_addr(&s->pool, &srv);
+        return mqvpn_icmp_send_v4(cb, ctx, bucket, mqvpn_clock_mono_ms(),
+                                  (const uint8_t *)&srv.s_addr, type, code, 0, pkt,
+                                  len) == MQVPN_ICMP_SENT;
+    }
+    struct in6_addr srv6;
+    mqvpn_addr_pool_server_addr6(&s->pool, &srv6);
+    return mqvpn_icmp_send_v6(cb, ctx, bucket, mqvpn_clock_mono_ms(), srv6.s6_addr, type,
+                              code, 0, pkt, len) == MQVPN_ICMP_SENT;
 }
 
 /* ─── Thin wrapper: send ICMP packet via MASQUE datagram to client ─── */
@@ -854,6 +863,7 @@ cb_accept(xqc_engine_t *engine, xqc_connection_t *conn, const xqc_cid_t *cid,
     conn_ctx->tag = SVR_CONN_TAG;
     conn_ctx->server = s;
     mqvpn_ptb_bucket_init(&conn_ctx->icmp_bucket);
+    mqvpn_ptb_bucket_init(&conn_ctx->ptb_bucket);
     conn_ctx->eff_sched = mqvpn_sched_effective(s->config.scheduler);
     /* Issue the transport scope before xquic switches this connection's
      * sends to cb_write_socket (which happens as soon as we return 0).
@@ -1023,6 +1033,8 @@ static void
 svr_conn_free(svr_conn_t *conn)
 {
     if (!conn) return;
+    mqvpn_dgram_fq_free(conn->dgram_fq);
+    conn->dgram_fq = NULL;
     if (conn->reorder_tx) {
         mqvpn_reorder_tx_free(conn->reorder_tx);
         conn->reorder_tx = NULL;
@@ -1189,6 +1201,14 @@ svr_session_release(mqvpn_server_t *s, svr_conn_t *conn)
     conn->masque_stream_id = 0;
     conn->tunnel_established = 0;
     conn->peer_reorder_supported = 0;
+    conn->session_gen++;
+    /* packets queued for this tunnel must not reach a later one; this can run
+     * inside a send of the queue's own drain (see mqvpn_dgram_fq_free) */
+    svr_fq_count_drops(conn);
+    mqvpn_dgram_fq_free(conn->dgram_fq);
+    conn->dgram_fq = NULL;
+    conn->dgram_fq_dropped_logged = 0;
+    conn->dgram_fq_dropped_counted = 0;
 
     /* Tunnel-generation fence for the reorder shim: free the engines with the
      * session so packets buffered under the old tunnel (possibly a re-assigned
@@ -1208,6 +1228,36 @@ svr_session_release(mqvpn_server_t *s, svr_conn_t *conn)
     svr_check_session_invariants(s);
 }
 
+/* Drop a live session now and close its connection. The release is synchronous,
+ * so the slot and the address are free before the caller continues; the
+ * connection's later cb_h3_conn_close finds assigned_ip == 0 and does nothing. */
+static void
+svr_evict_session(mqvpn_server_t *s, svr_conn_t *conn)
+{
+    svr_session_release(s, conn);
+    xqc_h3_conn_close(s->engine, &conn->cid);
+}
+
+/* svr_auth_check matches a login to the first user holding the key, so a later
+ * user with the same key is never selected. Warn when that hides a reservation. */
+static void
+svr_warn_shared_keys(mqvpn_server_t *s)
+{
+    for (int i = 0; i < s->config.n_users; i++) {
+        if (s->config.user_keys[i][0] == '\0') continue;
+        for (int j = i + 1; j < s->config.n_users; j++) {
+            if (strcmp(s->config.user_keys[i], s->config.user_keys[j]) != 0) continue;
+            if (!s->config.user_fixed_ips[i][0] && !s->config.user_fixed_ips[j][0])
+                continue;
+            LOG_W(s,
+                  "users %s and %s share a key: logins are matched to %s, so %s's "
+                  "settings are never used",
+                  s->config.user_names[i], s->config.user_names[j],
+                  s->config.user_names[i], s->config.user_names[j]);
+        }
+    }
+}
+
 static int
 cb_h3_conn_close(xqc_h3_conn_t *h3_conn, const xqc_cid_t *cid, void *conn_user_data)
 {
@@ -1219,9 +1269,9 @@ cb_h3_conn_close(xqc_h3_conn_t *h3_conn, const xqc_cid_t *cid, void *conn_user_d
     svr_log_conn_stats(s, "server conn stats", conn->username, cid ? cid : &conn->cid);
     LOG_I(s,
           "server dgram summary: acked=%" PRIu64 " lost=%" PRIu64 " dropped=%" PRIu64
-          " (user=%s)",
+          " src_mismatch=%" PRIu64 " (user=%s)",
           conn->dgram_acked_cnt, conn->dgram_lost_cnt, conn->dgram_dropped_cnt,
-          conn->username);
+          conn->src_mismatch_cnt, conn->username);
 
     svr_session_release(s, conn);
 
@@ -1354,6 +1404,20 @@ svr_masque_send_503(xqc_h3_request_t *h3_request)
     return xqc_h3_request_send_headers(h3_request, &hdrs, 1) < 0 ? -1 : 0;
 }
 
+/* Pool offset of `ip` (dotted IPv4 inside the client pool, .1 included), or
+ * -1. Shared by set_user_fixed_ip and fixed_ip_available. */
+static int
+svr_fixed_ip_offset(const mqvpn_server_t *s, const char *ip, uint32_t *off)
+{
+    struct in_addr a;
+    if (inet_pton(AF_INET, ip, &a) != 1) return -1;
+    uint32_t base_h = ntohl(s->pool.base.s_addr);
+    uint32_t addr_h = ntohl(a.s_addr);
+    if (addr_h <= base_h || addr_h - base_h > s->pool.pool_size) return -1;
+    *off = addr_h - base_h;
+    return 0;
+}
+
 /* Index of `username`'s pinned (fixed) address in s->pinned_ips, or -1. */
 static int
 svr_pinned_index(const mqvpn_server_t *s, const char *username)
@@ -1446,7 +1510,7 @@ svr_masque_send_response(xqc_h3_request_t *h3_request, svr_stream_t *stream,
         conn->assigned_ip = s->pinned_ips[pinned_idx].ip;
         char ip_str[INET_ADDRSTRLEN];
         inet_ntop(AF_INET, &conn->assigned_ip, ip_str, sizeof(ip_str));
-        LOG_I(s, "assigned pinned IP %s for user '%s'", ip_str, conn->username);
+        LOG_I(s, "assigned fixed IP %s to user %s", ip_str, conn->username);
         goto ip_assigned;
     }
 
@@ -1676,10 +1740,10 @@ ip_assigned:;
              * (only a pinned offset can collide: set_user_fixed_ip reserves
              * with alloc_at, which fails while the address is live). Then
              * close the old conn. */
-            LOG_W(s,
-                  "fixed IP reused by a new connection, superseding the old one "
-                  "(user=%s old_user=%s)",
-                  conn->username, old->username);
+            char old_ip[INET_ADDRSTRLEN];
+            inet_ntop(AF_INET, &conn->assigned_ip, old_ip, sizeof(old_ip));
+            LOG_I(s, "user %s reconnected: closing the previous session holding %s",
+                  conn->username, old_ip);
             svr_session_release(s, old);
             if (s->engine) xqc_h3_conn_close(s->engine, &old->cid);
         }
@@ -2040,6 +2104,38 @@ svr_sched_refusal_reason(int xqc_rc)
     return xqc_rc == -XQC_ESTATE ? "paths" : "engine";
 }
 
+MQVPN_INTERNAL int
+mqvpn_server_test_pool_used(const mqvpn_server_t *s, uint32_t off)
+{
+    return off <= MQVPN_ADDR_POOL_MAX ? s->pool.used[off] : 0;
+}
+
+/* Test-only: the dropped count of the session holding pool offset off (the
+ * figure in its closing "server dgram summary" line), -1 without one. */
+MQVPN_INTERNAL int64_t
+mqvpn_server_test_dgram_dropped(const mqvpn_server_t *s, uint32_t off)
+{
+    if (off > MQVPN_ADDR_POOL_MAX || !s->sessions[off]) return -1;
+    return (int64_t)s->sessions[off]->dgram_dropped_cnt;
+}
+
+MQVPN_INTERNAL int64_t
+mqvpn_server_test_reorder_next_seq(mqvpn_server_t *s, uint32_t off, const uint8_t *pkt,
+                                   size_t len)
+{
+    svr_conn_t *conn = off <= MQVPN_ADDR_POOL_MAX ? s->sessions[off] : NULL;
+    if (!conn || !conn->reorder_tx) return -1;
+    mqvpn_reorder_tx_peek_t peek = {0};
+    size_t udp_mss = xqc_h3_ext_masque_udp_mss(conn->dgram_mss, conn->masque_stream_id);
+    if (mqvpn_reorder_tx_peek(conn->reorder_tx, pkt, len, now_us(), (uint32_t)udp_mss,
+                              &peek) != MQVPN_REORDER_TX_STAMP)
+        return -1;
+    uint8_t type, flags;
+    uint64_t seq;
+    mqvpn_reorder_wire_decode(peek.hdr, sizeof(peek.hdr), &type, &flags, &seq);
+    return (int64_t)seq;
+}
+
 MQVPN_INTERNAL const char *
 mqvpn_server_test_sched_refusal_reason(int xqc_rc)
 {
@@ -2299,6 +2395,27 @@ void
 svr_egress_fd_unregister(mqvpn_server_t *s, int fd)
 {
     if (s->cbs.egress_fd_unregister) s->cbs.egress_fd_unregister(fd, s->user_ctx);
+}
+
+int
+svr_egress_dst_is_local(mqvpn_server_t *s, uint8_t family, const uint8_t addr[16])
+{
+    if (!s->cbs.egress_dst_is_local) return 0;
+    struct sockaddr_storage dst;
+    memset(&dst, 0, sizeof(dst));
+    socklen_t len;
+    if (family == 6) {
+        struct sockaddr_in6 *d6 = (struct sockaddr_in6 *)&dst;
+        d6->sin6_family = AF_INET6;
+        memcpy(&d6->sin6_addr, addr, 16);
+        len = sizeof(*d6);
+    } else {
+        struct sockaddr_in *d4 = (struct sockaddr_in *)&dst;
+        d4->sin_family = AF_INET;
+        memcpy(&d4->sin_addr, addr, 4);
+        len = sizeof(*d4);
+    }
+    return s->cbs.egress_dst_is_local((struct sockaddr *)&dst, len, s->user_ctx);
 }
 
 uint64_t
@@ -2921,11 +3038,11 @@ cb_request_closing_notify(xqc_h3_request_t *h3_request, xqc_int_t err,
  * client and hand it to TUN. Shared by the RAW dispatch in cb_dgram_read AND the
  * reorder RX deliver() callback so reordered packets get IDENTICAL handling.
  *
- * Unlike the client helper, the server ADDITIONALLY (a) validates the inner
- * source address against the session's assigned IP (anti-spoof) and (b) emits
- * rate-limited ICMP Time-Exceeded back to the client via the datagram path. The
- * order is: src validation → TTL/ICMP (§5). `pkt[0..len)` is the bare inner IP
- * packet (no reorder header).
+ * Unlike the client helper, the server ADDITIONALLY validates the inner source
+ * address against the session's assigned IP (anti-spoof), and its rate-limited
+ * ICMP Time-Exceeded goes back to the client via the datagram path (the
+ * client's goes to its own TUN). The order is: src validation → TTL/ICMP (§5).
+ * `pkt[0..len)` is the bare inner IP packet (no reorder header).
  */
 static void
 forward_inner_ip(svr_conn_t *conn, const uint8_t *pkt, size_t len)
@@ -2939,24 +3056,22 @@ forward_inner_ip(svr_conn_t *conn, const uint8_t *pkt, size_t len)
     if (ip_ver == 4) {
         if (len < 20) return;
         if (memcmp(pkt + 12, &conn->assigned_ip.s_addr, 4) != 0) {
+            conn->src_mismatch_cnt++;
             if (svr_log_rl_allow(s, &conn->rl_spoof, 10, MQVPN_LOG_WARN,
                                  "src IP mismatch"))
                 LOG_W(s, "dropping packet: src IP mismatch (user=%s)", conn->username);
             return;
         }
         if (pkt[8] <= 1) {
-            if (mqvpn_icmp_error_allowed_v4(pkt, len) && svr_conn_icmp_allow(conn)) {
-                struct in_addr srv;
-                mqvpn_addr_pool_server_addr(&s->pool, &srv);
-                mqvpn_icmp_send_v4(send_icmp_via_datagram, conn,
-                                   (const uint8_t *)&srv.s_addr, 11, 0, 0, pkt, len);
+            if (svr_send_icmp(s, &conn->icmp_bucket, send_icmp_via_datagram, conn, 4, 11,
+                              0, pkt, len))
                 LOG_D(s, "sent ICMP Time Exceeded to client (user=%s)", conn->username);
-            }
             return;
         }
     } else if (ip_ver == 6) {
         if (len < 40) return;
         if (!conn->has_v6 || memcmp(pkt + 8, &conn->assigned_ip6, 16) != 0) {
+            conn->src_mismatch_cnt++;
             if (svr_log_rl_allow(s, &conn->rl_spoof, 10, MQVPN_LOG_WARN,
                                  "src IP mismatch"))
                 LOG_W(s, "dropping IPv6 packet: src IP mismatch (user=%s)",
@@ -2964,14 +3079,10 @@ forward_inner_ip(svr_conn_t *conn, const uint8_t *pkt, size_t len)
             return;
         }
         if (pkt[7] <= 1) {
-            if (s->pool.has_v6 && mqvpn_icmp_error_allowed_v6(pkt, len, 3, 0) &&
-                svr_conn_icmp_allow(conn)) {
-                struct in6_addr srv6;
-                mqvpn_addr_pool_server_addr6(&s->pool, &srv6);
-                mqvpn_icmp_send_v6(send_icmp_via_datagram, conn, srv6.s6_addr, 3, 0, 0,
-                                   pkt, len);
+            if (s->pool.has_v6 &&
+                svr_send_icmp(s, &conn->icmp_bucket, send_icmp_via_datagram, conn, 6, 3,
+                              0, pkt, len))
                 LOG_D(s, "sent ICMPv6 Time Exceeded to client (user=%s)", conn->username);
-            }
             return;
         }
     } else {
@@ -2983,15 +3094,7 @@ forward_inner_ip(svr_conn_t *conn, const uint8_t *pkt, size_t len)
     uint8_t *fwd_pkt = len <= sizeof(stack_buf) ? stack_buf : malloc(len);
     if (!fwd_pkt) return;
     memcpy(fwd_pkt, pkt, len);
-    if (ip_ver == 4) {
-        fwd_pkt[8]--;
-        uint32_t sum = ((uint32_t)fwd_pkt[10] << 8 | fwd_pkt[11]) + 0x0100;
-        sum = (sum & 0xFFFF) + (sum >> 16);
-        fwd_pkt[10] = (sum >> 8) & 0xFF;
-        fwd_pkt[11] = sum & 0xFF;
-    } else {
-        fwd_pkt[7]--;
-    }
+    mqvpn_ip_dec_ttl(fwd_pkt, ip_ver);
 
     s->bytes_rx += len;
     s->dgram_recv++;
@@ -3055,12 +3158,74 @@ cb_dgram_read(xqc_h3_conn_t *h3_conn, const void *data, size_t data_len, void *u
     }
 }
 
+static int
+svr_fq_send(void *ctx, uint32_t flow_hash, size_t stamp_off, uint8_t *frame, size_t len)
+{
+    svr_conn_t *conn = ctx;
+    uint64_t dgram_id;
+    uint8_t *out = frame;
+    mqvpn_rgate_verdict_t rv = MQVPN_RGATE_RAW;
+    mqvpn_reorder_tx_peek_t peek = {0};
+    uint32_t gen = conn->session_gen;
+    if (stamp_off) {
+        size_t udp_mss = 0;
+        if (conn->dgram_mss > 0)
+            udp_mss = xqc_h3_ext_masque_udp_mss(conn->dgram_mss, conn->masque_stream_id);
+        rv = mqvpn_rgate_restamp(conn->reorder_tx, conn->peer_reorder_supported,
+                                 conn->server->config.reorder.mode, frame, len, stamp_off,
+                                 now_us(), (uint32_t)udp_mss, &peek, &out, &len);
+        if (rv != MQVPN_RGATE_STAMP && rv != MQVPN_RGATE_RAW) return -1;
+    }
+    /* shortcut: a queued datagram keeps the DSCP of the last direct send (the
+     * queue does not store it); store it per entry if dscp scheduling of
+     * backlogged traffic matters. */
+    xqc_conn_set_dgram_flow_hash(xqc_h3_conn_get_xqc_conn(conn->h3_conn), flow_hash);
+    xqc_int_t xret = xqc_h3_ext_datagram_send(conn->h3_conn, out, len, &dgram_id,
+                                              mqvpn_dgram_qos_level(conn->eff_sched));
+    if (xret == -XQC_EAGAIN) {
+        if (out != frame) mqvpn_rgate_unmove(frame, stamp_off);
+        return MQVPN_DGRAM_FQ_AGAIN;
+    }
+    if (xret < 0) {
+        LOG_D(conn->server, "queued datagram send failed: xret=%d", xret);
+        return -1;
+    }
+    if (rv == MQVPN_RGATE_STAMP && conn->session_gen == gen)
+        mqvpn_reorder_tx_commit(conn->reorder_tx, &peek, now_us());
+    conn->server->dgram_sent++;
+    return 0;
+}
+
+/* Adds the packets the queue dropped since the last call (queue full, or a
+ * queued send that failed) to the session's dropped count. */
+static void
+svr_fq_count_drops(svr_conn_t *conn)
+{
+    if (!conn->dgram_fq) return;
+    uint64_t dropped = mqvpn_dgram_fq_dropped(conn->dgram_fq);
+    uint64_t n = dropped - conn->dgram_fq_dropped_counted;
+    conn->dgram_dropped_cnt += n;
+    conn->server->tun_drop_cnt += n;
+    conn->dgram_fq_dropped_counted = dropped;
+}
+
+static void
+svr_fq_drain(svr_conn_t *conn)
+{
+    if (!conn->dgram_fq || mqvpn_dgram_fq_empty(conn->dgram_fq)) return;
+    mqvpn_dgram_fq_drain(conn->dgram_fq, svr_fq_send, conn);
+    svr_fq_count_drops(conn);
+}
+
 static void
 cb_dgram_write(xqc_h3_conn_t *h3_conn, void *user_data)
 {
     (void)h3_conn;
     svr_conn_t *conn = (svr_conn_t *)user_data;
     if (!conn) return;
+    svr_fq_drain(conn);
+    /* still backlogged: stay blocked until a later notify empties the queue */
+    if (conn->dgram_fq && !mqvpn_dgram_fq_empty(conn->dgram_fq)) return;
     mqvpn_server_t *s = conn->server;
     int was_paused = svr_tun_paused(s);
     svr_conn_set_dgram_blocked(s, conn, 0);
@@ -3134,10 +3299,10 @@ mqvpn_server_new(const mqvpn_config_t *cfg, const mqvpn_server_callbacks_t *cbs,
     memcpy(&s->cbs, cbs, cbs_size);
     s->user_ctx = user_ctx; // lgtm[cpp/stack-address-escape]
     s->log_level = cfg->log_level;
-    s->max_clients = cfg->max_clients > 0 ? cfg->max_clients : 253;
+    s->max_clients = cfg->max_clients; /* 1..254, checked by the setter/loader */
     s->max_sessions_per_user =
         cfg->max_sessions_per_user > 0 ? cfg->max_sessions_per_user : 0;
-    mqvpn_ptb_bucket_init(&s->ptb_bucket);
+    mqvpn_ptb_bucket_init(&s->err_bucket);
     s->boot_us = now_us();
 
     /* Load-time visibility for PSK auth (mirrored at client startup in
@@ -3210,33 +3375,19 @@ mqvpn_server_new(const mqvpn_config_t *cfg, const mqvpn_server_callbacks_t *cbs,
         }
     }
 
-    /* Pre-reserve fixed IPs for users that have one configured */
+    /* Pre-reserve fixed IPs for users that have one configured. A fixed IP
+     * the pool cannot give (outside the subnet, the server's own, taken by
+     * another user) fails startup: a silent skip would hand the user some
+     * other address. */
     for (int i = 0; i < s->config.n_users; i++) {
         if (s->config.user_fixed_ips[i][0] == '\0') continue;
-        struct in_addr fixed;
-        if (inet_pton(AF_INET, s->config.user_fixed_ips[i], &fixed) != 1) {
-            LOG_W(s, "invalid fixed IP '%s' for user '%s' — skipping",
-                  s->config.user_fixed_ips[i], s->config.user_names[i]);
-            continue;
-        }
-        uint32_t base_h = ntohl(s->pool.base.s_addr);
-        uint32_t addr_h = ntohl(fixed.s_addr);
-        if (addr_h <= base_h || addr_h - base_h > s->pool.pool_size) {
-            LOG_W(s, "fixed IP '%s' for user '%s' outside subnet — skipping",
-                  s->config.user_fixed_ips[i], s->config.user_names[i]);
-            continue;
-        }
-        uint32_t offset = addr_h - base_h;
-        if (offset == 1) {
-            LOG_W(s, "fixed IP '%s' for user '%s' is the server's own address — skipping",
-                  s->config.user_fixed_ips[i], s->config.user_names[i]);
-            continue;
-        }
+        uint32_t offset;
         struct in_addr alloc_out;
-        if (mqvpn_addr_pool_alloc_at(&s->pool, offset, &alloc_out) < 0) {
-            LOG_W(s, "fixed IP '%s' for user '%s' already in use — skipping",
-                  s->config.user_fixed_ips[i], s->config.user_names[i]);
-            continue;
+        if (svr_fixed_ip_offset(s, s->config.user_fixed_ips[i], &offset) < 0 ||
+            offset == 1 || mqvpn_addr_pool_alloc_at(&s->pool, offset, &alloc_out) < 0) {
+            LOG_E(s, "user %s: fixed IP %s is not a free client address of %s",
+                  s->config.user_names[i], s->config.user_fixed_ips[i], cfg->subnet);
+            goto cleanup;
         }
         int idx = s->n_pinned_ips;
         snprintf(s->pinned_ips[idx].username, sizeof(s->pinned_ips[idx].username), "%s",
@@ -3248,6 +3399,7 @@ mqvpn_server_new(const mqvpn_config_t *cfg, const mqvpn_server_callbacks_t *cbs,
         inet_ntop(AF_INET, &alloc_out, ip_str, sizeof(ip_str));
         LOG_I(s, "pinned IP %s reserved for user '%s'", ip_str, s->config.user_names[i]);
     }
+    svr_warn_shared_keys(s);
 
     /* Startup advisory, not a refusal: a pool wider than /24 is legal
      * (addr_pool.c allows prefix_len in [16,30]) and plenty of deployments
@@ -3747,22 +3899,13 @@ mqvpn_server_on_tun_packet(mqvpn_server_t *s, const uint8_t *pkt, size_t len)
     if (!target || !target->tunnel_established) {
         /* §7.3: ICMP Dest Unreachable for unknown destination (rate limited) */
         if (ip_ver == 4) {
-            if (mqvpn_icmp_error_allowed_v4(pkt, len) && ptb_rate_allow(s)) {
-                struct in_addr srv;
-                mqvpn_addr_pool_server_addr(&s->pool, &srv);
-                mqvpn_icmp_send_v4(s->cbs.tun_output, s->user_ctx,
-                                   (const uint8_t *)&srv.s_addr, 3, 1, 0, pkt, len);
+            if (svr_send_icmp(s, &s->err_bucket, s->cbs.tun_output, s->user_ctx, 4, 3, 1,
+                              pkt, len))
                 LOG_D(s, "sent ICMP Dest Unreachable to TUN");
-            }
         } else {
-            if (s->pool.has_v6 && mqvpn_icmp_error_allowed_v6(pkt, len, 1, 3) &&
-                ptb_rate_allow(s)) {
-                struct in6_addr srv6;
-                mqvpn_addr_pool_server_addr6(&s->pool, &srv6);
-                mqvpn_icmp_send_v6(s->cbs.tun_output, s->user_ctx, srv6.s6_addr, 1, 3, 0,
-                                   pkt, len);
+            if (s->pool.has_v6 && svr_send_icmp(s, &s->err_bucket, s->cbs.tun_output,
+                                                s->user_ctx, 6, 1, 3, pkt, len))
                 LOG_D(s, "sent ICMPv6 Dest Unreachable to TUN");
-            }
         }
         return MQVPN_OK;
     }
@@ -3789,17 +3932,16 @@ mqvpn_server_on_tun_packet(mqvpn_server_t *s, const uint8_t *pkt, size_t len)
         if (ip_ver == 4) {
             struct in_addr srv;
             mqvpn_addr_pool_server_addr(&s->pool, &srv);
-            sent = mqvpn_rgate_send_ptb(&target->icmp_bucket, now_ms_mono(), 4,
-                                        mqvpn_icmp_error_allowed_v4(pkt, len),
-                                        (const uint8_t *)&srv.s_addr, ptb_mtu,
-                                        s->cbs.tun_output, s->user_ctx, pkt, len);
+            sent =
+                mqvpn_rgate_send_ptb(&target->ptb_bucket, mqvpn_clock_mono_ms(), 4,
+                                     /*addr_ok=*/1, (const uint8_t *)&srv.s_addr, ptb_mtu,
+                                     s->cbs.tun_output, s->user_ctx, pkt, len);
         } else {
             struct in6_addr srv6;
             mqvpn_addr_pool_server_addr6(&s->pool, &srv6);
-            sent = mqvpn_rgate_send_ptb(
-                &target->icmp_bucket, now_ms_mono(), 6,
-                s->pool.has_v6 && mqvpn_icmp_error_allowed_v6(pkt, len, 2, 0),
-                srv6.s6_addr, ptb_mtu, s->cbs.tun_output, s->user_ctx, pkt, len);
+            sent = mqvpn_rgate_send_ptb(&target->ptb_bucket, mqvpn_clock_mono_ms(), 6,
+                                        s->pool.has_v6, srv6.s6_addr, ptb_mtu,
+                                        s->cbs.tun_output, s->user_ctx, pkt, len);
         }
         if (sent) {
             if (rv == MQVPN_RGATE_DROP_REORDER_MTU) {
@@ -3827,25 +3969,17 @@ mqvpn_server_on_tun_packet(mqvpn_server_t *s, const uint8_t *pkt, size_t len)
     if (ip_ver == 4) {
         if (pkt[8] <= 1) {
             /* DL: source is on TUN side → ICMP goes via tun_output */
-            if (mqvpn_icmp_error_allowed_v4(pkt, len) && svr_conn_icmp_allow(target)) {
-                struct in_addr srv;
-                mqvpn_addr_pool_server_addr(&s->pool, &srv);
-                mqvpn_icmp_send_v4(s->cbs.tun_output, s->user_ctx,
-                                   (const uint8_t *)&srv.s_addr, 11, 0, 0, pkt, len);
+            if (svr_send_icmp(s, &target->icmp_bucket, s->cbs.tun_output, s->user_ctx, 4,
+                              11, 0, pkt, len))
                 LOG_D(s, "sent ICMP Time Exceeded via TUN (user=%s)", target->username);
-            }
             return MQVPN_OK;
         }
     } else {
         if (pkt[7] <= 1) {
-            if (s->pool.has_v6 && mqvpn_icmp_error_allowed_v6(pkt, len, 3, 0) &&
-                svr_conn_icmp_allow(target)) {
-                struct in6_addr srv6;
-                mqvpn_addr_pool_server_addr6(&s->pool, &srv6);
-                mqvpn_icmp_send_v6(s->cbs.tun_output, s->user_ctx, srv6.s6_addr, 3, 0, 0,
-                                   pkt, len);
+            if (s->pool.has_v6 &&
+                svr_send_icmp(s, &target->icmp_bucket, s->cbs.tun_output, s->user_ctx, 6,
+                              3, 0, pkt, len))
                 LOG_D(s, "sent ICMPv6 Time Exceeded via TUN (user=%s)", target->username);
-            }
             return MQVPN_OK;
         }
     }
@@ -3872,30 +4006,53 @@ mqvpn_server_on_tun_packet(mqvpn_server_t *s, const uint8_t *pkt, size_t len)
         if (frame_buf != stack_buf) free(frame_buf);
         return MQVPN_ERR_ENGINE;
     }
-    uint8_t *fwd_pkt = frame_buf + frame_written - len;
-    if (ip_ver == 4) {
-        fwd_pkt[8]--;
-        uint32_t sum = ((uint32_t)fwd_pkt[10] << 8 | fwd_pkt[11]) + 0x0100;
-        sum = (sum & 0xFFFF) + (sum >> 16);
-        fwd_pkt[10] = (sum >> 8) & 0xFF;
-        fwd_pkt[11] = sum & 0xFF;
-    } else {
-        fwd_pkt[7]--;
-    }
+    mqvpn_ip_dec_ttl(frame_buf + frame_written - len, ip_ver);
 
     uint64_t dgram_id;
     xqc_connection_t *xqc_conn = xqc_h3_conn_get_xqc_conn(target->h3_conn);
+    uint32_t gen = target->session_gen;
     uint32_t fh =
         flow_hash_pkt(pkt, (int)len, target->eff_sched == MQVPN_SCHED_WLB_UDP_PIN);
-    xqc_conn_set_dgram_flow_hash(xqc_conn, fh);
-    xqc_conn_set_dscp(xqc_conn, dscp_from_pkt(pkt, (int)len));
-    xret = xqc_h3_ext_datagram_send(target->h3_conn, frame_buf, frame_written, &dgram_id,
-                                    mqvpn_dgram_qos_level(target->eff_sched));
+    if (target->dgram_fq && !mqvpn_dgram_fq_empty(target->dgram_fq)) {
+        xret = -XQC_EAGAIN; /* wait behind the packets already queued */
+    } else {
+        xqc_conn_set_dgram_flow_hash(xqc_conn, fh);
+        xqc_conn_set_dscp(xqc_conn, dscp_from_pkt(pkt, (int)len));
+        xret =
+            xqc_h3_ext_datagram_send(target->h3_conn, frame_buf, frame_written, &dgram_id,
+                                     mqvpn_dgram_qos_level(target->eff_sched));
+    }
+    if (xret == -XQC_EAGAIN && !target->dgram_fq)
+        target->dgram_fq =
+            mqvpn_dgram_fq_new(MQVPN_DGRAM_FQ_MAX_BYTES, MQVPN_DGRAM_FQ_QUANTUM);
+    if (xret == -XQC_EAGAIN && target->dgram_fq) {
+        /* Queue it in its flow's FIFO, so a flow sending more than this
+         * client's paths carry only loses its own packets (see the client's
+         * tun_send_datagram, the same policy). */
+        uint32_t key = flow_hash_pkt(pkt, (int)len, true);
+        size_t stamp_off = do_stamp ? frame_written - len - MQVPN_REORDER_HDR_LEN : 0;
+        mqvpn_dgram_fq_enqueue(target->dgram_fq, key, fh, stamp_off, frame_buf,
+                               frame_written);
+        if (frame_buf != stack_buf) free(frame_buf);
+        svr_fq_count_drops(target);
+        uint64_t dropped = mqvpn_dgram_fq_dropped(target->dgram_fq);
+        if (dropped >= target->dgram_fq_dropped_logged + 1024 ||
+            (dropped && !target->dgram_fq_dropped_logged)) {
+            LOG_I(s,
+                  "datagram queue full, dropped from the largest flow: dropped=%" PRIu64,
+                  dropped);
+            target->dgram_fq_dropped_logged = dropped;
+        }
+        /* The queue absorbs the overload (dropping from the largest flow), so
+         * the session is not blocked and TUN reading never pauses for it, as
+         * on the client; cb_dgram_write drains it. */
+        svr_fq_drain(target);
+        return MQVPN_OK;
+    }
     if (frame_buf != stack_buf) free(frame_buf);
 
     if (xret == -XQC_EAGAIN) {
-        /* xquic cannot take this client's datagram now (its send queue is
-         * full, or 1-RTT is not ready yet): drop it, as the client does (the
+        /* No queue (allocation failed): drop it, as the client does (the
          * platform does not retry it). Block only this session; pause TUN
          * reading only once every session is blocked, so other clients keep
          * receiving. */
@@ -3916,7 +4073,8 @@ mqvpn_server_on_tun_packet(mqvpn_server_t *s, const uint8_t *pkt, size_t len)
         svr_conn_set_dgram_blocked(s, target, 0);
         s->dgram_sent++;
         /* §10.3: advance the send_flow sequence only on a successful datagram. */
-        if (do_stamp) mqvpn_reorder_tx_commit(target->reorder_tx, &peek, now_us());
+        if (do_stamp && target->session_gen == gen)
+            mqvpn_reorder_tx_commit(target->reorder_tx, &peek, now_us());
     }
     if (xret < 0) {
         LOG_D(s, "datagram_send: %d (user=%s)", xret, target->username);
@@ -3933,6 +4091,13 @@ mqvpn_server_tick(mqvpn_server_t *s)
     if (!s) return MQVPN_ERR_INVALID_ARG;
     ASSERT_TICK_THREAD(s);
 
+    /* datagram queues are normally drained from dgram_write_notify; this
+     * only keeps one that missed it from waiting forever */
+    if (s->n_sessions > 0) {
+        for (int i = 1; i <= MQVPN_ADDR_POOL_MAX; i++) {
+            if (s->sessions[i]) svr_fq_drain(s->sessions[i]);
+        }
+    }
     if (s->engine) xqc_engine_main_logic(s->engine);
 
     /* §5/§11.1: drive reorder RX gap timeouts + idle eviction for every active
@@ -4210,6 +4375,7 @@ mqvpn_server_add_user(mqvpn_server_t *s, const char *username, const char *key)
         if (strcmp(s->config.user_names[i], username) == 0) {
             snprintf(s->config.user_keys[i], sizeof(s->config.user_keys[i]), "%s", key);
             s->auth_latched = 1;
+            svr_warn_shared_keys(s);
             return MQVPN_OK;
         }
     }
@@ -4222,6 +4388,48 @@ mqvpn_server_add_user(mqvpn_server_t *s, const char *username, const char *key)
              sizeof(s->config.user_keys[s->config.n_users]), "%s", key);
     s->config.n_users++;
     s->auth_latched = 1;
+    svr_warn_shared_keys(s);
+    return MQVPN_OK;
+}
+
+int
+mqvpn_server_add_user_ip(mqvpn_server_t *s, const char *username, const char *key,
+                         const char *ip)
+{
+    if (!s || !username || !key) return MQVPN_ERR_INVALID_ARG;
+    if (!ip) return mqvpn_server_add_user(s, username, key);
+
+    /* Every check before any change: a refused call changes nothing. */
+    uint32_t off;
+    if (svr_fixed_ip_offset(s, ip, &off) < 0 || off == 1) return MQVPN_ERR_INVALID_ARG;
+    int pinned_idx = svr_pinned_index(s, username);
+    for (int i = 0; i < s->n_pinned_ips; i++) {
+        if (s->pinned_ips[i].offset == off && i != pinned_idx)
+            return MQVPN_ERR_INVALID_ARG; /* another user's reserved address */
+    }
+
+    int rc = mqvpn_server_add_user(s, username, key);
+    if (rc != MQVPN_OK) return rc;
+    if (pinned_idx >= 0 && s->pinned_ips[pinned_idx].offset == off) return MQVPN_OK;
+
+    /* Whoever holds the new address right now loses it. */
+    svr_conn_t *occupant = s->sessions[off];
+    if (occupant) {
+        LOG_I(s, "closing session of user %s: %s is now reserved for %s",
+              occupant->username, ip, username);
+        svr_evict_session(s, occupant);
+    }
+    rc = mqvpn_server_set_user_fixed_ip(s, username, ip);
+    if (rc != MQVPN_OK) return rc;
+
+    /* The user's other sessions hold the old address: reconnect. */
+    for (int i = 1; i <= MQVPN_ADDR_POOL_MAX; i++) {
+        svr_conn_t *conn = s->sessions[i];
+        if (conn && (uint32_t)i != off && strcmp(conn->username, username) == 0) {
+            LOG_I(s, "closing session of user %s: fixed IP changed to %s", username, ip);
+            svr_evict_session(s, conn);
+        }
+    }
     return MQVPN_OK;
 }
 
@@ -4423,20 +4631,6 @@ mqvpn_server_set_path_dscp_mask_by_iface(mqvpn_server_t *s, const char *user,
         return (xret == XQC_OK) ? MQVPN_OK : MQVPN_ERR_ENGINE;
     }
     return MQVPN_ERR_INVALID_ARG; /* user not found / not connected */
-}
-
-/* Pool offset of `ip` (dotted IPv4 inside the client pool, .1 included), or
- * -1. Shared by set_user_fixed_ip and fixed_ip_available. */
-static int
-svr_fixed_ip_offset(const mqvpn_server_t *s, const char *ip, uint32_t *off)
-{
-    struct in_addr a;
-    if (inet_pton(AF_INET, ip, &a) != 1) return -1;
-    uint32_t base_h = ntohl(s->pool.base.s_addr);
-    uint32_t addr_h = ntohl(a.s_addr);
-    if (addr_h <= base_h || addr_h - base_h > s->pool.pool_size) return -1;
-    *off = addr_h - base_h;
-    return 0;
 }
 
 int
@@ -4679,6 +4873,13 @@ mqvpn_server_get_client_sched(const mqvpn_server_t *s, mqvpn_internal_client_sch
         if (!conn || !conn->tunnel_established) continue;
         snprintf(out[count].scheduler, sizeof(out[count].scheduler), "%s",
                  mqvpn_sched_to_name(conn->eff_sched));
+        out[count].vpn_ip[0] = out[count].vpn_ip6[0] = '\0';
+        if (conn->assigned_ip.s_addr)
+            inet_ntop(AF_INET, &conn->assigned_ip, out[count].vpn_ip,
+                      sizeof(out[count].vpn_ip));
+        if (conn->has_v6)
+            inet_ntop(AF_INET6, &conn->assigned_ip6, out[count].vpn_ip6,
+                      sizeof(out[count].vpn_ip6));
         count++;
     }
     return count;
@@ -4724,6 +4925,25 @@ mqvpn_server_get_interest(const mqvpn_server_t *s, mqvpn_interest_t *out)
     if (s->tcp_egress_flow_list_head != NULL && out->next_timer_ms > 1000)
         out->next_timer_ms = 1000;
 #endif
+    /* Reorder gap deadlines are not xquic timers either: a flow stalled behind
+     * a lost datagram sends nothing, so without this the timeout waits for the
+     * next unrelated wake (seconds on a quiet connection). */
+    if (s->config.reorder.mode != MQVPN_REORDER_OFF && s->n_sessions > 0) {
+        uint64_t deadline = UINT64_MAX;
+        for (int i = 1; i <= MQVPN_ADDR_POOL_MAX; i++) {
+            const svr_conn_t *conn = s->sessions[i];
+            if (!conn || !conn->reorder_rx) continue;
+            uint64_t d = mqvpn_reorder_rx_next_deadline_us(conn->reorder_rx);
+            if (d < deadline) deadline = d;
+        }
+        if (deadline != UINT64_MAX) {
+            uint64_t t = now_us();
+            /* Compared as uint64: MaxWaitMs has no upper bound, so the
+             * remaining time may not fit an int. */
+            uint64_t gms = deadline > t ? (deadline - t) / 1000 + 1 : 1;
+            if (gms < (uint64_t)out->next_timer_ms) out->next_timer_ms = (int)gms;
+        }
+    }
     out->tun_readable = svr_tun_paused(s) ? 0 : 1;
     out->is_idle = (s->n_sessions == 0) ? 1 : 0;
     return MQVPN_OK;

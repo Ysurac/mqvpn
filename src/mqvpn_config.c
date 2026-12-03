@@ -8,10 +8,12 @@
  */
 
 #include "libmqvpn.h"
+#include "mqvpn_config_rules.h"
 #include "mqvpn_internal.h"
 #include "mqvpn_sched_names.h"
 #include "redundant_tx.h"
 #include "json_util.h"
+#include "mqvpn_pin.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -33,13 +35,11 @@ json_str_key(yyjson_val *root, const char *key, char *out, size_t out_len)
 }
 
 static int
-json_add_user_cb(void *ctx, const char *name, const char *key, const char *fixed_ip)
+json_add_user_cb(void *ctx, const char *name, const char *key, const char *ip)
 {
-    mqvpn_config_t *cfg = (mqvpn_config_t *)ctx;
-    if (mqvpn_config_add_user(cfg, name, key) != MQVPN_OK) return -1;
-    if (fixed_ip && mqvpn_config_set_user_fixed_ip(cfg, name, fixed_ip) != MQVPN_OK)
-        return -1;
-    return 0;
+    return (mqvpn_config_add_user_ip((mqvpn_config_t *)ctx, name, key, ip) == MQVPN_OK)
+               ? 0
+               : -1;
 }
 
 static int
@@ -86,20 +86,6 @@ parse_reinj_name(const char *s, mqvpn_reinjection_t *out)
     return MQVPN_OK;
 }
 
-/* Shared by the JSON loader and the public setter (ranges must not drift
- * between the two; the INI layer keeps its own cfgk_* validators). */
-static int
-reinj_factor_pct_ok(int v)
-{
-    return v >= 100 && v <= 1000;
-}
-
-static int
-reinj_deadline_ms_ok(int v)
-{
-    return v >= 1 && v <= 60000;
-}
-
 static int
 is_valid_scheduler(mqvpn_scheduler_t sched)
 {
@@ -122,19 +108,21 @@ mqvpn_config_new(void)
 
     /* Defaults */
     cfg->server_port = 443;
-    cfg->scheduler = MQVPN_SCHED_WLB;
+    cfg->scheduler = MQVPN_SCHEDULER_DEFAULT;
+    cfg->cc = MQVPN_CC_DEFAULT;
+    cfg->reinjection = MQVPN_REINJECTION_DEFAULT;
     cfg->fec_scheme = MQVPN_FEC_SCHEME_REED_SOLOMON;
     cfg->log_level = MQVPN_LOG_INFO;
     cfg->multipath = 1;
-    cfg->reconnect_enable = 1;
-    cfg->reconnect_interval_sec = 5;
-    cfg->max_clients = 253;
+    cfg->reconnect_enable = MQVPN_RECONNECT_DEFAULT;
+    cfg->reconnect_interval_sec = MQVPN_RECONNECT_INTERVAL_SEC_DEFAULT;
+    cfg->max_clients = MQVPN_MAX_CLIENTS_DEFAULT;
     cfg->listen_port = 443;
-    cfg->init_max_path_id = 0;         /* 0 = use xquic default (8) */
-    cfg->bbr2_fast_convergence = 1;    /* xquic BBRv2 fast convergence, as always */
-    cfg->bbr2_rttvar_compensation = 1; /* xquic BBRv2 rttvar compensation, as always */
-    cfg->tun_mtu = 0;                  /* 0 = auto */
-    cfg->udp_gso = 1;                  /* TX GSO/batch enabled by default */
+    cfg->init_max_path_id = 0; /* 0 = use xquic default (8) */
+    cfg->bbr2_fast_convergence = MQVPN_BBR2_FAST_CONVERGENCE_DEFAULT;
+    cfg->bbr2_rttvar_compensation = MQVPN_BBR2_RTTVAR_COMPENSATION_DEFAULT;
+    cfg->tun_mtu = 0;                     /* 0 = auto */
+    cfg->udp_gso = MQVPN_UDP_GSO_DEFAULT; /* TX GSO/batch */
     cfg->sync_path_labels =
         1; /* server: adopt / client: announce weight+dscp, both by default */
     cfg->push_path_labels =
@@ -205,6 +193,13 @@ mqvpn_config_set_auth_username(mqvpn_config_t *cfg, const char *username)
 int
 mqvpn_config_add_user(mqvpn_config_t *cfg, const char *username, const char *key)
 {
+    return mqvpn_config_add_user_ip(cfg, username, key, NULL);
+}
+
+int
+mqvpn_config_add_user_ip(mqvpn_config_t *cfg, const char *username, const char *key,
+                         const char *ip)
+{
     if (!cfg || !username || !key || username[0] == '\0' || key[0] == '\0' ||
         strlen(username) >= sizeof(cfg->user_names[0])) {
         return MQVPN_ERR_INVALID_ARG;
@@ -216,24 +211,38 @@ mqvpn_config_add_user(mqvpn_config_t *cfg, const char *username, const char *key
         strlen(key) >= sizeof(cfg->user_keys[0]))
         return MQVPN_ERR_INVALID_ARG;
 
+    struct in_addr a = {0};
+    if (ip) {
+        if (inet_pton(AF_INET, ip, &a) != 1 || a.s_addr == 0)
+            return MQVPN_ERR_INVALID_ARG;
+        /* Global-key logins are named "(global)"; that name must not own an address. */
+        if (strcmp(username, "(global)") == 0) return MQVPN_ERR_INVALID_ARG;
+    }
+
+    int idx = -1;
     for (int i = 0; i < cfg->n_users; i++) {
-        if (strcmp(cfg->user_names[i], username) == 0) {
-            snprintf(cfg->user_keys[i], sizeof(cfg->user_keys[i]), "%s", key);
-            return MQVPN_OK;
+        if (strcmp(cfg->user_names[i], username) == 0) idx = i;
+    }
+    if (ip) {
+        for (int i = 0; i < cfg->n_users; i++) {
+            struct in_addr b;
+            if (i != idx && cfg->user_fixed_ips[i][0] &&
+                inet_pton(AF_INET, cfg->user_fixed_ips[i], &b) == 1 &&
+                b.s_addr == a.s_addr)
+                return MQVPN_ERR_INVALID_ARG;
         }
     }
 
-    if (cfg->n_users >= MQVPN_MAX_USERS) {
-        return MQVPN_ERR_MAX_CLIENTS;
+    if (idx < 0) {
+        if (cfg->n_users >= MQVPN_MAX_USERS) return MQVPN_ERR_MAX_CLIENTS;
+        idx = cfg->n_users++;
+        snprintf(cfg->user_names[idx], sizeof(cfg->user_names[idx]), "%s", username);
+        /* A new user starts dynamic, whatever a previous occupant of the slot had. */
+        cfg->user_fixed_ips[idx][0] = '\0';
     }
-
-    snprintf(cfg->user_names[cfg->n_users], sizeof(cfg->user_names[cfg->n_users]), "%s",
-             username);
-    snprintf(cfg->user_keys[cfg->n_users], sizeof(cfg->user_keys[cfg->n_users]), "%s",
-             key);
-    /* A new user starts dynamic, whatever a previous occupant of the slot had. */
-    cfg->user_fixed_ips[cfg->n_users][0] = '\0';
-    cfg->n_users++;
+    snprintf(cfg->user_keys[idx], sizeof(cfg->user_keys[idx]), "%s", key);
+    if (ip)
+        snprintf(cfg->user_fixed_ips[idx], sizeof(cfg->user_fixed_ips[idx]), "%s", ip);
     return MQVPN_OK;
 }
 
@@ -337,6 +346,14 @@ mqvpn_config_load_json(mqvpn_config_t *cfg, const char *json_text)
     int iv = 0;
     if (!yyjson_is_obj(root)) goto out;
 
+    size_t ki, kmax;
+    yyjson_val *kk, *kv;
+    yyjson_obj_foreach(root, ki, kmax, kk, kv)
+    {
+        (void)kv;
+        if (mqvpn_pin_key_is_miscased(yyjson_get_str(kk))) goto out;
+    }
+
     /* Lenient keys: a value of the wrong type leaves the field unchanged
      * (json_str_key / json_get_int write nothing on failure). Strict keys
      * fail the whole call instead, and so does a string too long for its
@@ -371,9 +388,11 @@ mqvpn_config_load_json(mqvpn_config_t *cfg, const char *json_text)
         json_str_key(root, "cipher", cfg->tls_ciphers, ciphers_len) < 0)
         goto out;
 
-    if (json_get_int(yyjson_obj_get(root, "max_clients"), &iv) == 0) {
-        cfg->max_clients = iv;
-    }
+    /* A mistyped value is skipped; an out-of-range number fails the call, as
+     * for the range-checked keys below. */
+    if (json_get_int(yyjson_obj_get(root, "max_clients"), &iv) == 0 &&
+        mqvpn_config_set_max_clients(cfg, iv) != MQVPN_OK)
+        goto out;
 
     if (json_get_int(yyjson_obj_get(root, "max_sessions_per_user"), &iv) == 0 &&
         iv >= 0) {
@@ -388,6 +407,15 @@ mqvpn_config_load_json(mqvpn_config_t *cfg, const char *json_text)
         if (!yyjson_is_str(v) || yyjson_get_len(v) >= sizeof(tmp) ||
             json_copy_str(v, tmp, sizeof(tmp)) != 0 ||
             mqvpn_config_set_pinned_pubkey(cfg, tmp) != MQVPN_OK)
+            goto out;
+    }
+
+    /* Strict: a malformed pin must never silently become an unpinned config. */
+    v = yyjson_obj_get(root, "pin");
+    if (v) {
+        if (!yyjson_is_str(v) || yyjson_get_len(v) != MQVPN_PIN_STR_LEN ||
+            strlen(yyjson_get_str(v)) != MQVPN_PIN_STR_LEN || /* embedded NUL */
+            mqvpn_config_set_server_pin(cfg, yyjson_get_str(v)) != MQVPN_OK)
             goto out;
     }
 
@@ -442,19 +470,19 @@ mqvpn_config_load_json(mqvpn_config_t *cfg, const char *json_text)
 
     v = yyjson_obj_get(root, "reinjection_srtt_factor_pct");
     if (v) {
-        if (json_get_int(v, &iv) != 0 || !reinj_factor_pct_ok(iv)) goto out;
+        if (json_get_int(v, &iv) != 0 || !mqvpn_reinj_srtt_factor_pct_ok(iv)) goto out;
         cfg->reinj_srtt_factor_pct = iv;
     }
 
     v = yyjson_obj_get(root, "reinjection_hard_deadline_ms");
     if (v) {
-        if (json_get_int(v, &iv) != 0 || !reinj_deadline_ms_ok(iv)) goto out;
+        if (json_get_int(v, &iv) != 0 || !mqvpn_reinj_deadline_ms_ok(iv)) goto out;
         cfg->reinj_hard_deadline_ms = iv;
     }
 
     v = yyjson_obj_get(root, "reinjection_deadline_lower_bound_ms");
     if (v) {
-        if (json_get_int(v, &iv) != 0 || !reinj_deadline_ms_ok(iv)) goto out;
+        if (json_get_int(v, &iv) != 0 || !mqvpn_reinj_deadline_ms_ok(iv)) goto out;
         cfg->reinj_deadline_lower_bound_ms = iv;
     }
 
@@ -672,9 +700,10 @@ mqvpn_config_set_reinjection_deadline_params(mqvpn_config_t *cfg, int srtt_facto
                                              int deadline_lower_bound_ms)
 {
     if (!cfg) return MQVPN_ERR_INVALID_ARG;
-    if (!reinj_factor_pct_ok(srtt_factor_pct)) return MQVPN_ERR_INVALID_ARG;
-    if (!reinj_deadline_ms_ok(hard_deadline_ms)) return MQVPN_ERR_INVALID_ARG;
-    if (!reinj_deadline_ms_ok(deadline_lower_bound_ms)) return MQVPN_ERR_INVALID_ARG;
+    if (!mqvpn_reinj_srtt_factor_pct_ok(srtt_factor_pct)) return MQVPN_ERR_INVALID_ARG;
+    if (!mqvpn_reinj_deadline_ms_ok(hard_deadline_ms)) return MQVPN_ERR_INVALID_ARG;
+    if (!mqvpn_reinj_deadline_ms_ok(deadline_lower_bound_ms))
+        return MQVPN_ERR_INVALID_ARG;
     cfg->reinj_srtt_factor_pct = srtt_factor_pct;
     cfg->reinj_hard_deadline_ms = hard_deadline_ms;
     cfg->reinj_deadline_lower_bound_ms = deadline_lower_bound_ms;
@@ -757,7 +786,9 @@ mqvpn_config_set_reconnect(mqvpn_config_t *cfg, int enable, int interval_sec)
 {
     if (!cfg) return MQVPN_ERR_INVALID_ARG;
     cfg->reconnect_enable = enable;
-    cfg->reconnect_interval_sec = interval_sec > 0 ? interval_sec : 5;
+    cfg->reconnect_interval_sec = mqvpn_reconnect_interval_ok(interval_sec)
+                                      ? interval_sec
+                                      : MQVPN_RECONNECT_INTERVAL_SEC_DEFAULT;
     return MQVPN_OK;
 }
 
@@ -785,6 +816,22 @@ mqvpn_config_set_cert_verifier(mqvpn_config_t *cfg, mqvpn_cert_verify_fn fn, voi
     cfg->cert_verify_fn = fn;
     cfg->cert_verify_ctx =
         fn ? ctx : NULL; /* no dangling ctx behind a cleared verifier */
+    return MQVPN_OK;
+}
+
+int
+mqvpn_config_set_server_pin(mqvpn_config_t *cfg, const char *pin)
+{
+    if (!cfg) return MQVPN_ERR_INVALID_ARG;
+    if (!pin || !pin[0]) {
+        cfg->has_server_pin = 0;
+        memset(cfg->server_pin, 0, sizeof(cfg->server_pin));
+        return MQVPN_OK;
+    }
+    uint8_t raw[MQVPN_PIN_LEN];
+    if (mqvpn_pin_decode(pin, raw) != 0) return MQVPN_ERR_INVALID_ARG;
+    memcpy(cfg->server_pin, raw, sizeof(raw));
+    cfg->has_server_pin = 1;
     return MQVPN_OK;
 }
 
@@ -833,15 +880,9 @@ mqvpn_config_set_tls_ciphers(mqvpn_config_t *cfg, const char *ciphers)
 int
 mqvpn_config_set_max_clients(mqvpn_config_t *cfg, int max)
 {
-    if (!cfg) return MQVPN_ERR_INVALID_ARG;
+    if (!cfg || !mqvpn_max_clients_ok(max)) return MQVPN_ERR_INVALID_ARG;
     cfg->max_clients = max;
     return MQVPN_OK;
-}
-
-static int
-mtu_ok(int mtu)
-{
-    return mtu == 0 || (mtu >= MQVPN_MTU_MIN && mtu <= MQVPN_MTU_MAX);
 }
 
 int
@@ -855,7 +896,7 @@ mqvpn_config_set_max_sessions_per_user(mqvpn_config_t *cfg, int max)
 int
 mqvpn_config_set_tun_mtu(mqvpn_config_t *cfg, int mtu)
 {
-    if (!cfg || !mtu_ok(mtu)) return MQVPN_ERR_INVALID_ARG;
+    if (!cfg || !mqvpn_mtu_ok(mtu)) return MQVPN_ERR_INVALID_ARG;
     cfg->tun_mtu = mtu;
     return MQVPN_OK;
 }
@@ -863,7 +904,7 @@ mqvpn_config_set_tun_mtu(mqvpn_config_t *cfg, int mtu)
 int
 mqvpn_config_set_path_mtu(mqvpn_config_t *cfg, int mtu)
 {
-    if (!cfg || !mtu_ok(mtu)) return MQVPN_ERR_INVALID_ARG;
+    if (!cfg || !mqvpn_mtu_ok(mtu)) return MQVPN_ERR_INVALID_ARG;
     cfg->path_mtu = mtu;
     return MQVPN_OK;
 }

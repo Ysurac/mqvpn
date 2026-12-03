@@ -167,6 +167,10 @@ shortened: INI skips the entry with a warning; JSON and `--user` return an error
 
 When both `auth_key` (global key) and `users` are set, clients can authenticate with either. To restrict access to named users only, remove `auth_key` from the config.
 
+To give a user the same VPN address every time, add the address: `User = alice:KEY:10.0.0.10` (INI), `"ip": "10.0.0.10"` in the user's object or `"alice:KEY:10.0.0.10"` (JSON), or `--user alice:KEY:10.0.0.10`. The address must be inside `Subnet` and not the server's own address (the first one); two users cannot share one. Nobody else gets that address, even while the user is offline. If the user connects again while an old connection is still open, the new connection gets the address and the old one is closed. If the user also has an IPv6 address, it stays the same too. The server refuses to start if a fixed address is not a valid address inside `Subnet`, is the server's own address, or is given to two users. Give a fixed address to a user that connects from one device at a time: if two devices use the same user, they take the address from each other. Added in v0.21.0.
+
+In the `NAME:KEY:IP` form, `:` separates the three parts, and spaces around each part are ignored. The text after the second `:` must be a valid IPv4 address. Anything else, such as `10.0.0.999` or `10.0.0.10/24`, is an error and the server does not start. A key therefore cannot contain `:` in this form. To use such a key, write the user as a JSON object (`{"name":"alice","key":"a:b"}`).
+
 Removing a user via the Control API also disconnects any active sessions authenticated with that username.
 
 ::: warning Monitoring requires per-user keys
@@ -190,6 +194,7 @@ sudo mqvpn --config /etc/mqvpn/server.json
 | `ServerName` | TLS SNI and certificate verification name. Use when connecting by IP but verifying against a domain certificate | Address host |
 | `Insecure` | Skip TLS certificate verification (self-signed test setups only). Any server then receives the auth key; prefer `PinnedPubkey` for a self-signed server. With `false` the certificate is verified against the system store (`/etc/ssl`; override with `SSL_CERT_FILE` / `SSL_CERT_DIR`); on Linux/macOS (and on Windows with a custom trust path), when connecting by IP address set `ServerName` to the certificate's DNS name; with the Windows certificate store an IP literal matches an `iPAddress` SAN directly. On Windows the certificate is verified against the Local Machine trust store only (a private CA root must be installed there, or use `SSL_CERT_FILE`), and a certificate the local revocation cache lists as revoked is rejected; if `SSL_CERT_FILE` (a PEM bundle) or `SSL_CERT_DIR` (a hashed certificate directory) is set, that custom trust path is used instead, as on Linux. On Android the certificate is verified against the device's CA store and the app's network security config; `tlsServerName` (the SDK counterpart of `ServerName`) is the name it must match, and it must be a bare host name or IP literal (no brackets). | `false` |
 | `PinnedPubkey` | Accept only a server holding this public key: base64 SHA-256 of the certificate's SubjectPublicKeyInfo (`openssl x509 -pubkey -noout \| openssl pkey -pubin -outform der \| openssl dgst -sha256 -binary \| openssl enc -base64`), `sha256//` prefix optional, up to 4 separated by `;`. Replaces CA, hostname and expiry validation and overrides `Insecure`; checked before the auth key is sent | (none) |
+| `Pin` | The fingerprint of the server's public key (the "pin"). When set, the client trusts only a server that holds that key, and does not check the certificate's name, expiry or issuer. It is the value carried in the link that `mqvpn --show-link` prints on the server. 43 characters; a malformed value stops the client from starting. It cannot be combined with `Insecure = true`: mqvpn refuses to start if both are set (with `--connect`, the link decides and the file's `Pin`, `PinnedPubkey` and `Insecure` are not used). JSON key: `pin`. | None |
 
 ### `[Interface]`
 
@@ -201,7 +206,7 @@ sudo mqvpn --config /etc/mqvpn/server.json
 | `TunName` | TUN device name | `mqvpn0` |
 | `DNS` | DNS servers (comma-separated, client only, up to 4). Each entry must be an IP address (IPv4, or IPv6 optionally with `%scope`); other values are ignored with a warning. On Windows mqvpn also adds a name resolution policy (NRPT) rule so that every DNS query goes to these servers and none to other network adapters' servers; the rule is removed when mqvpn exits, and one left behind by a crashed mqvpn is removed at its next start (or at reboot). | — |
 | `LogLevel` | Log level (`debug`, `info`, `warn`, `error`) | `info` |
-| `KillSwitch` | Block traffic outside the VPN tunnel (client only). Active from startup until the process exits, including while disconnected or reconnecting and after the connection is given up (`Reconnect = false`). Always blocks IPv6 outside the tunnel too, even when the tunnel carries IPv4 only; DHCP and IPv6 neighbor discovery stay allowed. Also stops applications that bind to a specific network adapter from bypassing the tunnel. With the kill switch on, re-resolving a server host name during a reconnect only works if the DNS resolver is reachable while blocked; otherwise the previously resolved address is kept. | `false` |
+| `KillSwitch` | Block traffic outside the VPN tunnel (client only). Active from startup until the process exits, including while disconnected or reconnecting and after the connection is given up (`Reconnect = false`). Always blocks IPv6 outside the tunnel too, even when the tunnel carries IPv4 only; DHCP and IPv6 neighbor discovery stay allowed. Also stops applications that bind to a specific network adapter from bypassing the tunnel. With the kill switch on, re-resolving a server host name during a reconnect only works if the DNS resolver is reachable while blocked; otherwise the previously resolved address is kept. It blocks only this computer's own outgoing traffic, not traffic it passes on for other devices, so it is not meant for a router. If another program rewrites the firewall (for example a firewall reload), the block is gone until the client next connects or reconnects. The Linux client needs both `iptables` and `ip6tables` and does not start if it cannot set up the block (`ip6tables` is not needed on a system whose kernel has no IPv6 support). | `false` |
 | `Reconnect` | Enable automatic reconnection (client only) | `true` |
 | `ReconnectInterval` | Wait in seconds before the first reconnection attempt (client only). Each further failed attempt doubles the wait, up to 60 seconds; values above 60 act as 60. The wait starts again from this value after a successful connection. | `5` |
 | `StatusInterval` | Seconds between the `[STATUS]` lines the client logs at `info` level (connection and per-path counters). `0` turns them off. | `30` |
@@ -235,9 +240,9 @@ Always set `Cert` and `Key` explicitly for a server: the defaults are file names
 | Key | Description | Default |
 |-----|-------------|---------|
 | `Key` | Pre-shared key (base64, generate with `mqvpn --genkey`) | Required unless `User` is set |
-| `User` | Server: per-user PSK in `NAME:KEY` or `NAME:KEY:FIXED_IP` format (repeatable). Client: `NAME:KEY` uses that name and key; a bare `NAME` sets the client username like `Username`. | — |
+| `User` | Server: per-user PSK in `NAME:KEY` or `NAME:KEY:IP` format (repeatable). IP gives the user a fixed VPN address; it must be an IPv4 address, so in this form a key cannot contain `:`. Client: `NAME:KEY` uses that name and key; a bare `NAME` sets the client username like `Username`. | — |
 | `Username` | Client only: name sent to the server to identify this client in its status output and logs; it does not affect authentication | — |
-| `MaxClients` | Maximum concurrent clients (server only). Never more than 253: one client address each, from a /24 or smaller subnet | `253` |
+| `MaxClients` | Maximum concurrent clients (server only), from `1` to `254`. Another value gives a warning and the default is used. `Subnet` also limits it: a /24 has addresses for 253 clients. | `253` |
 | `MaxSessionsPerUser` | Server only: maximum concurrent tunnels per credential, so one key cannot take every `MaxClients` slot. `0` = no limit | `0` |
 
 User names are 1–63 bytes and may not contain `"`, `\` or control characters; keys are at most 255 bytes. An invalid `--user` on the command line stops startup with an error; an invalid `User` line in a file is skipped with a warning.
@@ -262,12 +267,12 @@ Enables the [Control API](#control-api), in both client and server mode. Disable
 
 | Key | Description | Default |
 |-----|-------------|---------|
-| `Scheduler` | Scheduler algorithm: `minrtt`, `wlb`, `backup`, `wlb_udp_pin`, `backup_fec`, `rap`, `wrtt`, `wrr`, `redundant` or `dscp` | `wlb` |
+| `Scheduler` | Scheduler algorithm: `minrtt`, `wlb`, `backup`, `failover` (another name for `backup`), `wlb_udp_pin`, `backup_fec`, `rap`, `wrtt`, `wrr`, `redundant` or `dscp` | `wlb` |
 | `AllowClientScheduler` | Server only (`allow_client_scheduler` in JSON, or pass `--allow-client-scheduler`). When `true`, a client that asks for a scheduler gets it for its own connection's download direction; other clients keep the server's `Scheduler`. The request is not applied, and the connection keeps the scheduler it already has (at first, the server's `Scheduler`), when the client asks for `backup_fec`, when the server's `Scheduler` is `backup_fec`, when the same connection already changed its scheduler once, or when the connection already uses more than one path. | `false` |
 | `RequestServerScheduler` | Client only (`request_server_scheduler` in JSON, or pass `--request-server-scheduler`). When `true`, the client asks the server to use this client's `Scheduler` for its download direction too. Setting `Scheduler` alone still affects only the upload direction, as before. Takes effect only on servers with `AllowClientScheduler = true`. | `false` |
 | `CC` (alias `CongestionControl`) | Congestion control algorithm: `bbr2`, `bbr`, `cubic`, `new_reno`, `copa`, `unlimited` or `none` | `bbr2` |
 | `Path` | Network interface to bind (repeatable, client only, up to 8) | Default interface |
-| `BackupPath` | Failover interface (repeatable, client only). It is brought up in standby and carries no traffic while a `Path` interface works; it takes over when every `Path` is down or failing. Exceptions: `redundant` also sends its copies over it, `backup_fec` sends its repair data over it, and `backup` may also use it while the `Path` interfaces are slow or overloaded | — |
+| `BackupPath` | Failover interface (repeatable, client only; `backup_paths` in JSON, or pass `--backup-path`). Like `Path`, but it is brought up in standby and carries no traffic while a `Path` interface works; it takes over when every `Path` is down or failing. Exceptions: `redundant` also sends its copies over it, `backup_fec` sends its repair data over it, and `backup` may also use it while the `Path` interfaces are slow or overloaded. With no `BackupPath`, under `backup_fec` or `Scheduler = failover` every path after the first is a backup. See [Failover](./multipath#failover). | — |
 | `Fec` / `FecEnable` | Enable forward error correction (needs an FEC-enabled build) | `false` |
 | `FecScheme` | FEC scheme: `galois_calculation`, `packet_mask`, `reed_solomon` or `xor` | `reed_solomon` |
 | `SyncPathLabels` | Share per-path weight / DSCP mask between client and server. Client: announce its own values to the server. Server: adopt the values the client announces for its downlink. Either side set to `false` turns the sharing off | `true` |
@@ -305,7 +310,7 @@ A flow-aware reorder buffer for inner UDP traffic. It targets a single inner con
 |-----|-------------|---------|
 | `Enabled` | Master switch (`true` / `false`) | `false` |
 | `MaxWaitMs` | How long to hold a gap before skipping the missing datagram (ms) | `30` |
-| `CapPackets` | Max buffered datagrams per flow (power of two, at most `65536`) | `1024` |
+| `CapPackets` | Max buffered datagrams per flow (power of two, at most `65536`). It must cover the flow's packets per second multiplied by how long a missing datagram is waited for (up to twice `MaxWaitMs`): 10,000 packets per second with `MaxWaitMs = 60` needs more than 1,200, so 2048. `MaxBytesPerFlow` must hold that many datagrams too: the default holds about 1,100 full-size ones, so raise it together with `CapPackets`. When either is too small, the receiver gives up waiting early and datagrams that arrive late are lost. In `get_reorder_stats`, `too_late_drop_count` counts those losses; `window_slide_count` counts datagrams that arrived beyond the window and `gap_overflow_count` counts waits ended by a full buffer. A jump in `window_slide_count` after a link outage is normal; steady growth under load together with `too_late_drop_count` means the buffer is too small | `1024` |
 | `MaxBytesPerFlow` | Max buffered bytes per flow | `1572864` |
 | `ClassifyWindow` | Datagrams observed to classify a flow's direction (`0` disables ACK-direction demotion) | `64` |
 | `AckDemoteMaxLarge` | Large-packet count at or below which a flow is judged ACK-direction | `3` |
@@ -407,12 +412,12 @@ Terminates inner TCP locally and relays it over an HTTP/3 request stream so a si
 | Key | Description | Applies to | Default |
 |-----|-------------|------------|---------|
 | `Enabled` | Master switch | client + server | `false` |
-| `Tcp` | Per-flow TCP lane policy: `stream` (always), `raw` (never — byte-identical to hybrid disabled), or `auto` (TCP lane once ≥2 paths are active at SYN time; latched for the flow's lifetime) | client | `auto` |
+| `Tcp` | Per-flow TCP lane policy: `stream` (every TCP flow except those to the tunnel subnet, to the server address the client connected to, and a few IPv6 forms listed under [known limitations](./hybrid-mode#known-limitations)), `raw` (never — byte-identical to hybrid disabled), or `auto` (TCP lane once ≥2 paths are active at SYN time; latched for the flow's lifetime) | client | `auto` |
 | `TcpMaxFlows` | Concurrent TCP-lane flow cap. **The client and the server enforce it on different machinery and fail differently** — see **Notes on `TcpMaxFlows`** right below this table | client + server | `256` |
 | `TcpIdleTimeoutSec` | Idle-eviction timeout for TCP-lane flows; `0` disables idle eviction | client + server | `300` |
 | `TcpConnectTimeoutSec` | Timeout for the server's egress `connect()`; on expiry the client gets HTTP `504` | server | `10` |
 | `TcpMaxGlobalFlows` | Whole-server cap on concurrent egress TCP flows across all sessions | server | `4096` |
-| `EgressAllow` | CIDR allowed through the default-deny egress ACL for private ranges (repeatable, up to 32) | server | — |
+| `EgressAllow` | CIDR allowed through the default-deny egress ACL (private ranges and the server host's own addresses) (repeatable, up to 32) | server | — |
 | `EgressDeny` | Additional CIDR to block, evaluated after `EgressAllow` (repeatable, up to 32) | server | — |
 
 #### Notes on `TcpMaxFlows`
@@ -449,9 +454,13 @@ counting — TIME_WAIT, LAST_ACK and CLOSING outlive the flow itself.
 
 In JSON, the section is a `"hybrid"` object with snake_case keys (`enabled`, `tcp`, `tcp_max_flows`, `tcp_idle_timeout_sec`, `tcp_connect_timeout_sec`, `tcp_max_global_flows`, `egress_allow`, `egress_deny`).
 
-> The egress ACL default-denies RFC1918, loopback, and link-local targets even
-> with no `EgressAllow`/`EgressDeny` configured — a safety default against a
-> compromised client using the server as an internal-network pivot.
+> The egress ACL default-denies RFC1918, loopback, and link-local targets
+> (also when written as NAT64 `64:ff9b::/96` or 6to4 `2002::/16` addresses;
+> other NAT64 prefixes are not recognised) and the addresses configured
+> on the server host itself, even with no `EgressAllow`/`EgressDeny`
+> configured — a safety default against a compromised client using the server
+> as an internal-network pivot. Details are in
+> [Hybrid Mode → Server-side egress ACL](./hybrid-mode#server-side-egress-acl).
 
 ### `[Advanced]`
 
@@ -558,7 +567,7 @@ The client's TUN MTU follows the discovered size, down as well as up. The server
 
 With multipath, every path is probed, and the connection uses the size of the smallest one. A path that is added later starts from the start size, so the connection goes back down to it until the new path is probed. A path that is still being validated does not count, so one that never gets through does not hold the connection back.
 
-PMTUD works on Linux, macOS and Windows clients and on Linux servers. In the Android SDK, set `pmtud = true` (and `pathMtu` for the upper limit) in `MqvpnConfig`. Android sets the TUN MTU only when the tunnel comes up, so there it stays at 1280: PMTUD still keeps the tunnel working when the path gets smaller, but uploads do not use a larger discovered size.
+PMTUD works on Linux, macOS and Windows clients and on Linux servers. In the Android and iOS apps, turn on **Adjust packet size automatically** under Settings → Advanced; in the Android SDK, set `pmtud = true` (and `pathMtu` for the upper limit) in `MqvpnConfig`. Android and iOS set the TUN MTU only when the tunnel comes up and keep that value for the whole connection. With PMTUD on, it is the MTU of the size packets start at: normally 1280, or less on an IPv4-only tunnel over a path that carries less. That is below the roughly 1382 they get with PMTUD off. On those two the only effect is that the tunnel keeps working when the path gets smaller: uploads do not use a larger discovered size. Updating the TUN MTU to the discovered size on Android and iOS is planned for a later release.
 
 ### Running other tunnels inside mqvpn
 
@@ -636,6 +645,14 @@ Add a user:
 ```bash
 echo '{"cmd":"add_user","name":"carol","key":"carol-secret"}' | nc 127.0.0.1 9090
 ```
+
+To give the user a fixed VPN address, add `"ip"` (it must be inside the server's VPN subnet):
+
+```bash
+echo '{"cmd":"add_user","name":"carol","key":"carol-secret","ip":"10.0.0.10"}' | nc 127.0.0.1 9090
+```
+
+If you leave out `ip` for a user that already has a fixed address, the address is kept and only the key changes.
 
 Remove a user:
 

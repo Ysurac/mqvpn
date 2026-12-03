@@ -16,6 +16,7 @@
 #include "mqvpn_bind_posix.h"
 #include "tun.h"
 #include "dns.h"
+#include "stop_signals.h"
 
 #include <arpa/inet.h>
 #include <net/if.h>
@@ -43,14 +44,15 @@ typedef struct platform_ctx platform_ctx_t;
 typedef struct platform_path {
     platform_ctx_t *p;          /* back pointer: the read event's arg is the slot */
     char iface[IFNAMSIZ];       /* configured name, "" = any; kept across drops */
+    int backup;                 /* MQVPN_PATH_FLAG_BACKUP; kept across drops */
     int fd;                     /* -1 = the platform holds no open socket */
     struct event *ev;           /* read event; non-NULL implies fd >= 0 */
     mqvpn_path_handle_t handle; /* last successfully registered incarnation */
     void *bind_ctx;             /* current transport ctx; NULL once finalised */
     /* Consecutive re-add failures. Pure backpressure, NOT a state mirror —
      * lifecycle state is queried via mqvpn_client_get_paths(). Bounds the
-     * busy-loop on transient xquic errors (e.g. -XQC_EMP_NO_AVAIL_PATH_ID
-     * during WiFi reassoc CID lag). Reset on success or Level-2 reconnect. */
+     * busy-loop on transient xquic errors. Reset on success or Level-2
+     * reconnect. */
     int recover_failures;
     int route_gate_blocked; /* consecutive route-gate blocks, warn debounce */
     /* What add_path is told about this path, kept so a re-add registers the
@@ -73,9 +75,7 @@ struct platform_ctx {
     struct event_base *eb;
     struct event *ev_tick;
     struct event *ev_tun;
-    struct event *ev_sigint;
-    struct event *ev_sigterm;
-    struct event *ev_sighup;  /* Linux: SIGHUP stops like SIGTERM */
+    mqvpn_stop_signals_t stop_signals;
     struct event *ev_status;  /* periodic status log timer */
     struct event *ev_recover; /* periodic dropped-path re-add timer (3s) */
 
@@ -220,7 +220,8 @@ void platform_read_rx_stats(const platform_path_t *s, uint64_t *receives,
 /* netmon_common.c — the startup slots: one per configured interface
  * (n_ifaces 0 = one "any" slot), each with its socket, each logged. 0, or -1
  * (already logged; the caller exits through its cleanup). */
-int platform_paths_open(platform_ctx_t *p, int n_ifaces, const char *const *ifaces);
+int platform_paths_open(platform_ctx_t *p, int n_ifaces, const char *const *ifaces,
+                        const int *backup);
 
 /* path_table.c — slot mechanics (its header states what stays out) */
 
@@ -281,6 +282,10 @@ int mqvpn_parse_route_get_output(const char *out, char *gateway, size_t gw_len,
 
 /* route_check.c (linux) / route_mon.c (darwin) */
 int iface_has_route_to_server(const char *ifname, const struct sockaddr_storage *server);
+
+/* route_check.c (linux): 1 if packets to dst are delivered to this host,
+ * 0 if not, -1 if it cannot tell. The server's egress_dst_is_local. */
+int route_dst_is_local(const struct sockaddr_storage *dst);
 
 /* darwin/routing.c — (re)installs ifname's RTF_IFSCOPE host route to the
  * server via that interface's own default gateway (follow-up #F1: without

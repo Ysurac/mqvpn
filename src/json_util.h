@@ -10,6 +10,7 @@
 #ifndef MQVPN_JSON_UTIL_H
 #define MQVPN_JSON_UTIL_H
 
+#include "user_spec.h"
 #include "yyjson.h"
 
 #include <limits.h>
@@ -82,14 +83,15 @@ mqvpn_user_name_ok(const char *s, size_t cap)
 }
 
 /* "users" array shared by the file config and the Config API. Elements are
- * "name:key[:fixed_ip]" strings (split like INI [Auth] User: a key cannot
- * contain ':') or {"name":"..","key":"..","fixed_ip":".."} objects (fixed_ip
- * optional). Each entry goes to add_user(ctx, name, key, fixed_ip); fixed_ip
- * is NULL when absent or empty, or when the object has no string
- * "fixed_ip". A name, key or
- * fixed_ip that does not fit is an error, never stored shortened. Returns -1
- * if arr is not an array, an element has the wrong shape, or add_user
- * returns non-zero; elements before the failing one stay applied. */
+ * "name:key[:ip]" strings (see mqvpn_user_spec_split; the whole string capped
+ * at 359 bytes like the INI User= parser) or {"name":"..","key":"..","ip":".."}
+ * objects. "ip" is optional but must be a string when present; dev's older
+ * "fixed_ip" member is read when "ip" is absent, and a non-string fixed_ip
+ * (e.g. null) means dynamic. Each entry goes to add_user(ctx, name, key, ip),
+ * ip NULL when absent. A name, key or ip that does not fit is an error, never
+ * stored shortened. Returns -1 if arr is not an array, an element has the
+ * wrong shape, or add_user returns non-zero; elements before the failing one
+ * stay applied. */
 static inline int
 mqvpn_json_parse_users(yyjson_val *arr, void *ctx,
                        int (*add_user)(void *, const char *, const char *, const char *))
@@ -101,42 +103,42 @@ mqvpn_json_parse_users(yyjson_val *arr, void *ctx,
     while ((el = yyjson_arr_iter_next(&it)) != NULL) {
         char name[64];
         char key[256];
-        char fixed_ip[20] = {0};
+        char pair[360];
+        char ipbuf[16];
+        const char *ip = NULL;
         if (yyjson_is_str(el)) {
-            char pair[sizeof(name) + sizeof(key) + sizeof(fixed_ip)];
+            char *n, *k, *i;
             if (yyjson_get_len(el) >= sizeof(pair) ||
                 json_copy_str(el, pair, sizeof(pair)) < 0)
                 return -1;
-            char *sep = strchr(pair, ':');
-            if (!sep) return -1;
-            *sep = '\0';
-            char *ip_sep = strchr(sep + 1, ':');
-            if (ip_sep) {
-                *ip_sep = '\0';
-                if (strlen(ip_sep + 1) >= sizeof(fixed_ip)) return -1;
-                memcpy(fixed_ip, ip_sep + 1, strlen(ip_sep + 1) + 1);
-            }
-            if (strlen(pair) >= sizeof(name) || strlen(sep + 1) >= sizeof(key)) return -1;
-            snprintf(name, sizeof(name), "%.*s", (int)(sizeof(name) - 1), pair);
-            snprintf(key, sizeof(key), "%.*s", (int)(sizeof(key) - 1), sep + 1);
+            if (mqvpn_user_spec_split(pair, &n, &k, &i) < 0 ||
+                strlen(n) >= sizeof(name) || strlen(k) >= sizeof(key))
+                return -1;
+            snprintf(name, sizeof(name), "%s", n);
+            snprintf(key, sizeof(key), "%s", k);
+            ip = i;
         } else if (yyjson_is_obj(el)) {
             yyjson_val *name_v = yyjson_obj_get(el, "name");
             yyjson_val *key_v = yyjson_obj_get(el, "key");
+            yyjson_val *ip_v = yyjson_obj_get(el, "ip");
+            if (!ip_v && yyjson_is_str(yyjson_obj_get(el, "fixed_ip")))
+                ip_v = yyjson_obj_get(el, "fixed_ip");
             if (yyjson_get_len(name_v) >= sizeof(name) ||
                 yyjson_get_len(key_v) >= sizeof(key) ||
                 json_copy_str(name_v, name, sizeof(name)) < 0 ||
                 json_copy_str(key_v, key, sizeof(key)) < 0)
                 return -1;
-            /* A non-string fixed_ip (e.g. null) means "dynamic". */
-            yyjson_val *fip_v = yyjson_obj_get(el, "fixed_ip");
-            if (yyjson_is_str(fip_v) &&
-                (yyjson_get_len(fip_v) >= sizeof(fixed_ip) ||
-                 json_copy_str(fip_v, fixed_ip, sizeof(fixed_ip)) < 0))
-                return -1;
+            if (ip_v) {
+                /* 16+ bytes can never be IPv4; json_copy_str would cut it */
+                if (yyjson_get_len(ip_v) >= sizeof(ipbuf) ||
+                    json_copy_str(ip_v, ipbuf, sizeof(ipbuf)) < 0)
+                    return -1;
+                ip = ipbuf[0] ? ipbuf : NULL; /* "" = dynamic, as dev's fixed_ip */
+            }
         } else {
             return -1;
         }
-        if (add_user(ctx, name, key, fixed_ip[0] ? fixed_ip : NULL) != 0) return -1;
+        if (add_user(ctx, name, key, ip) != 0) return -1;
     }
     return 0;
 }
