@@ -2959,12 +2959,12 @@ forward_inner_ip(cli_conn_t *conn, const uint8_t *pkt, size_t len)
             return;
         }
         if (pkt[8] <= 1) {
-            /* Expiring here. Never answer with an ICMP Time Exceeded into
-             * the local TUN: it would come from our own address, toward the
-             * host side (a martian). A packet for our own address has
-             * reached its destination and is delivered as is; one the host
-             * would forward further is dropped. */
-            if (memcmp(pkt + 16, conn->assigned_ip, 4) != 0) return;
+            /* Expiring at this hop: answer with a rate-limited Time Exceeded
+             * from our tunnel address, written into the TUN. */
+            mqvpn_icmp_send_v4(c->cbs.tun_output, c->user_ctx, &c->err_bucket,
+                               mqvpn_clock_mono_ms(), conn->assigned_ip, 11, 0, 0, pkt,
+                               len);
+            return;
         }
     } else if (ip_ver == 6) {
         if (len < IPV6_MIN_HDR || !conn->addr6_assigned) {
@@ -2972,23 +2972,23 @@ forward_inner_ip(cli_conn_t *conn, const uint8_t *pkt, size_t len)
             return;
         }
         if (pkt[7] <= 1) {
-            /* Same as the IPv4 hop limit above. */
-            if (memcmp(pkt + 24, conn->assigned_ip6, 16) != 0) return;
+            /* Same as the IPv4 TTL above. */
+            mqvpn_icmp_send_v6(c->cbs.tun_output, c->user_ctx, &c->err_bucket,
+                               mqvpn_clock_mono_ms(), conn->assigned_ip6, 3, 0, 0, pkt,
+                               len);
+            return;
         }
     } else {
         LOG_D(c, "dgram: unknown IP version %d", ip_ver);
         return;
     }
 
-    /* The TTL / hop limit is decremented in a copy: pkt is xquic's buffer.
-     * A packet expiring here (for our own address, see above) is delivered
-     * as is. */
-    int expiring = ip_ver == 4 ? pkt[8] <= 1 : pkt[7] <= 1;
+    /* The TTL / hop limit is decremented in a copy: pkt is xquic's buffer. */
     uint8_t stack_buf[MQVPN_DGRAM_STACK_BUF];
     uint8_t *fwd_pkt = len <= sizeof(stack_buf) ? stack_buf : malloc(len);
     if (!fwd_pkt) return;
     memcpy(fwd_pkt, pkt, len);
-    if (!expiring) mqvpn_ip_dec_ttl(fwd_pkt, ip_ver);
+    mqvpn_ip_dec_ttl(fwd_pkt, ip_ver);
 
     c->dgram_recv++;
     c->bytes_rx += len;

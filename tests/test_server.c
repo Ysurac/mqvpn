@@ -2298,10 +2298,11 @@ TEST(server_session_quic_loopback)
     }
     ASSERT_EQ(g_cli_tun_output_called, cli_baseline);
 
-    /* Phase 2c: TTL=2 leaves the server with TTL=1 and reaches the client,
-     * the packet's destination: it is delivered as is, not answered with an
-     * ICMP Time Exceeded (from the client's own address) into the TUN. */
+    /* Phase 2c: TTL=2 leaves the server with TTL=1 and expires at the
+     * client, which answers with an ICMP Time Exceeded (from its tunnel
+     * address) written into the TUN instead of delivering the packet. */
     ttl1_pkt[8] = 2;
+    ipv4_set_csum(ttl1_pkt);
     cli_baseline = g_cli_tun_output_called;
     ASSERT_EQ(mqvpn_server_on_tun_packet(svr, ttl1_pkt, sizeof(ttl1_pkt)), MQVPN_OK);
     for (int i = 0; i < 5000; i++) {
@@ -2315,7 +2316,7 @@ TEST(server_session_quic_loopback)
         i += (w == 0) ? 5 : 1;
     }
     ASSERT_EQ(g_cli_tun_output_called, cli_baseline + 1);
-    ASSERT_EQ(g_cli_last_tun_v4_proto, 17); /* the UDP packet itself, not ICMP */
+    ASSERT_EQ(g_cli_last_tun_v4_proto, 1); /* ICMP Time Exceeded, not the packet */
 
     /* Phase 3: client disconnect releases the session */
     mqvpn_client_disconnect(cli);
@@ -2341,6 +2342,13 @@ static void
 tweak_subnet_25(mqvpn_config_t *cfg)
 {
     ASSERT_EQ(mqvpn_config_set_subnet(cfg, "10.0.0.0/25"), MQVPN_OK);
+}
+
+static int
+done_cli_got_60_bytes(loopback_t *lb)
+{
+    (void)lb;
+    return g_cli_tun_output_len == 60;
 }
 
 /* 1500-byte UDP datagram src -> dst with a valid header: over every tunnel's
@@ -2375,12 +2383,52 @@ icmp_fixture(loopback_t *lb)
     ASSERT_EQ(mqvpn_client_set_tun_active(lb->cli, 1, -1), MQVPN_OK);
 }
 
+/* 20 IPv4 and 20 IPv6 packets the server forwards to the client with TTL /
+ * hop limit 1, then an ordinary 60-byte packet that marks the end. Returns
+ * the Time Exceeded the client sent, and in *took_ms how long it all took. */
+static int
+client_time_exceeded_flood(loopback_t *lb, double *took_ms)
+{
+    uint8_t p4[40] = {0x45};
+    p4[3] = sizeof(p4);
+    p4[8] = 2;
+    p4[9] = 17;
+    memcpy(p4 + 12, (const uint8_t[]){8, 8, 8, 8}, 4);
+    memcpy(p4 + 16, g_cli_tunnel_info.assigned_ip, 4);
+    ipv4_set_csum(p4);
+    uint8_t p6[48] = {0x60};
+    p6[5] = 8;
+    p6[6] = 17;
+    p6[7] = 2;
+    ASSERT_EQ(inet_pton(AF_INET6, "2001:db8::1", p6 + 8), 1);
+    memcpy(p6 + 24, g_cli_tunnel_info.assigned_ip6, 16);
+    uint8_t end[60] = {0x45};
+    end[3] = sizeof(end);
+    end[8] = 64;
+    end[9] = 17;
+    memcpy(end + 12, (const uint8_t[]){8, 8, 8, 8}, 4);
+    memcpy(end + 16, g_cli_tunnel_info.assigned_ip, 4);
+    ipv4_set_csum(end);
+
+    double t0 = gap_now_ms();
+    int base = g_cli_tun_output_called;
+    for (int i = 0; i < 20; i++) {
+        ASSERT_EQ(mqvpn_server_on_tun_packet(lb->svr, p4, sizeof(p4)), MQVPN_OK);
+        ASSERT_EQ(mqvpn_server_on_tun_packet(lb->svr, p6, sizeof(p6)), MQVPN_OK);
+    }
+    ASSERT_EQ(mqvpn_server_on_tun_packet(lb->svr, end, sizeof(end)), MQVPN_OK);
+    loopback_pump_until(lb, done_cli_got_60_bytes, 10000);
+    ASSERT_EQ(g_cli_tun_output_len, 60);
+    *took_ms = gap_now_ms() - t0;
+    return g_cli_tun_output_called - base - 1;
+}
+
 /* The server sends no Dest Unreachable for its pool's broadcast address
  * (RFC 1812 4.3.2.7). Each end rate-limits its Time Exceeded and Dest
  * Unreachable (RFC 4443 2.4 (f)) apart from its Packet Too Big, so a flood of
  * the first leaves every Packet Too Big standing. A bucket is never asked for
- * more than it holds where an exact count is checked. (This fork's client
- * sends no Time Exceeded into its TUN: see Phase 2c of the TTL test.) */
+ * more than it holds where an exact count is checked, except the client's
+ * flood, which is counted on an attempt that ends inside one refill window. */
 TEST(server_client_icmp_pool_broadcast_and_rate_limit)
 {
     loopback_t lb;
@@ -2411,6 +2459,31 @@ TEST(server_client_icmp_pool_broadcast_and_rate_limit)
     for (int i = 0; i < 10; i++)
         ASSERT_EQ(mqvpn_server_on_tun_packet(lb.svr, big, sizeof(big)), MQVPN_OK);
     ASSERT_EQ(g_tun_output_called, base + 20);
+
+    /* Client: of 40 Time Exceeded, both families draw on one bucket of 10
+     * (MQVPN_PTB_RATE_LIMIT) a second. The count is exact only if no refill
+     * fell inside the flood, so an attempt that took 900 ms or more (a paused
+     * or loaded run) is repeated on a fresh fixture. */
+    double took_ms[5];
+    int time_exceeded = -1, attempt;
+    for (attempt = 0; attempt < 5 && time_exceeded < 0; attempt++) {
+        if (attempt > 0) {
+            loopback_teardown(&lb);
+            icmp_fixture(&lb);
+        }
+        int n = client_time_exceeded_flood(&lb, &took_ms[attempt]);
+        if (took_ms[attempt] < 900) time_exceeded = n;
+    }
+    if (time_exceeded >= 0 && attempt > 1)
+        printf("(%d slow attempt%s repeated) ", attempt - 1, attempt > 2 ? "s" : "");
+    if (time_exceeded < 0) {
+        printf("FAIL\n    %s:%d: no attempt ended inside one refill window "
+               "(%.0f, %.0f, %.0f, %.0f, %.0f ms)\n",
+               __FILE__, __LINE__, took_ms[0], took_ms[1], took_ms[2], took_ms[3],
+               took_ms[4]);
+        exit(1);
+    }
+    ASSERT_EQ(time_exceeded, 10);
 
     /* Client: 10 oversize packets from the client's TUN right after all get
      * their Packet Too Big. */
