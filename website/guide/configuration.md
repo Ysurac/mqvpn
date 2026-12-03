@@ -235,6 +235,8 @@ Give `Subnet` and `Subnet6` as network addresses (`10.0.0.0/24`, `2001:db8:1::/1
 
 Always set `Cert` and `Key` explicitly for a server: the defaults are file names relative to the directory mqvpn is started from.
 
+The key exchange that protects the tunnel is post-quantum hybrid when both ends run this version or later: they agree on X25519MLKEM768, which combines classic X25519 with ML-KEM, so traffic recorded today stays protected even against a future quantum computer. Nothing needs configuring. With an older client or server the connection still works and uses a classic key exchange (X25519 or P-256), as before. The server's log shows which one each connection used: `H3 handshake finished (key exchange X25519MLKEM768)`; the client logs it on its `handshake finished` line. The certificate itself is still a classic one.
+
 ### `[Auth]`
 
 | Key | Description | Default |

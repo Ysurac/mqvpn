@@ -55,3 +55,10 @@ mqvpn_cert_pin_check_ssl(void *ssl, const uint8_t pins[][MQVPN_PIN_LEN], int n,
         mqvpn_auth_b64_encode(got_b64, got_b64_len, digest, sizeof(digest));
     return mqvpn_cert_pin_match(digest, pins, n);
 }
+
+const char *
+mqvpn_tls_group_name(void *ssl)
+{
+    const char *name = ssl ? SSL_get_group_name(SSL_get_group_id((SSL *)ssl)) : NULL;
+    return name ? name : "unknown";
+}

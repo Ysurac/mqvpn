@@ -1654,7 +1654,8 @@ cb_h3_conn_handshake_finished(xqc_h3_conn_t *h3_conn, void *user_data)
     cli_conn_t *conn = (cli_conn_t *)user_data;
     if (!cli_check_pinned_pubkey(conn, h3_conn)) return;
     conn->dgram_mss = xqc_h3_ext_datagram_get_mss(h3_conn);
-    LOG_I(conn->client, "handshake finished (dgram_mss=%zu)", conn->dgram_mss);
+    LOG_I(conn->client, "handshake finished (dgram_mss=%zu, key exchange %s)",
+          conn->dgram_mss, mqvpn_tls_group_name(xqc_h3_conn_get_ssl(h3_conn)));
     client_set_state(conn->client, MQVPN_STATE_AUTHENTICATING);
     if (cli_masque_start_tunnel(conn) < 0)
         cli_signal_connect_fail(conn, MQVPN_ERR_ENGINE, 0);
@@ -3938,7 +3939,7 @@ init_xquic_engine(mqvpn_client_t *c)
     xqc_engine_ssl_config_t engine_ssl;
     memset(&engine_ssl, 0, sizeof(engine_ssl));
     engine_ssl.ciphers = cfg->tls_ciphers[0] ? (char *)cfg->tls_ciphers : XQC_TLS_CIPHERS;
-    engine_ssl.groups = XQC_TLS_GROUPS;
+    engine_ssl.groups = MQVPN_TLS_GROUPS_CLIENT;
 
     xqc_engine_callback_t engine_cbs = {
         .set_event_timer = cb_set_event_timer,

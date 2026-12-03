@@ -1283,9 +1283,9 @@ cb_h3_conn_close(xqc_h3_conn_t *h3_conn, const xqc_cid_t *cid, void *conn_user_d
 static void
 cb_h3_handshake_finished(xqc_h3_conn_t *h3_conn, void *conn_user_data)
 {
-    (void)h3_conn;
     svr_conn_t *conn = (svr_conn_t *)conn_user_data;
-    LOG_I(conn->server, "H3 handshake finished");
+    LOG_I(conn->server, "H3 handshake finished (key exchange %s)",
+          mqvpn_tls_group_name(xqc_h3_conn_get_ssl(h3_conn)));
 }
 
 /* ================================================================
@@ -3425,7 +3425,7 @@ mqvpn_server_new(const mqvpn_config_t *cfg, const mqvpn_server_callbacks_t *cbs,
     engine_ssl.private_key_file = cfg->tls_key[0] ? (char *)cfg->tls_key : NULL;
     engine_ssl.cert_file = cfg->tls_cert[0] ? (char *)cfg->tls_cert : NULL;
     engine_ssl.ciphers = cfg->tls_ciphers[0] ? (char *)cfg->tls_ciphers : XQC_TLS_CIPHERS;
-    engine_ssl.groups = XQC_TLS_GROUPS;
+    engine_ssl.groups = MQVPN_TLS_GROUPS_SERVER;
 
     xqc_engine_callback_t engine_cbs = {
         .set_event_timer = cb_set_event_timer,

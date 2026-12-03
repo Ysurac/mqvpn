@@ -1143,6 +1143,8 @@ static int g_lb_server_v6 = 0;
 
 /* "sent ICMP..." debug lines the server logged (with tweak_svr_log_debug). */
 static int g_svr_icmp_sent_logs = 0;
+/* Server handshakes that negotiated the hybrid post-quantum group. */
+static int g_svr_pq_handshakes = 0;
 
 static void
 lb_server_log(mqvpn_log_level_t level, const char *msg, void *user_ctx)
@@ -1151,6 +1153,8 @@ lb_server_log(mqvpn_log_level_t level, const char *msg, void *user_ctx)
     (void)user_ctx;
     if (msg && strncmp(msg, "H3 connection closed", 20) == 0) ev_add('X', 0);
     if (msg && strncmp(msg, "sent ICMP", 9) == 0) g_svr_icmp_sent_logs++;
+    if (msg && strcmp(msg, "H3 handshake finished (key exchange X25519MLKEM768)") == 0)
+        g_svr_pq_handshakes++;
 }
 
 static void
@@ -4082,6 +4086,21 @@ TEST(client_reconnect_drops_dgram_queue)
     loopback_teardown(&lb);
 }
 
+/* Client and server both put X25519MLKEM768 first (MQVPN_TLS_GROUPS_*), so
+ * a handshake between them is post-quantum hybrid. */
+TEST(loopback_key_exchange_is_post_quantum)
+{
+    g_svr_pq_handshakes = 0;
+    g_lb_server_tweak = tweak_svr_log_debug; /* the line is INFO */
+    loopback_t lb;
+    loopback_setup(&lb, NULL);
+    g_lb_server_tweak = NULL;
+    loopback_pump_until(&lb, done_established, 10000);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 1);
+    ASSERT_EQ(g_svr_pq_handshakes, 1);
+    loopback_teardown(&lb);
+}
+
 /* The packets the server's datagram queue drops count in the session's
  * dropped figure, as the ones xquic refused did before the queue. */
 TEST(server_dgram_queue_drops_counted)
@@ -5022,6 +5041,7 @@ main(void)
     run_client_conn_lost_in_tunnel_ready_reconnects();
     run_client_reconnect_clears_backpressure();
     run_client_reconnect_drops_dgram_queue();
+    run_loopback_key_exchange_is_post_quantum();
     run_server_dgram_queue_drops_counted();
     run_server_tunnel_stream_closed_while_queued();
     run_server_queue_drops_leave_no_reorder_gap();
