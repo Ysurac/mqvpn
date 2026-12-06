@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.10)
-project(mqvpn VERSION 0.18.0.20261026 LANGUAGES C)
+project(mqvpn VERSION 0.19.2.20261112 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -13,7 +13,8 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 # Bump whenever mqvpn_stats_t (or any struct the public API fills in place)
 # grows: the getters write sizeof(*out) without consulting the caller's
 # struct_size, so a binary built against an older header must not resolve to
-# the newer library. Bump as well whenever an exported function is removed: a
+# the newer library (tests/test_abi_sizes.c fails until the bump is made).
+# Bump as well whenever an exported function is removed: a
 # binary linked against it would otherwise resolve to this library and fail
 # with an undefined symbol at run time.
 #   1 -> 2  hybrid lane/flow counters
@@ -303,6 +304,7 @@ set(MQVPN_LIB_SOURCES
     src/mqvpn_client.c
     src/mqvpn_server.c
     src/mqvpn_conn_settings.c
+    src/mqvpn_engine_keys.c
     src/mqvpn_util.c
     src/path_error_policy.c
     src/path_state_machine.c
@@ -337,6 +339,11 @@ endif()
 set_source_files_properties(third_party/yyjson/yyjson.c PROPERTIES
     COMPILE_FLAGS "${YYJSON_WARN_FLAGS}"
     COMPILE_DEFINITIONS "YYJSON_DISABLE_FILE;YYJSON_DISABLE_UTILS;YYJSON_DISABLE_INCR_READER;YYJSON_READER_DEPTH_LIMIT=32")
+
+# The only library file that calls BoringSSL directly: xquic exports neither a
+# random source nor a MAC.
+set_source_files_properties(src/mqvpn_engine_keys.c PROPERTIES
+    COMPILE_FLAGS "-I\"${CMAKE_SOURCE_DIR}/third_party/xquic/third_party/boringssl/include\"")
 
 # ---------- bundled transport implementations (NOT part of the sans-I/O core) ----------
 # Together with src/hybrid/tcp_egress.c (the server egress lane owns its TCP
@@ -872,6 +879,15 @@ if(BUILD_TESTING)
             ${CMAKE_SOURCE_DIR}/include
         )
         add_test(NAME test_tcp_lane COMMAND test_tcp_lane)
+        # Same two lane TUs against the real lwIP stack (no write hooks).
+        add_executable(test_tcp_lane_rto tests/test_tcp_lane_rto.c src/hybrid/classifier.c
+                       src/hybrid/lwip_glue.c src/log.c)
+        target_link_libraries(test_tcp_lane_rto lwip_core)
+        target_include_directories(test_tcp_lane_rto PRIVATE
+            ${CMAKE_SOURCE_DIR}/src
+            ${CMAKE_SOURCE_DIR}/include
+        )
+        add_test(NAME test_tcp_lane_rto COMMAND test_tcp_lane_rto)
     endif()
 
     # test_config / test_conn_settings — copied from the Linux definitions
@@ -1074,7 +1090,10 @@ if(BUILD_TESTING)
     # Library clock on its own (test_clock covers it with xquic's tokens).
     add_executable(test_clock_source tests/test_clock_source.c src/mqvpn_clock.c)
     add_executable(test_dgram_dedup tests/test_dgram_dedup.c src/dgram_dedup.c)
-    set(MQVPN_UNIT_TESTS test_config test_auth test_session test_dns test_route_check test_flow_sched test_redundant_tx test_path_label test_status test_path_rotation test_fec_reinj test_ciphers test_path_error_policy test_path_state_machine test_path_slot_oracle test_reorder_common test_reorder_tx test_reorder_rx test_reorder_config test_config_bridge test_classifier test_icmp test_reorder_gate test_path_readd test_path_line test_clock_source test_dgram_dedup)
+    # Sizes of the structs the getters fill in, per soname (compile-time only).
+    add_executable(test_abi_sizes tests/test_abi_sizes.c)
+    target_compile_definitions(test_abi_sizes PRIVATE MQVPN_SOVERSION=${MQVPN_SOVERSION})
+    set(MQVPN_UNIT_TESTS test_config test_auth test_session test_dns test_route_check test_flow_sched test_redundant_tx test_path_label test_status test_path_rotation test_fec_reinj test_ciphers test_path_error_policy test_path_state_machine test_path_slot_oracle test_reorder_common test_reorder_tx test_reorder_rx test_reorder_config test_config_bridge test_classifier test_icmp test_reorder_gate test_path_readd test_path_line test_clock_source test_abi_sizes test_dgram_dedup)
 
     # test_tcp_lane #include's BOTH src/hybrid/tcp_lane.c AND
     # src/hybrid/tcp_lane_uplink.c (Task 12 split the uplink relay out of
@@ -1095,6 +1114,10 @@ if(BUILD_TESTING)
                        src/hybrid/lwip_glue.c src/log.c)
         target_link_libraries(test_tcp_lane lwip_core)
         list(APPEND MQVPN_UNIT_TESTS test_tcp_lane)
+        add_executable(test_tcp_lane_rto tests/test_tcp_lane_rto.c src/hybrid/classifier.c
+                       src/hybrid/lwip_glue.c src/log.c)
+        target_link_libraries(test_tcp_lane_rto lwip_core)
+        list(APPEND MQVPN_UNIT_TESTS test_tcp_lane_rto)
     endif()
 
     foreach(t ${MQVPN_UNIT_TESTS})
@@ -1283,6 +1306,29 @@ if(BUILD_TESTING)
     set_target_properties(test_api PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
     add_test(NAME test_api COMMAND test_api)
 
+    # Model-based test of the client's path-slot glue: its own copies of
+    # mqvpn_client.c (via tests/mbt_client_tu.c, against the scripted fake
+    # xquic) and path_state_machine.c, both with asserts on; never mqvpn_lib's.
+    set(MBT_LIB_SOURCES ${MQVPN_LIB_SOURCES})
+    list(REMOVE_ITEM MBT_LIB_SOURCES src/mqvpn_client.c src/mqvpn_server.c
+         src/path_state_machine.c ${CMAKE_SOURCE_DIR}/src/hybrid/tcp_egress.c)
+    add_executable(test_path_slot_mbt tests/test_path_slot_mbt.c tests/mbt_client_tu.c
+        tests/fake_xquic.c tests/fake_transport.c src/path_state_machine.c
+        ${MBT_LIB_SOURCES} ${MQVPN_BIND_SOURCES})
+    target_include_directories(test_path_slot_mbt PRIVATE ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests ${XQUIC_INCLUDE_DIR}
+        ${BORINGSSL_INCLUDE_DIR}
+        ${CMAKE_SOURCE_DIR}/formal/oracle ${CMAKE_SOURCE_DIR}/formal/mbt)
+    target_link_libraries(test_path_slot_mbt ${XQUIC_LIB} ${SSL_LIB} ${CRYPTO_LIB}
+        pthread dl m stdc++)
+    if(MQVPN_HYBRID_TCP_LANE_BUILD)
+        target_link_libraries(test_path_slot_mbt lwip_core)
+        target_compile_definitions(test_path_slot_mbt PRIVATE MQVPN_HYBRID_TCP_LANE_ENABLED)
+    endif()
+    target_compile_options(test_path_slot_mbt PRIVATE -UNDEBUG)
+    set_target_properties(test_path_slot_mbt PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+    add_test(NAME test_path_slot_mbt COMMAND test_path_slot_mbt)
+
     # Server API test (links libmqvpn + xquic)
     add_executable(test_server tests/test_server.c tests/fake_transport.c)
     target_link_libraries(test_server mqvpn_lib ${XQUIC_LIB} ${SSL_LIB} ${CRYPTO_LIB} dl m stdc++)
@@ -1450,6 +1496,13 @@ if(BUILD_TESTING)
     set_target_properties(test_weight PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
     add_test(NAME test_weight COMMAND test_weight)
 
+    add_executable(test_engine_keys tests/test_engine_keys.c)
+    target_link_libraries(test_engine_keys mqvpn_lib ${XQUIC_LIB} ${SSL_LIB} ${CRYPTO_LIB} dl m stdc++
+        -Wl,--wrap=xqc_engine_create)
+    target_include_directories(test_engine_keys PRIVATE ${CMAKE_SOURCE_DIR}/src ${XQUIC_INCLUDE_DIR})
+    set_target_properties(test_engine_keys PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+    add_test(NAME test_engine_keys COMMAND test_engine_keys)
+
     # Server-side mqvpn-tcp dispatch test (real xquic engine, gated on the
     # server-side egress being built — see SVR_STREAM_ROLE_CONNECT_TCP).
     if(MQVPN_HYBRID_TCP_EGRESS_BUILD)
@@ -1464,9 +1517,17 @@ if(BUILD_TESTING)
         add_test(NAME test_tcp_egress COMMAND test_tcp_egress)
     endif()
 
-    # CLI argv overflow shell test (runs the built mqvpn binary)
+    # CLI argv overflow shell test (runs the built mqvpn binary). The cap is
+    # libmqvpn.h's per-platform MQVPN_MAX_PATHS for the target, not the host:
+    # cross builds (armhf) run the binary under qemu on an x86_64 runner.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+        set(MQVPN_TEST_MAX_PATHS 16)
+    else()
+        set(MQVPN_TEST_MAX_PATHS 8)
+    endif()
     add_test(NAME test_cli_path_argv
-        COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_cli_path_argv.sh $<TARGET_FILE:mqvpn>)
+        COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_cli_path_argv.sh $<TARGET_FILE:mqvpn>
+            ${MQVPN_TEST_MAX_PATHS})
 
     add_test(NAME test_cli_config
         COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_cli_config.sh $<TARGET_FILE:mqvpn>)

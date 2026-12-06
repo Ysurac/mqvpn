@@ -106,6 +106,17 @@ mqvpn_server_set_user_fixed_ip(mqvpn_server_t *s, const char *n, const char *ip)
     return g_set_fixed_ip_rc;
 }
 
+static int g_fixed_ip_avail_rc = MQVPN_OK;
+static int g_fixed_ip_avail_calls = 0;
+int
+mqvpn_server_fixed_ip_available(const mqvpn_server_t *s, const char *ip)
+{
+    (void)s;
+    (void)ip;
+    g_fixed_ip_avail_calls++;
+    return g_fixed_ip_avail_rc;
+}
+
 int
 mqvpn_server_remove_user(mqvpn_server_t *s, const char *n)
 {
@@ -501,11 +512,12 @@ static int g_passed = 0;
  * and unequal so a get_stats regression that hardcodes 0 or swaps the pair
  * cannot pass. */
 static void
-test_rx_stats(void *ctx, uint64_t *receives, uint64_t *datagrams)
+test_rx_stats(void *ctx, uint64_t *receives, uint64_t *datagrams, uint64_t *queue_drops)
 {
     (void)ctx;
     *receives = 61;
     *datagrams = 83;
+    *queue_drops = 29;
 }
 
 /* dispatch() into a buffer the size ctrl_conn_dispatch() passes (yyjson needs
@@ -675,14 +687,14 @@ TEST(add_user_with_fixed_ip_success)
 TEST(add_user_with_fixed_ip_failure)
 {
     g_add_user_rc = MQVPN_OK;
-    g_set_fixed_ip_rc = MQVPN_ERR_INVALID_ARG;
+    g_fixed_ip_avail_rc = MQVPN_ERR_INVALID_ARG;
     char resp[256];
     call_dispatch("{\"cmd\":\"add_user\",\"name\":\"carol\","
                   "\"key\":\"pass\",\"fixed_ip\":\"10.0.0.99\"}",
                   resp, sizeof(resp));
     ASSERT_CONTAINS(resp, "\"ok\":false");
     ASSERT_CONTAINS(resp, "fixed_ip invalid");
-    g_set_fixed_ip_rc = MQVPN_OK;
+    g_fixed_ip_avail_rc = MQVPN_OK;
 }
 
 /* ── set_user_fixed_ip ───────────────────────────────────────────────────── */
@@ -793,6 +805,7 @@ TEST(get_stats)
     ASSERT_CONTAINS(resp, "\"udp_tx_datagrams\":5678");
     ASSERT_CONTAINS(resp, "\"udp_rx_receives\":61");
     ASSERT_CONTAINS(resp, "\"udp_rx_datagrams\":83");
+    ASSERT_CONTAINS(resp, "\"udp_rx_drops\":29");
     g_n_clients = 0;
     g_uptime = 0;
 }
@@ -825,6 +838,7 @@ TEST(get_stats_client_mode_connected)
     /* udp_rx_* still come from the borrowed GRO counters regardless of mode */
     ASSERT_CONTAINS(resp, "\"udp_rx_receives\":61");
     ASSERT_CONTAINS(resp, "\"udp_rx_datagrams\":83");
+    ASSERT_CONTAINS(resp, "\"udp_rx_drops\":29");
 
     g_cli_state = MQVPN_STATE_IDLE;
     g_cli_uptime = 0;
@@ -979,6 +993,7 @@ TEST(get_status_client_mode_connected_with_path)
     g_cli_reinject_tmpl.paths[0].path_id = 3;
     g_cli_reinject_tmpl.paths[0].reinject_tx_bytes = 55555;
     g_cli_reinject_rc = 1;
+    g_cli_scheduler_label = "minrtt";
 
     char resp[8192];
     call_dispatch_client("{\"cmd\":\"get_status\"}", resp, sizeof(resp));
@@ -988,8 +1003,12 @@ TEST(get_status_client_mode_connected_with_path)
     ASSERT_CONTAINS(resp, "\"path_id\":3");
     ASSERT_CONTAINS(resp, "\"state_label\":\"active\"");
     ASSERT_CONTAINS(resp, "\"reinject_tx_bytes\":55555");
+    /* The client's own scheduler, never the server-side lookup (which
+     * returns -1 for the NULL server in client mode -> "unknown"). */
+    ASSERT_CONTAINS(resp, "\"scheduler\":\"minrtt\"");
 
     g_cli_info_rc = 0;
+    g_cli_scheduler_label = "unknown";
     g_cli_reinject_rc = 0;
 }
 
@@ -1652,22 +1671,45 @@ TEST(set_path_dscp_mask_rejects_non_numbers)
 
 /* ── add_user atomicity ──────────────────────────────────────────────────── */
 
-TEST(add_user_new_user_rolled_back_on_bad_fixed_ip)
+/* A new user is never created then removed: the removal would disconnect a
+ * shared-key session already using the name (x-user). */
+TEST(add_user_new_user_not_created_on_bad_fixed_ip)
 {
     g_add_user_rc = MQVPN_OK;
-    g_set_fixed_ip_rc = MQVPN_ERR_INVALID_ARG;
+    g_fixed_ip_avail_rc = MQVPN_ERR_POOL_FULL;
     g_list_users_n = 0;
+    g_add_user_calls = 0;
     g_remove_user_calls = 0;
+    g_set_fixed_ip_calls = 0;
     char resp[256];
     call_dispatch("{\"cmd\":\"add_user\",\"name\":\"dave\",\"key\":\"k\","
                   "\"fixed_ip\":\"10.0.0.99\"}",
                   resp, sizeof(resp));
     ASSERT_CONTAINS(resp, "fixed_ip invalid");
-    if (g_remove_user_calls != 1) {
-        printf("FAIL\n    new user not removed after fixed_ip failure\n");
+    if (g_add_user_calls != 0 || g_remove_user_calls != 0 || g_set_fixed_ip_calls != 0) {
+        printf("FAIL\n    new user created or removed despite a refused fixed_ip\n");
         exit(1);
     }
-    g_set_fixed_ip_rc = MQVPN_OK;
+    g_fixed_ip_avail_rc = MQVPN_OK;
+}
+
+/* An empty key is refused before anything changes, the fixed IP included. */
+TEST(add_user_empty_key_changes_nothing)
+{
+    g_list_users_n = 1;
+    snprintf(g_list_users_names[0], sizeof(g_list_users_names[0]), "alice");
+    g_add_user_calls = 0;
+    g_set_fixed_ip_calls = 0;
+    char resp[256];
+    call_dispatch("{\"cmd\":\"add_user\",\"name\":\"alice\",\"key\":\"\","
+                  "\"fixed_ip\":\"10.0.0.9\"}",
+                  resp, sizeof(resp));
+    ASSERT_STR_EQ(resp, "{\"ok\":false,\"error\":\"name and key required\"}");
+    if (g_add_user_calls != 0 || g_set_fixed_ip_calls != 0) {
+        printf("FAIL\n    empty key still changed the user\n");
+        exit(1);
+    }
+    g_list_users_n = 0;
 }
 
 TEST(add_user_existing_user_untouched_on_bad_fixed_ip)
@@ -2391,7 +2433,8 @@ main(void)
 
     run_set_path_weight_rejects_non_numbers();
     run_set_path_dscp_mask_rejects_non_numbers();
-    run_add_user_new_user_rolled_back_on_bad_fixed_ip();
+    run_add_user_new_user_not_created_on_bad_fixed_ip();
+    run_add_user_empty_key_changes_nothing();
     run_add_user_existing_user_untouched_on_bad_fixed_ip();
     run_add_user_rejects_overlong_key();
     run_nested_cmd_is_not_a_command();

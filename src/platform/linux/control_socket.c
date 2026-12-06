@@ -282,6 +282,7 @@ ctrl_cmd_add_user(yyjson_val *req, char *resp, size_t resp_len, ctrl_socket_t *c
     if (json_copy_str(name_val, name, sizeof(name)) < 0 ||
         ctrl_get_str(req, "key", key, sizeof(key)) < 0)
         return ctrl_error(resp, resp_len, "name and key required");
+    if (!key[0]) return ctrl_error(resp, resp_len, "name and key required");
     if (yyjson_get_len(name_val) >= sizeof(name))
         return ctrl_error(resp, resp_len, "name exceeds 63 bytes");
 
@@ -291,9 +292,10 @@ ctrl_cmd_add_user(yyjson_val *req, char *resp, size_t resp_len, ctrl_socket_t *c
 
     /* Atomic: with a fixed_ip, nothing is committed unless the address is
      * accepted. An existing user gets the fixed_ip applied first, so a
-     * refused address leaves its key untouched; a new user is added, and
-     * removed again if the address is refused (it cannot have a session yet:
-     * the loop is single-threaded). */
+     * refused address leaves its key untouched; for a new user the address
+     * is checked before the user is created. Rolling a new user back would
+     * disconnect a shared-key session already using that name (x-user) and
+     * leave auth latched on an open server. */
     int existed = 0;
     if (fixed_ip[0]) {
         char unames[MQVPN_MAX_USERS][64];
@@ -301,6 +303,8 @@ ctrl_cmd_add_user(yyjson_val *req, char *resp, size_t resp_len, ctrl_socket_t *c
         for (int i = 0; i < n && !existed; i++)
             existed = strcmp(unames[i], name) == 0;
         if (existed && mqvpn_server_set_user_fixed_ip(server, name, fixed_ip) != MQVPN_OK)
+            return ctrl_error(resp, resp_len, "fixed_ip invalid or unavailable");
+        if (!existed && mqvpn_server_fixed_ip_available(server, fixed_ip) != MQVPN_OK)
             return ctrl_error(resp, resp_len, "fixed_ip invalid or unavailable");
     }
 
@@ -414,8 +418,8 @@ ctrl_cmd_get_stats(yyjson_val *req, char *resp, size_t resp_len, ctrl_socket_t *
         nc = mqvpn_server_get_n_clients(server);
         uptime = mqvpn_server_uptime_seconds(server);
     }
-    uint64_t rx_receives = 0, rx_datagrams = 0;
-    if (cs->rx_stats) cs->rx_stats(cs->rx_ctx, &rx_receives, &rx_datagrams);
+    uint64_t rx_receives = 0, rx_datagrams = 0, rx_drops = 0;
+    if (cs->rx_stats) cs->rx_stats(cs->rx_ctx, &rx_receives, &rx_datagrams, &rx_drops);
 
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
@@ -448,6 +452,9 @@ ctrl_cmd_get_stats(yyjson_val *req, char *resp, size_t resp_len, ctrl_socket_t *
     ok &= yyjson_mut_obj_add_uint(doc, root, "udp_tx_datagrams", st.udp_tx_datagrams);
     ok &= yyjson_mut_obj_add_uint(doc, root, "udp_rx_receives", rx_receives);
     ok &= yyjson_mut_obj_add_uint(doc, root, "udp_rx_datagrams", rx_datagrams);
+    /* Receive-queue drops on the listen socket (datagrams, or whole GRO
+     * batches): they never reach QUIC, so no other counter here sees them. */
+    ok &= yyjson_mut_obj_add_uint(doc, root, "udp_rx_drops", rx_drops);
     ok &= yyjson_mut_obj_add_uint(doc, root, "uptime_sec", uptime);
     if (!ok) {
         yyjson_mut_doc_free(doc);
@@ -462,13 +469,16 @@ ctrl_cmd_get_status(yyjson_val *req, char *resp, size_t resp_len, ctrl_socket_t 
     mqvpn_server_t *server = cs->server;
     platform_ctx_t *cli_ctx = cs->cli_ctx;
     (void)req;
-    mqvpn_client_info_t clients[MQVPN_MAX_USERS];
+    /* static: MQVPN_MAX_USERS full client records are ~500 KB, too much for
+     * the stack. The control socket runs on the single libevent loop and
+     * dispatch() never re-enters, so one buffer is enough. */
+    static mqvpn_client_info_t clients[MQVPN_MAX_USERS];
     int n_clients = 0;
 
     /* Index-aligned with clients[] above — contract is on
      * mqvpn_server_get_client_reinject() in mqvpn_internal.h. Matched by
      * path_id below anyway, not by array position alone. */
-    mqvpn_internal_client_reinject_t reinj[MQVPN_MAX_USERS];
+    static mqvpn_internal_client_reinject_t reinj[MQVPN_MAX_USERS];
     int n_reinj = 0;
 
     /* Client mode: mqvpn_server_get_client_info(NULL, ...) always yields
@@ -491,10 +501,18 @@ ctrl_cmd_get_status(yyjson_val *req, char *resp, size_t resp_len, ctrl_socket_t 
         if (n_reinj < 0) n_reinj = 0;
     }
 
-    /* Same index alignment, see mqvpn_server_get_client_sched(). */
+    /* Same index alignment, see mqvpn_server_get_client_sched(). Client
+     * mode has no server: its one entry carries its own scheduler. */
     mqvpn_internal_client_sched_t sched[MQVPN_MAX_USERS];
-    int n_sched = mqvpn_server_get_client_sched(server, sched, MQVPN_MAX_USERS);
-    if (n_sched < 0) n_sched = 0;
+    int n_sched = 0;
+    if (cli_ctx) {
+        snprintf(sched[0].scheduler, sizeof(sched[0].scheduler), "%s",
+                 mqvpn_client_scheduler_label(cli_ctx->client));
+        n_sched = n_clients;
+    } else {
+        n_sched = mqvpn_server_get_client_sched(server, sched, MQVPN_MAX_USERS);
+        if (n_sched < 0) n_sched = 0;
+    }
 
     uint64_t now = 0;
     struct timeval tv;

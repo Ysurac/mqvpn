@@ -19,9 +19,9 @@
 #include "hybrid/classifier.h" /* for embedded mqvpn_hybrid_config_t ([Hybrid]) */
 #include "mqvpn_path_label.h" /* for MQVPN_PATH_LABEL_IFACE_MAX (path_policy.iface cap) */
 
-#define MQVPN_CONFIG_MAX_PATHS 8
+#define MQVPN_CONFIG_MAX_PATHS MQVPN_MAX_PATHS
 #define MQVPN_CONFIG_MAX_DNS   4
-#define MQVPN_CONFIG_MAX_USERS 64
+#define MQVPN_CONFIG_MAX_USERS 253
 _Static_assert(MQVPN_CONFIG_MAX_PATHS == MQVPN_MAX_PATHS,
                "Config path cap must equal library cap (libmqvpn.h)");
 _Static_assert(MQVPN_CONFIG_MAX_USERS == MQVPN_MAX_USERS,
@@ -132,10 +132,17 @@ typedef struct mqvpn_file_config_s {
 
     /* TUN MTU override; 0 = auto */
     int mtu;
+    /* [Multipath] Bbr2FastConvergence / Bbr2RttvarCompensation — xquic's two
+     * BBRv2 extensions that mqvpn has always enabled. 1 (default) = enabled,
+     * unchanged; 0 = standard BBRv2 behaviour for that aspect. Ignored
+     * unless CC is bbr2. */
+    int bbr2_fast_convergence;
+    int bbr2_rttvar_compensation;
 
     /* [Interface] — client reconnection */
     int reconnect;          /* 1=auto-reconnect (default), 0=exit on disconnect */
     int reconnect_interval; /* base interval in seconds (default 5) */
+    int status_interval;    /* [STATUS] log period in seconds, 0=off (default 30) */
     int kill_switch;        /* 1=block traffic outside tunnel, 0=off (default) */
     int route_via_server;   /* 1=default via server tunnel IP, 0=0/1+128/1 trick (default)
                              */
@@ -202,9 +209,14 @@ int mqvpn_parse_host_port(const char *str, char *host, size_t host_len, int *por
 
 /*
  * Resolve the effective control-API endpoint by merging INI/JSON config
- * with CLI flags. Pure: no I/O, no globals.
+ * with CLI flags. Pure: no I/O, no globals. Precedence per field, lowest
+ * first: [Control] Listen, then [Control] Addr / Port (when set: non-empty /
+ * > 0), then --control-addr / --control-port. Used for both client and
+ * server mode.
  *
  *   file_listen   : file_cfg.control_listen — "" or NULL if absent
+ *   file_addr     : file_cfg.control_addr — "" or NULL if absent
+ *   file_port     : file_cfg.control_port — 0 if absent
  *   cli_addr      : CLI --control-addr value — NULL if not passed
  *   cli_port      : CLI --control-port value (only meaningful when cli_port_set != 0)
  *   cli_port_set  : 1 iff --control-port was passed (so 0 means explicit disable)
@@ -216,18 +228,6 @@ int mqvpn_parse_host_port(const char *str, char *host, size_t host_len, int *por
  *   *out_port     : 0 → control API disabled; >0 → bind on this port
  *
  * Returns 0 on success, -1 if file_listen is set but malformed.
- */
-int mqvpn_resolve_control_endpoint(const char *file_listen, const char *cli_addr,
-                                   int cli_port, int cli_port_set, char *addr_buf,
-                                   size_t addr_buf_len, const char **out_addr,
-                                   int *out_port);
-
-/*
- * Same, with the separate [Control] Addr / Port keys (control_addr /
- * control_port in JSON) as well. Precedence per field, lowest first:
- * [Control] Listen, then [Control] Addr / Port (when set: non-empty /
- * > 0), then --control-addr / --control-port. Used for both client and
- * server mode.
  */
 int mqvpn_resolve_control_endpoint_ex(const char *file_listen, const char *file_addr,
                                       int file_port, const char *cli_addr, int cli_port,

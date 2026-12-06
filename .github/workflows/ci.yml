@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   format-check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
       - uses: actions/checkout@v7
@@ -44,7 +44,7 @@ jobs:
     # affected job whenever you change CMake flags, configure commands, or
     # compiler versions for the cached artifact — otherwise stale build
     # outputs from a different configuration will be silently restored.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -52,7 +52,11 @@ jobs:
           submodules: recursive
 
       - name: Install dependencies
+        # A stuck mirror otherwise eats the whole job timeout.
+        timeout-minutes: 5
         run: |
+          # The Azure mirror is often throttled and stalls apt for 10+ minutes.
+          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
           sudo apt-get update
           sudo apt-get install -y cmake libevent-dev golang iptables
 
@@ -105,18 +109,15 @@ jobs:
           # v5: libxquic.so statically absorbs BoringSSL (hidden-visibility
           # symbols), so a cached xquic build outlives a BoringSSL flag change
           # unless this key moves with it.
-          key: xquic-${{ steps.xqsha.outputs.sha }}-linux-gcc-release-bssl-${{ steps.bssl-pin.outputs.sha }}-v5
+          key: xquic-${{ steps.xqsha.outputs.sha }}-linux-gcc-release-bssl-${{ steps.bssl-pin.outputs.sha }}-v5-${{ hashFiles('scripts/xquic-cmake-flags') }}
 
       - name: Build xquic
         if: steps.xquic-cache.outputs.cache-hit != 'true'
         run: |
           cd third_party/xquic
           mkdir -p build && cd build
-          cmake -DCMAKE_BUILD_TYPE=Release -DSSL_TYPE=boringssl \
-                -DXQC_ENABLE_BBR2=ON \
-                -DXQC_ENABLE_UNLIMITED=ON \
-                -DXQC_ENABLE_FEC=ON \
-                -DXQC_ENABLE_XOR=ON \
+          cmake -DCMAKE_BUILD_TYPE=Release \
+                $(cat "$GITHUB_WORKSPACE/scripts/xquic-cmake-flags") \
                 -DCMAKE_C_FLAGS="-Wno-dangling-pointer" ..
           make -j$(nproc)
 
@@ -155,7 +156,7 @@ jobs:
   # 32-bit build guard (OpenWrt/OMR routers run armhf): cross-compiles with
   # gcc and runs the unit tests under qemu-user. CI only; nothing is released.
   armhf:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       XC: >-
@@ -169,7 +170,11 @@ jobs:
 
       # qemu-user-binfmt lets tests that exec the ARM mqvpn binary run too.
       - name: Install dependencies
+        # A stuck mirror otherwise eats the whole job timeout.
+        timeout-minutes: 5
         run: |
+          # The Azure mirror is often throttled and stalls apt for 10+ minutes.
+          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
           sudo apt-get update
           sudo apt-get install -y cmake golang gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf qemu-user qemu-user-binfmt
 
@@ -228,7 +233,7 @@ jobs:
           path: |
             third_party/xquic/build
             third_party/xquic/include/xquic/xqc_configure.h
-          key: xquic-${{ steps.xqsha.outputs.sha }}-linux-armhf-gcc-release-bssl-${{ steps.bssl-pin.outputs.sha }}-v1
+          key: xquic-${{ steps.xqsha.outputs.sha }}-linux-armhf-gcc-release-bssl-${{ steps.bssl-pin.outputs.sha }}-v1-${{ hashFiles('scripts/xquic-cmake-flags') }}
 
       # shortcut: the fork is not 32-bit warning-clean (xqc_log.c prints a
       # 64-bit tv_usec with %ld, xqc_send_ctl.c casts a pointer to a packet
@@ -239,11 +244,8 @@ jobs:
         run: |
           cd third_party/xquic
           mkdir -p build && cd build
-          cmake $XC -DCMAKE_BUILD_TYPE=Release -DSSL_TYPE=boringssl \
-                -DXQC_ENABLE_BBR2=ON \
-                -DXQC_ENABLE_UNLIMITED=ON \
-                -DXQC_ENABLE_FEC=ON \
-                -DXQC_ENABLE_XOR=ON \
+          cmake $XC -DCMAKE_BUILD_TYPE=Release \
+                $(cat "$GITHUB_WORKSPACE/scripts/xquic-cmake-flags") \
                 -DCMAKE_C_FLAGS="-Wno-dangling-pointer -Wno-error=format -Wno-error=pointer-to-int-cast" ..
           make -j$(nproc)
 
@@ -267,7 +269,7 @@ jobs:
         run: cd build && ctest --output-on-failure
 
   sanitizer:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -275,7 +277,11 @@ jobs:
           submodules: recursive
 
       - name: Install dependencies
+        # A stuck mirror otherwise eats the whole job timeout.
+        timeout-minutes: 5
         run: |
+          # The Azure mirror is often throttled and stalls apt for 10+ minutes.
+          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
           sudo apt-get update
           sudo apt-get install -y cmake libevent-dev golang iptables conntrack clang iperf3 jq netcat-openbsd iproute2 curl python3 tcpdump nftables ethtool
 
@@ -313,18 +319,15 @@ jobs:
           path: |
             third_party/xquic/build
             third_party/xquic/include/xquic/xqc_configure.h
-          key: xquic-${{ steps.xqsha.outputs.sha }}-linux-clang-debug-bssl-${{ steps.bssl-pin.outputs.sha }}-v4
+          key: xquic-${{ steps.xqsha.outputs.sha }}-linux-clang-debug-bssl-${{ steps.bssl-pin.outputs.sha }}-v4-${{ hashFiles('scripts/xquic-cmake-flags') }}
 
       - name: Build xquic (clang)
         if: steps.xquic-cache.outputs.cache-hit != 'true'
         run: |
           cd third_party/xquic
           mkdir -p build && cd build
-          CC=clang cmake -DCMAKE_BUILD_TYPE=Debug -DSSL_TYPE=boringssl \
-                -DXQC_ENABLE_BBR2=ON \
-                -DXQC_ENABLE_UNLIMITED=ON \
-                -DXQC_ENABLE_FEC=ON \
-                -DXQC_ENABLE_XOR=ON \
+          CC=clang cmake -DCMAKE_BUILD_TYPE=Debug \
+                $(cat "$GITHUB_WORKSPACE/scripts/xquic-cmake-flags") \
                 -DCMAKE_C_FLAGS="-Wno-unknown-warning-option" ..
           make -j$(nproc)
 
@@ -399,6 +402,12 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: sudo -E scripts/ci_e2e/test_multiclient.sh
+
+      - name: E2E multi-client isolation test (netns)
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: sudo -E scripts/ci_e2e/run_multiclient_isolation_test.sh
 
       - name: E2E NAT test (netns)
         env:
@@ -640,7 +649,7 @@ jobs:
         wait: fuzz
 
   msan:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -648,7 +657,11 @@ jobs:
           submodules: recursive
 
       - name: Install dependencies
+        # A stuck mirror otherwise eats the whole job timeout.
+        timeout-minutes: 5
         run: |
+          # The Azure mirror is often throttled and stalls apt for 10+ minutes.
+          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
           sudo apt-get update
           sudo apt-get install -y cmake golang iptables clang
 
@@ -709,18 +722,15 @@ jobs:
           path: |
             third_party/xquic/build
             third_party/xquic/include/xquic/xqc_configure.h
-          key: xquic-${{ steps.xqsha.outputs.sha }}-linux-clang-msan-bssl-${{ steps.bssl-pin.outputs.sha }}-v4
+          key: xquic-${{ steps.xqsha.outputs.sha }}-linux-clang-msan-bssl-${{ steps.bssl-pin.outputs.sha }}-v4-${{ hashFiles('scripts/xquic-cmake-flags') }}
 
       - name: Build xquic (clang + MSan)
         if: steps.xquic-cache.outputs.cache-hit != 'true'
         run: |
           cd third_party/xquic
           mkdir -p build && cd build
-          CC=clang cmake -DCMAKE_BUILD_TYPE=Debug -DSSL_TYPE=boringssl \
-                -DXQC_ENABLE_BBR2=ON \
-                -DXQC_ENABLE_UNLIMITED=ON \
-                -DXQC_ENABLE_FEC=ON \
-                -DXQC_ENABLE_XOR=ON \
+          CC=clang cmake -DCMAKE_BUILD_TYPE=Debug \
+                $(cat "$GITHUB_WORKSPACE/scripts/xquic-cmake-flags") \
                 -DCMAKE_C_FLAGS="-fsanitize=memory -fno-omit-frame-pointer -fsanitize-memory-track-origins -Wno-unknown-warning-option" ..
           make -j$(nproc)
 
@@ -740,13 +750,17 @@ jobs:
 
   netns-tests:
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
 
       - name: Install runtime dependencies
+        # A stuck mirror otherwise eats the whole job timeout.
+        timeout-minutes: 5
         run: |
+          # The Azure mirror is often throttled and stalls apt for 10+ minutes.
+          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
           sudo apt-get update
           sudo apt-get install -y libevent-dev iptables iperf3 netcat-openbsd
 
@@ -770,6 +784,9 @@ jobs:
 
       - name: Multi-client test (netns)
         run: sudo scripts/ci_e2e/test_multiclient.sh
+
+      - name: Multi-client isolation test (netns)
+        run: sudo scripts/ci_e2e/run_multiclient_isolation_test.sh
 
       - name: NAT test (netns)
         run: sudo scripts/ci_e2e/run_nat_test.sh
@@ -797,13 +814,17 @@ jobs:
 
   ipv6-tests:
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
 
       - name: Install runtime dependencies
+        # A stuck mirror otherwise eats the whole job timeout.
+        timeout-minutes: 5
         run: |
+          # The Azure mirror is often throttled and stalls apt for 10+ minutes.
+          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
           sudo apt-get update
           sudo apt-get install -y libevent-dev iptables
 
@@ -830,13 +851,17 @@ jobs:
 
   systemd-test:
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
 
       - name: Install runtime dependencies
+        # A stuck mirror otherwise eats the whole job timeout.
+        timeout-minutes: 5
         run: |
+          # The Azure mirror is often throttled and stalls apt for 10+ minutes.
+          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
           sudo apt-get update
           sudo apt-get install -y cmake libevent-dev iptables
 
@@ -867,7 +892,7 @@ jobs:
     # Darwin platform TUs, the full mqvpn CLI (client mode; server mode +
     # control_socket are intentionally not ported — see CMakeLists.txt),
     # and the Darwin unit test binaries (run via ctest below).
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -890,7 +915,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: third_party/xquic/third_party/boringssl
-          key: bssl-${{ steps.bssl-pin.outputs.sha }}-darwin-arm64-clang-v2
+          key: bssl-${{ steps.bssl-pin.outputs.sha }}-darwin-arm64-macos15-clang-v2
 
       - name: Build BoringSSL
         if: steps.bssl-cache.outputs.cache-hit != 'true'
@@ -915,7 +940,7 @@ jobs:
             third_party/xquic/build
             third_party/xquic/include/xquic/xqc_configure.h
           # v2: bumped with the BoringSSL cache — see the linux-build job.
-          key: xquic-${{ steps.xqsha.outputs.sha }}-darwin-arm64-clang-release-bssl-${{ steps.bssl-pin.outputs.sha }}-v2
+          key: xquic-${{ steps.xqsha.outputs.sha }}-darwin-arm64-macos15-clang-release-bssl-${{ steps.bssl-pin.outputs.sha }}-v2-${{ hashFiles('scripts/xquic-cmake-flags') }}
 
       - name: Build xquic
         if: steps.xquic-cache.outputs.cache-hit != 'true'
@@ -926,11 +951,8 @@ jobs:
           # gcc-only -Wno-dangling-pointer for every non-MSVC compiler;
           # AppleClang would otherwise error on the unknown warning flag
           # (same workaround as the sanitizer job's clang xquic build).
-          cmake -DCMAKE_BUILD_TYPE=Release -DSSL_TYPE=boringssl \
-                -DXQC_ENABLE_BBR2=ON \
-                -DXQC_ENABLE_UNLIMITED=ON \
-                -DXQC_ENABLE_FEC=ON \
-                -DXQC_ENABLE_XOR=ON \
+          cmake -DCMAKE_BUILD_TYPE=Release \
+                $(cat "$GITHUB_WORKSPACE/scripts/xquic-cmake-flags") \
                 -DCMAKE_C_FLAGS="-Wno-unknown-warning-option" ..
           make -j"$(sysctl -n hw.ncpu)"
 
@@ -948,7 +970,8 @@ jobs:
             --target mqvpn_lib mqvpn_shared mqvpn_darwin_platform \
                      mqvpn test_route_parse_darwin test_dns_backup_darwin \
                      test_dns_state_darwin test_routing_seq_darwin test_killswitch_rules_darwin \
-                     test_tcp_lane test_config test_conn_settings test_bind_posix_socket test_path_line \
+                     test_tcp_lane test_tcp_lane_rto test_config test_conn_settings \
+                     test_bind_posix_socket test_path_line \
             -j "$(sysctl -n hw.ncpu)"
 
       - name: Verify artifacts
@@ -999,10 +1022,10 @@ jobs:
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
             -DCMAKE_C_FLAGS="-Wall -Wextra -Werror"
           cmake --build build-darwin-ios --target mqvpn_lib test_tcp_lane \
-            -j "$(sysctl -n hw.ncpu)"
+            test_tcp_lane_rto -j "$(sysctl -n hw.ncpu)"
           python3 tests/check_profile_propagation.py build-darwin-ios
 
-      # Only test_tcp_lane: check_lwip_profile_invariance preprocesses BOTH
+      # Only the lane tests: check_lwip_profile_invariance preprocesses BOTH
       # profiles from source itself (build-dir-independent), so the default
       # tree's unfiltered ctest above already covers it — re-running it here
       # would imply extra coverage this tree does not add.
@@ -1040,7 +1063,7 @@ jobs:
       # bits and no dependency on the caches below — run first so a Swift
       # logic regression fails in seconds, not after the C-chain build.
       - name: Swift host tests
-        run: bash ios/poc/Tests/run-host-tests.sh
+        run: bash ios/app/Tests/run-host-tests.sh
 
       - name: Compute xquic SHA
         id: xqsha
@@ -1098,14 +1121,14 @@ jobs:
           brew install xcodegen
           # CI has no signing identity: the example config's placeholder
           # DEVELOPMENT_TEAM is fine because the build below disables signing.
-          cp ios/poc/Config.example.xcconfig ios/poc/Config.xcconfig
-          cd ios/poc && xcodegen generate
+          cp ios/app/Config.example.xcconfig ios/app/Config.xcconfig
+          cd ios/app && xcodegen generate
 
       - name: Build app + extension (unsigned)
         run: |
-          xcodebuild -project ios/poc/MqvpnPoC.xcodeproj -scheme MqvpnPoC \
+          xcodebuild -project ios/app/Mqvpn.xcodeproj -scheme Mqvpn \
             -destination 'generic/platform=iOS' \
-            -derivedDataPath ios/poc/DerivedData \
+            -derivedDataPath ios/app/DerivedData \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
 
   windows:
@@ -1186,7 +1209,7 @@ jobs:
           path: |
             third_party/xquic/build
             third_party/xquic/include/xquic/xqc_configure.h
-          key: xquic-${{ steps.xqsha.outputs.sha }}-windows-msvc-release-bssl-${{ steps.bssl-pin.outputs.sha }}-v5
+          key: xquic-${{ steps.xqsha.outputs.sha }}-windows-msvc-release-bssl-${{ steps.bssl-pin.outputs.sha }}-v5-${{ hashFiles('scripts/xquic-cmake-flags') }}
 
       - name: Build xquic
         if: steps.xquic-cache.outputs.cache-hit != 'true'
@@ -1201,12 +1224,8 @@ jobs:
           cmake -G "Visual Studio 17 2022" -A x64 `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_C_STANDARD=11 `
-            -DSSL_TYPE=boringssl `
-            -DSSL_PATH="${{ github.workspace }}/third_party/xquic/third_party/boringssl" `
-            -DXQC_ENABLE_BBR2=ON `
-            -DXQC_ENABLE_UNLIMITED=ON `
-            -DXQC_ENABLE_FEC=ON `
-            -DXQC_ENABLE_XOR=ON ..
+            $(Get-Content "${{ github.workspace }}/scripts/xquic-cmake-flags") `
+            -DSSL_PATH="${{ github.workspace }}/third_party/xquic/third_party/boringssl" ..
           cmake --build . --config Release
 
       - name: Build mqvpn
@@ -1229,17 +1248,11 @@ jobs:
             -DMQVPN_ENABLE_HYBRID_TCP_LANE=ON ..
           cmake --build . --config Release
 
-      # The only place the CryptoAPI half of the verifier is compiled and run.
-      # Both tests use their own checks, not assert(), so Release is fine.
-      - name: Certificate verifier tests
-        run: ctest --test-dir build -C Release -R "test_cert_(identity|verify_win)" --no-tests=error --output-on-failure
-
-      # Bundled Winsock transport (seam + real loopback sockets) and the
-      # re-add decision shared with the POSIX path monitors and the path status
-      # log line; own checks, not
-      # assert(), so Release is fine.
-      - name: Winsock transport and path re-add tests
-        run: ctest --test-dir build -C Release -R "^(test_bind_winsock|test_path_readd|test_path_line|test_clock_source)$" --no-tests=error --output-on-failure
+      # Every test the Windows block of CMakeLists.txt registers, including
+      # the only run of the CryptoAPI half of the certificate verifier. Release
+      # is fine: the tests use their own checks or #undef NDEBUG.
+      - name: Unit tests (ctest)
+        run: ctest --test-dir build -C Release --no-tests=error --output-on-failure
 
       # Weak: presence and order of the install call only (see the script).
       - name: Verifier wiring tripwire
@@ -1284,7 +1297,7 @@ jobs:
           retention-days: 7
 
   android:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
@@ -1336,7 +1349,7 @@ jobs:
           ls -lh android/sdk-native/prebuilt/arm64-v8a/
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v6.1.0
+        uses: actions/setup-java@v6.2.0
         with:
           distribution: temurin
           java-version: 21
@@ -1374,7 +1387,7 @@ jobs:
   # Builds its own x86_64 prebuilts (the release ABI is arm64-v8a only);
   # sdk-native reads -PmqvpnAbiFilters so release/F-Droid stay arm64-only.
   android-emulator:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
@@ -1424,7 +1437,7 @@ jobs:
           ls -lh android/sdk-native/prebuilt/x86_64/
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v6.1.0
+        uses: actions/setup-java@v6.2.0
         with:
           distribution: temurin
           java-version: 21
@@ -1465,7 +1478,7 @@ jobs:
 
   lint-lifecycle-writes:
     name: Lint - lifecycle field writes (spec §3.3)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - name: Run check_lifecycle_field_writes.sh
@@ -1475,11 +1488,19 @@ jobs:
 
   lint-dd-refs:
     name: Lint - design-decisions references
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - name: Run check_dd_refs.sh
         run: bash scripts/lint/check_dd_refs.sh
+
+  lint-config-docs:
+    name: Lint - config keys documented
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run check_config_docs.sh
+        run: bash scripts/lint/check_config_docs.sh
 
   hybrid-e2e:
     # H2 hybrid TCP-lane end-to-end suite (7 scenarios, incl. iperf3
@@ -1488,7 +1509,7 @@ jobs:
     # unreliable under ASan on shared runners (same reason the control-API
     # e2e skips its data-plane phases in the sanitizer job). Reuses the same
     # clang-Debug BoringSSL/xquic cache artifacts as the sanitizer job.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -1496,7 +1517,11 @@ jobs:
           submodules: recursive
 
       - name: Install dependencies
+        # A stuck mirror otherwise eats the whole job timeout.
+        timeout-minutes: 5
         run: |
+          # The Azure mirror is often throttled and stalls apt for 10+ minutes.
+          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
           sudo apt-get update
           sudo apt-get install -y cmake libevent-dev golang iptables conntrack clang iperf3 jq netcat-openbsd curl python3
 
@@ -1533,18 +1558,15 @@ jobs:
           path: |
             third_party/xquic/build
             third_party/xquic/include/xquic/xqc_configure.h
-          key: xquic-${{ steps.xqsha.outputs.sha }}-linux-clang-debug-bssl-${{ steps.bssl-pin.outputs.sha }}-v4
+          key: xquic-${{ steps.xqsha.outputs.sha }}-linux-clang-debug-bssl-${{ steps.bssl-pin.outputs.sha }}-v4-${{ hashFiles('scripts/xquic-cmake-flags') }}
 
       - name: Build xquic (clang)
         if: steps.xquic-cache.outputs.cache-hit != 'true'
         run: |
           cd third_party/xquic
           mkdir -p build && cd build
-          CC=clang cmake -DCMAKE_BUILD_TYPE=Debug -DSSL_TYPE=boringssl \
-                -DXQC_ENABLE_BBR2=ON \
-                -DXQC_ENABLE_UNLIMITED=ON \
-                -DXQC_ENABLE_FEC=ON \
-                -DXQC_ENABLE_XOR=ON \
+          CC=clang cmake -DCMAKE_BUILD_TYPE=Debug \
+                $(cat "$GITHUB_WORKSPACE/scripts/xquic-cmake-flags") \
                 -DCMAKE_C_FLAGS="-Wno-unknown-warning-option" ..
           make -j$(nproc)
 
@@ -1588,7 +1610,7 @@ jobs:
     # plus a plain LANE=OFF configure-compatibility check. Reuses the same
     # clang-Debug BoringSSL/xquic cache artifacts as the hybrid-e2e and
     # sanitizer jobs.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -1596,7 +1618,11 @@ jobs:
           submodules: recursive
 
       - name: Install dependencies
+        # A stuck mirror otherwise eats the whole job timeout.
+        timeout-minutes: 5
         run: |
+          # The Azure mirror is often throttled and stalls apt for 10+ minutes.
+          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
           sudo apt-get update
           sudo apt-get install -y cmake libevent-dev golang iptables conntrack clang iperf3 jq netcat-openbsd curl python3
 
@@ -1633,18 +1659,15 @@ jobs:
           path: |
             third_party/xquic/build
             third_party/xquic/include/xquic/xqc_configure.h
-          key: xquic-${{ steps.xqsha.outputs.sha }}-linux-clang-debug-bssl-${{ steps.bssl-pin.outputs.sha }}-v4
+          key: xquic-${{ steps.xqsha.outputs.sha }}-linux-clang-debug-bssl-${{ steps.bssl-pin.outputs.sha }}-v4-${{ hashFiles('scripts/xquic-cmake-flags') }}
 
       - name: Build xquic (clang)
         if: steps.xquic-cache.outputs.cache-hit != 'true'
         run: |
           cd third_party/xquic
           mkdir -p build && cd build
-          CC=clang cmake -DCMAKE_BUILD_TYPE=Debug -DSSL_TYPE=boringssl \
-                -DXQC_ENABLE_BBR2=ON \
-                -DXQC_ENABLE_UNLIMITED=ON \
-                -DXQC_ENABLE_FEC=ON \
-                -DXQC_ENABLE_XOR=ON \
+          CC=clang cmake -DCMAKE_BUILD_TYPE=Debug \
+                $(cat "$GITHUB_WORKSPACE/scripts/xquic-cmake-flags") \
                 -DCMAKE_C_FLAGS="-Wno-unknown-warning-option" ..
           make -j$(nproc)
 

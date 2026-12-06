@@ -56,8 +56,8 @@ trim(char *s)
 }
 
 /* Parse an INI boolean, case-insensitively: true/yes/on/1 → 1,
- * false/no/off/0 → 0. Returns -1 for anything else; callers warn and keep
- * the default rather than silently reading an unknown word as false. */
+ * false/no/off/0 → 0. Returns -1 for anything else, which fails the load
+ * rather than silently reading an unknown word as false. */
 static int
 parse_bool(const char *val)
 {
@@ -219,19 +219,14 @@ add_user_entry(mqvpn_file_config_t *cfg, const char *name, const char *key,
                 sizeof(cfg->user_names[0]) - 1);
         return;
     }
-
-    /* Reject characters that would break JSON serialization in control API */
-    for (const char *p = name; *p; p++) {
-        if (*p == '"' || *p == '\\' || (unsigned char)*p < 0x20) {
-            LOG_WRN("%s:%d: username contains invalid character", path, lineno);
-            return;
-        }
+    if (!mqvpn_user_name_ok(name, sizeof(cfg->user_names[0]))) {
+        LOG_WRN("%s:%d: username contains invalid character", path, lineno);
+        return;
     }
 
-    /* Too long for the table: skip rather than store a shortened name or key
-     * (a truncated name could collide with another user). */
-    if (strlen(name) >= sizeof(cfg->user_names[0]) ||
-        strlen(key) >= sizeof(cfg->user_keys[0]) ||
+    /* Too long for the table: skip rather than store a shortened key (a
+     * shortened name is refused above). */
+    if (strlen(key) >= sizeof(cfg->user_keys[0]) ||
         (fixed_ip && strlen(fixed_ip) >= sizeof(cfg->user_fixed_ips[0]))) {
         LOG_WRN("%s:%d: user entry too long (name max %zu, key max %zu bytes); ignoring",
                 path, lineno, sizeof(cfg->user_names[0]) - 1,
@@ -366,30 +361,9 @@ json_read_users(mqvpn_file_config_t *cfg, yyjson_val *v)
  * defined after the reorder mappers below. */
 static int json_read_reorder_rules(mqvpn_file_config_t *cfg, yyjson_val *arr);
 
-/* §16.1 [Reorder] Enabled mapping: any parse_bool() word (off/false/no/0 →
- * OFF, on/true/yes/1 → ON), plus auto→ON+warn (adaptive is a later phase; v1
- * treats auto as ON). Returns 0 on a recognized value (and writes *out), -1
- * otherwise. */
-static int
-parse_reorder_enabled(const char *val, mqvpn_reorder_mode_t *out)
-{
-    int b = parse_bool(val);
-    if (b >= 0) {
-        *out = b ? MQVPN_REORDER_ON : MQVPN_REORDER_OFF;
-        return 0;
-    }
-    if (strcasecmp(val, "auto") == 0) {
-        LOG_WRN("[Reorder] Enabled=auto: adaptive is Phase 3; treating as ON");
-        *out = MQVPN_REORDER_ON;
-        return 0;
-    }
-    return -1;
-}
-
 /* [Hybrid] Tcp mapping: stream|raw|auto (case-insensitive). Returns 0 on a
  * recognized value (and writes *out), -1 otherwise — invalid values keep the
- * default (AUTO from mqvpn_hybrid_config_default), mirroring
- * parse_reorder_enabled. */
+ * default (AUTO from mqvpn_hybrid_config_default). */
 static int
 parse_hybrid_tcp_mode(const char *val, mqvpn_hybrid_tcp_mode_t *out)
 {
@@ -493,13 +467,11 @@ reorder_rule_begin(mqvpn_file_config_t *cfg, int lineno, const char *path)
 
 typedef enum {
     CFGK_STR,             /* char[]: snprintf copy, silent truncation          */
-    CFGK_BOOL,            /* int: parse_bool / JSON bool                       */
-    CFGK_BOOL_ONOFF,      /* int: INI also accepts on/off (any case); bad = ignored */
+    CFGK_BOOL,            /* int: INI true/false, JSON bool; bad = load error  */
     CFGK_INT,             /* int: int_ok() gate; optional fallback on invalid  */
     CFGK_U32,             /* uint32_t: inclusive max bound                     */
     CFGK_U16,             /* uint16_t: max 0xffff                              */
     CFGK_U64,             /* 64-bit unsigned: inclusive max bound              */
-    CFGK_REORDER_MODE,    /* mqvpn_reorder_mode_t via parse_reorder_enabled    */
     CFGK_HYBRID_TCP_MODE, /* mqvpn_hybrid_tcp_mode_t via parse_hybrid_tcp_mode */
 } cfg_key_type_t;
 
@@ -525,6 +497,9 @@ _Static_assert(sizeof(((mqvpn_file_config_t *)0)->listen) <= 280 &&
                    sizeof(((mqvpn_file_config_t *)0)->server_addr) <= 280 &&
                    sizeof(((mqvpn_file_config_t *)0)->control_listen) <= 280,
                "cfg_key_apply_json sbuf must cover the largest CFGK_STR field");
+_Static_assert(sizeof(mqvpn_reorder_mode_t) == sizeof(int) && MQVPN_REORDER_OFF == 0 &&
+                   MQVPN_REORDER_ON == 1,
+               "[Reorder] Enabled is a CFGK_BOOL row stored through an int");
 
 /* int_ok gates */
 static int
@@ -540,9 +515,15 @@ cfgk_int_nonneg(int v)
 }
 
 static int
+cfgk_int_port(int v)
+{
+    return v >= 1 && v <= 65535;
+}
+
+static int
 cfgk_int_mtu(int v)
 {
-    return v == 0 || (v >= 1280 && v <= 9000);
+    return v == 0 || (v >= MQVPN_MTU_MIN && v <= MQVPN_MTU_MAX);
 }
 
 static int
@@ -597,46 +578,49 @@ cfgk_post_explicit_cap(mqvpn_file_config_t *cfg)
 #define CFGK_OFF(field) offsetof(mqvpn_file_config_t, field)
 
 /* Row helpers keep the table readable; positional init otherwise. */
-#define CFG_STR(sec, ik, jk, field)             \
-    {(sec),                                     \
-     (ik),                                      \
-     (jk),                                      \
-     CFGK_STR,                                  \
-     CFGK_OFF(field),                           \
-     sizeof(((mqvpn_file_config_t *)0)->field), \
-     0,                                         \
-     NULL,                                      \
-     0,                                         \
-     0,                                         \
-     NULL}
-#define CFG_STR_POST(sec, ik, jk, field, post)  \
-    {(sec),                                     \
-     (ik),                                      \
-     (jk),                                      \
-     CFGK_STR,                                  \
-     CFGK_OFF(field),                           \
-     sizeof(((mqvpn_file_config_t *)0)->field), \
-     0,                                         \
-     NULL,                                      \
-     0,                                         \
-     0,                                         \
-     (post)}
-#define CFG_BOOL(sec, ik, jk, field) \
-    {(sec), (ik), (jk), CFGK_BOOL, CFGK_OFF(field), 0, 0, NULL, 0, 0, NULL}
-#define CFG_INT(sec, ik, jk, field, okfn) \
-    {(sec), (ik), (jk), CFGK_INT, CFGK_OFF(field), 0, 0, (okfn), 0, 0, NULL}
-#define CFG_INT_FB(sec, ik, jk, field, okfn, fb) \
-    {(sec), (ik), (jk), CFGK_INT, CFGK_OFF(field), 0, 0, (okfn), 1, (fb), NULL}
-#define CFG_U32(sec, ik, jk, field) \
-    {(sec), (ik), (jk), CFGK_U32, CFGK_OFF(field), 0, 0xffffffffULL, NULL, 0, 0, NULL}
-#define CFG_U32_POST(sec, ik, jk, field, post) \
-    {(sec), (ik), (jk), CFGK_U32, CFGK_OFF(field), 0, 0xffffffffULL, NULL, 0, 0, (post)}
-#define CFG_U32_MAX_POST(sec, ik, jk, field, maxv, post) \
-    {(sec), (ik), (jk), CFGK_U32, CFGK_OFF(field), 0, (maxv), NULL, 0, 0, (post)}
-#define CFG_U16(sec, ik, jk, field) \
-    {(sec), (ik), (jk), CFGK_U16, CFGK_OFF(field), 0, 0xffffULL, NULL, 0, 0, NULL}
-#define CFG_U64(sec, ik, jk, field, maxv) \
-    {(sec), (ik), (jk), CFGK_U64, CFGK_OFF(field), 0, (maxv), NULL, 0, 0, NULL}
+#define CFG_STR(sec, ik, jk, field)                                        \
+    {                                                                      \
+        (sec), (ik), (jk), CFGK_STR, CFGK_OFF(field),                      \
+            sizeof(((mqvpn_file_config_t *)0)->field), 0, NULL, 0, 0, NULL \
+    }
+#define CFG_STR_POST(sec, ik, jk, field, post)                               \
+    {                                                                        \
+        (sec), (ik), (jk), CFGK_STR, CFGK_OFF(field),                        \
+            sizeof(((mqvpn_file_config_t *)0)->field), 0, NULL, 0, 0, (post) \
+    }
+#define CFG_BOOL(sec, ik, jk, field)                                          \
+    {                                                                         \
+        (sec), (ik), (jk), CFGK_BOOL, CFGK_OFF(field), 0, 0, NULL, 0, 0, NULL \
+    }
+#define CFG_INT(sec, ik, jk, field, okfn)                                      \
+    {                                                                          \
+        (sec), (ik), (jk), CFGK_INT, CFGK_OFF(field), 0, 0, (okfn), 0, 0, NULL \
+    }
+#define CFG_INT_FB(sec, ik, jk, field, okfn, fb)                                  \
+    {                                                                             \
+        (sec), (ik), (jk), CFGK_INT, CFGK_OFF(field), 0, 0, (okfn), 1, (fb), NULL \
+    }
+#define CFG_U32(sec, ik, jk, field)                                                      \
+    {                                                                                    \
+        (sec), (ik), (jk), CFGK_U32, CFGK_OFF(field), 0, 0xffffffffULL, NULL, 0, 0, NULL \
+    }
+#define CFG_U32_POST(sec, ik, jk, field, post)                                      \
+    {                                                                               \
+        (sec), (ik), (jk), CFGK_U32, CFGK_OFF(field), 0, 0xffffffffULL, NULL, 0, 0, \
+            (post)                                                                  \
+    }
+#define CFG_U32_MAX_POST(sec, ik, jk, field, maxv, post)                            \
+    {                                                                               \
+        (sec), (ik), (jk), CFGK_U32, CFGK_OFF(field), 0, (maxv), NULL, 0, 0, (post) \
+    }
+#define CFG_U16(sec, ik, jk, field)                                                  \
+    {                                                                                \
+        (sec), (ik), (jk), CFGK_U16, CFGK_OFF(field), 0, 0xffffULL, NULL, 0, 0, NULL \
+    }
+#define CFG_U64(sec, ik, jk, field, maxv)                                         \
+    {                                                                             \
+        (sec), (ik), (jk), CFGK_U64, CFGK_OFF(field), 0, (maxv), NULL, 0, 0, NULL \
+    }
 
 static const cfg_key_desc_t cfg_keys[] = {
     /* [Interface] */
@@ -654,11 +638,11 @@ static const cfg_key_desc_t cfg_keys[] = {
     CFG_BOOL(SEC_INTERFACE, "Reconnect", "reconnect", reconnect),
     CFG_INT(SEC_INTERFACE, "ReconnectInterval", "reconnect_interval", reconnect_interval,
             cfgk_int_positive),
+    CFG_INT(SEC_INTERFACE, "StatusInterval", "status_interval", status_interval,
+            cfgk_int_nonneg),
     CFG_INT(SEC_INTERFACE, "MTU", "mtu", tun_mtu, cfgk_int_mtu),
     CFG_INT(SEC_INTERFACE, "PathMTU", "path_mtu", path_mtu, cfgk_int_mtu),
-    /* strict: a value that is not a boolean is reported, not read as off */
-    {SEC_INTERFACE, "PMTUD", "pmtud", CFGK_BOOL_ONOFF, CFGK_OFF(pmtud), 0, 0, NULL, 0, 0,
-     NULL},
+    CFG_BOOL(SEC_INTERFACE, "PMTUD", "pmtud", pmtud),
     /* [Server] */
     CFG_STR(SEC_SERVER, "Address", "server_addr", server_addr),
     CFG_STR(SEC_SERVER, "ServerName", "tls_server_name", tls_server_name),
@@ -676,13 +660,14 @@ static const cfg_key_desc_t cfg_keys[] = {
     CFG_STR_POST(SEC_AUTH, NULL, "server_auth_key", server_auth_key,
                  cfgk_post_warn_server_auth_key),
     CFG_STR(SEC_AUTH, "Username", "auth_username", auth_username),
-    CFG_INT_FB(SEC_AUTH, "MaxClients", "max_clients", max_clients, cfgk_int_positive, 64),
+    CFG_INT_FB(SEC_AUTH, "MaxClients", "max_clients", max_clients, cfgk_int_positive,
+               253),
     CFG_INT_FB(SEC_AUTH, "MaxSessionsPerUser", "max_sessions_per_user",
                max_sessions_per_user, cfgk_int_nonneg, 0),
     /* [Control] */
     CFG_STR(SEC_CONTROL, "Listen", "control_listen", control_listen),
-    CFG_INT(SEC_CONTROL, "Port", "control_port", control_port, cfgk_int_positive),
-    CFG_INT(SEC_CONTROL, "ControlPort", NULL, control_port, cfgk_int_positive),
+    CFG_INT(SEC_CONTROL, "Port", "control_port", control_port, cfgk_int_port),
+    CFG_INT(SEC_CONTROL, "ControlPort", NULL, control_port, cfgk_int_port),
     CFG_STR(SEC_CONTROL, "Addr", "control_addr", control_addr),
     CFG_STR(SEC_CONTROL, "ControlAddr", NULL, control_addr),
     /* [Multipath] */
@@ -699,8 +684,7 @@ static const cfg_key_desc_t cfg_keys[] = {
     CFG_INT_FB(SEC_MULTIPATH, "ReinjectionDeadlineLowerBoundMs",
                "reinjection_deadline_lower_bound_ms", reinjection_deadline_lower_bound_ms,
                cfgk_int_reinj_deadline_ms, 20),
-    {SEC_MULTIPATH, "Redundant", "redundant", CFGK_BOOL_ONOFF, CFGK_OFF(redundant), 0, 0,
-     NULL, 0, 0, NULL},
+    CFG_BOOL(SEC_MULTIPATH, "Redundant", "redundant", redundant),
     CFG_STR(SEC_MULTIPATH, "CC", "cc", cc),
     CFG_STR(SEC_MULTIPATH, "CongestionControl", "congestion_control", cc),
     CFG_U64(SEC_MULTIPATH, "InitMaxPathId", "init_max_path_id", init_max_path_id,
@@ -714,9 +698,13 @@ static const cfg_key_desc_t cfg_keys[] = {
     CFG_STR(SEC_MULTIPATH, "FecScheme", "fec_scheme", fec_scheme),
     CFG_BOOL(SEC_MULTIPATH, "SyncPathLabels", "sync_path_labels", sync_path_labels),
     CFG_BOOL(SEC_MULTIPATH, "PushPathLabels", "push_path_labels", push_path_labels),
+    /* xquic BBRv2 extensions, default true (mqvpn_config_defaults). */
+    CFG_BOOL(SEC_MULTIPATH, "Bbr2FastConvergence", "bbr2_fast_convergence",
+             bbr2_fast_convergence),
+    CFG_BOOL(SEC_MULTIPATH, "Bbr2RttvarCompensation", "bbr2_rttvar_compensation",
+             bbr2_rttvar_compensation),
     /* [Reorder] — JSON side lives inside the bounded "reorder" object */
-    {SEC_REORDER, "Enabled", "enabled", CFGK_REORDER_MODE, CFGK_OFF(reorder.mode), 0, 0,
-     NULL, 0, 0, NULL},
+    CFG_BOOL(SEC_REORDER, "Enabled", "enabled", reorder.mode),
     CFG_U32_POST(SEC_REORDER, "MaxWaitMs", "max_wait_ms", reorder.max_wait_ms,
                  cfgk_post_explicit_wait),
     CFG_U32_MAX_POST(SEC_REORDER, "CapPackets", "cap_packets",
@@ -783,8 +771,7 @@ cfg_key_store(mqvpn_file_config_t *cfg, const cfg_key_desc_t *d, const char *v_s
         if (strlen(v_str) >= d->size) return CFGK_TOO_LONG;
         snprintf(base, d->size, "%s", v_str);
         break;
-    case CFGK_BOOL:
-    case CFGK_BOOL_ONOFF: *(int *)base = v_int; break;
+    case CFGK_BOOL: *(int *)base = v_int; break;
     case CFGK_INT:
         /* forced-invalid sentinel from the walkers. Note: a genuine input of
          * -2147483648 collides with this sentinel and is rejected too;
@@ -817,12 +804,6 @@ cfg_key_store(mqvpn_file_config_t *cfg, const cfg_key_desc_t *d, const char *v_s
         memcpy(base, &v_ull, sizeof(v_ull));
         break;
     }
-    case CFGK_REORDER_MODE: {
-        mqvpn_reorder_mode_t m = MQVPN_REORDER_OFF;
-        if (parse_reorder_enabled(v_str, &m) < 0) return -1;
-        memcpy(base, &m, sizeof(m));
-        break;
-    }
     case CFGK_HYBRID_TCP_MODE: {
         mqvpn_hybrid_tcp_mode_t m = MQVPN_HYBRID_TCP_AUTO;
         if (parse_hybrid_tcp_mode(v_str, &m) < 0) return -1;
@@ -835,7 +816,8 @@ cfg_key_store(mqvpn_file_config_t *cfg, const cfg_key_desc_t *d, const char *v_s
 }
 
 /* INI-side walker: returns 1 if (section,key) matched a table row (value
- * applied or warned), 0 if the key is unknown to the table. */
+ * applied or warned), 0 if the key is unknown to the table, -1 if the value
+ * is an invalid boolean (the load must fail). */
 static int
 cfg_key_apply_ini(mqvpn_file_config_t *cfg, int section, const char *key, const char *val,
                   int lineno, const char *path)
@@ -848,12 +830,15 @@ cfg_key_apply_ini(mqvpn_file_config_t *cfg, int section, const char *key, const 
         int rc = 0;
         switch (d->type) {
         case CFGK_STR:
-        case CFGK_REORDER_MODE:
         case CFGK_HYBRID_TCP_MODE: rc = cfg_key_store(cfg, d, val, 0, 0); break;
-        case CFGK_BOOL:
-        case CFGK_BOOL_ONOFF: {
-            int b = parse_bool(val);
-            rc = (b < 0) ? -1 : cfg_key_store(cfg, d, NULL, b, 0);
+        case CFGK_BOOL: {
+            int bv = parse_bool(val);
+            if (bv < 0) {
+                LOG_ERR("%s:%d: invalid [%s] %s '%s'; use true or false", path, lineno,
+                        section_name(section), d->ini_key, val);
+                return -1;
+            }
+            rc = cfg_key_store(cfg, d, NULL, bv, 0);
             break;
         }
         case CFGK_INT: {
@@ -895,8 +880,11 @@ cfg_key_apply_ini(mqvpn_file_config_t *cfg, int section, const char *key, const 
  * rows are looked up in the "reorder" object (ro), SEC_HYBRID rows in the
  * "hybrid" object (hy), SEC_ADVANCED rows in the "advanced" object (adv);
  * everything else in root. A NULL section object skips its rows. Absent keys
- * are silent (forward-compat); present-but-invalid keys warn. */
-static void
+ * are silent (forward-compat); present-but-invalid keys warn, except a
+ * non-bool value for a bool key, which is an error. Returns -1 if any bool
+ * key was invalid (every key is still visited, so all of them are reported),
+ * 0 otherwise. */
+static int
 cfg_key_apply_json(mqvpn_file_config_t *cfg, yyjson_val *root, yyjson_val *ro,
                    yyjson_val *hy, yyjson_val *adv)
 {
@@ -904,6 +892,7 @@ cfg_key_apply_json(mqvpn_file_config_t *cfg, yyjson_val *root, yyjson_val *ro,
      * control_listen, all char[280]) or JSON strings would truncate
      * shorter than INI ones. */
     char sbuf[280];
+    int bad = 0;
     for (size_t i = 0; i < sizeof(cfg_keys) / sizeof(cfg_keys[0]); i++) {
         const cfg_key_desc_t *d = &cfg_keys[i];
         if (!d->json_key) continue;
@@ -912,13 +901,16 @@ cfg_key_apply_json(mqvpn_file_config_t *cfg, yyjson_val *root, yyjson_val *ro,
                           : d->section == SEC_HYBRID   ? hy
                           : d->section == SEC_ADVANCED ? adv
                                                        : root;
+        const char *scope = d->section == SEC_REORDER    ? "reorder "
+                            : d->section == SEC_HYBRID   ? "hybrid "
+                            : d->section == SEC_ADVANCED ? "advanced "
+                                                         : "";
         yyjson_val *v = yyjson_obj_get(obj, d->json_key);
         if (!v) continue;
 
         int rc = 0;
         switch (d->type) {
         case CFGK_STR:
-        case CFGK_REORDER_MODE:
         case CFGK_HYBRID_TCP_MODE:
             /* json_copy_str truncates silently: a full buffer means too long. */
             if (json_copy_str(v, sbuf, sizeof(sbuf)) < 0)
@@ -929,9 +921,12 @@ cfg_key_apply_json(mqvpn_file_config_t *cfg, yyjson_val *root, yyjson_val *ro,
                 rc = cfg_key_store(cfg, d, sbuf, 0, 0);
             break;
         case CFGK_BOOL:
-        case CFGK_BOOL_ONOFF:
-            rc = yyjson_is_bool(v) ? cfg_key_store(cfg, d, NULL, yyjson_get_bool(v), 0)
-                                   : -1;
+            if (!yyjson_is_bool(v)) {
+                LOG_ERR("JSON: invalid %s%s; use true or false", scope, d->json_key);
+                bad = 1;
+                continue;
+            }
+            rc = cfg_key_store(cfg, d, NULL, yyjson_get_bool(v), 0);
             break;
         case CFGK_INT: {
             int iv = 0;
@@ -956,13 +951,10 @@ cfg_key_apply_json(mqvpn_file_config_t *cfg, yyjson_val *root, yyjson_val *ro,
             LOG_WRN("JSON: %s value too long (max %zu bytes); ignoring", d->json_key,
                     d->size - 1);
         else if (rc < 0)
-            LOG_WRN("JSON: invalid %s%s; %s",
-                    d->section == SEC_REORDER    ? "reorder "
-                    : d->section == SEC_HYBRID   ? "hybrid "
-                    : d->section == SEC_ADVANCED ? "advanced "
-                                                 : "",
-                    d->json_key, d->has_invalid_fallback ? "using default" : "ignoring");
+            LOG_WRN("JSON: invalid %s%s; %s", scope, d->json_key,
+                    d->has_invalid_fallback ? "using default" : "ignoring");
     }
+    return bad ? -1 : 0;
 }
 
 /* Parse a JSON array of "a.b.c.d/n" CIDR strings into out[], capping at
@@ -1154,10 +1146,11 @@ json_read_path_policy(mqvpn_file_config_t *cfg, yyjson_val *arr)
     return 0;
 }
 
-/* Handle a key=value pair in the given section */
+/* Handle a key=value pair in the given section; sets *bad on a value that
+ * must fail the load. */
 static void
 handle_kv(mqvpn_file_config_t *cfg, int section, const char *key, const char *val,
-          int lineno, const char *path)
+          int lineno, const char *path, int *bad)
 {
     /* Complex keys first (lists / repeated keys / rule slots). */
     switch (section) {
@@ -1291,7 +1284,9 @@ handle_kv(mqvpn_file_config_t *cfg, int section, const char *key, const char *va
     }
 
     /* Scalar keys via the descriptor table. */
-    if (cfg_key_apply_ini(cfg, section, key, val, lineno, path)) return;
+    int rc = cfg_key_apply_ini(cfg, section, key, val, lineno, path);
+    if (rc < 0) *bad = 1;
+    if (rc) return;
 
     LOG_WRN("%s:%d: unknown key '%s' in [%s]", path, lineno, key, section_name(section));
 }
@@ -1321,9 +1316,9 @@ mqvpn_config_load_json_filecfg(mqvpn_file_config_t *cfg, const char *json_text)
 
     /* [Reorder] equivalent: a "reorder" object holding the same flat scalar
      * knobs as the INI section (snake_case), plus a "reorder_rules" array of
-     * {proto, port, profile} objects. The Enabled string and rule proto/profile
-     * go through the SAME mappers (parse_reorder_enabled/proto/profile) as the
-     * INI path so the two surfaces produce identical mqvpn_reorder_config_t.
+     * {proto, port, profile} objects. Rule proto/profile go through the SAME
+     * mappers (parse_reorder_proto/profile) as the INI path so the two surfaces
+     * produce identical mqvpn_reorder_config_t.
      * Numeric ranges mirror the INI parser; the cross-side invariants
      * (cap power-of-two, ingress < egress) are enforced by
      * mqvpn_reorder_config_validate() at apply time, not here. Unknown sub-keys
@@ -1345,7 +1340,7 @@ mqvpn_config_load_json_filecfg(mqvpn_file_config_t *cfg, const char *json_text)
     if (!yyjson_is_obj(adv)) adv = NULL;
 
     /* All scalar keys — one walk of the shared descriptor table. */
-    cfg_key_apply_json(cfg, root, ro, hy, adv);
+    if (cfg_key_apply_json(cfg, root, ro, hy, adv) < 0) goto out;
 
     /* Mode has no INI counterpart (INI infers from Listen/Address). Applied
      * after the table walk so an explicit "mode" wins over the server
@@ -1404,12 +1399,14 @@ mqvpn_config_load_json_filecfg(mqvpn_file_config_t *cfg, const char *json_text)
     if (v && json_read_string_array(v, path_buf, MQVPN_CONFIG_MAX_PATHS, &n_paths) == 0) {
         cfg->n_paths = 0;
         for (int i = 0; i < n_paths; i++) {
-            if (strlen(path_buf[i]) >= sizeof(cfg->paths[0])) {
+            size_t len = strlen(path_buf[i]);
+            if (len >= sizeof(cfg->paths[0])) {
                 LOG_WRN("JSON: path '%s' too long; ignoring", path_buf[i]);
                 continue;
             }
-            snprintf(cfg->paths[cfg->n_paths], sizeof(cfg->paths[cfg->n_paths]), "%s",
-                     path_buf[i]);
+            /* memcpy of the checked length: gcc's -Wformat-truncation cannot
+             * see that bound through an snprintf from the 64-byte buffer. */
+            memcpy(cfg->paths[cfg->n_paths], path_buf[i], len + 1);
             cfg->n_paths++;
         }
     }
@@ -1421,13 +1418,12 @@ mqvpn_config_load_json_filecfg(mqvpn_file_config_t *cfg, const char *json_text)
                                     &n_backup_paths) == 0) {
         cfg->n_backup_paths = 0;
         for (int i = 0; i < n_backup_paths; i++) {
-            if (strlen(backup_path_buf[i]) >= sizeof(cfg->backup_paths[0])) {
+            size_t len = strlen(backup_path_buf[i]);
+            if (len >= sizeof(cfg->backup_paths[0])) {
                 LOG_WRN("JSON: backup path '%s' too long; ignoring", backup_path_buf[i]);
                 continue;
             }
-            snprintf(cfg->backup_paths[cfg->n_backup_paths],
-                     sizeof(cfg->backup_paths[cfg->n_backup_paths]), "%s",
-                     backup_path_buf[i]);
+            memcpy(cfg->backup_paths[cfg->n_backup_paths], backup_path_buf[i], len + 1);
             cfg->n_backup_paths++;
         }
     }
@@ -1518,16 +1514,6 @@ mqvpn_resolve_control_endpoint_ex(const char *file_listen, const char *file_addr
     return 0;
 }
 
-int
-mqvpn_resolve_control_endpoint(const char *file_listen, const char *cli_addr,
-                               int cli_port, int cli_port_set, char *addr_buf,
-                               size_t addr_buf_len, const char **out_addr, int *out_port)
-{
-    return mqvpn_resolve_control_endpoint_ex(file_listen, NULL, 0, cli_addr, cli_port,
-                                             cli_port_set, addr_buf, addr_buf_len,
-                                             out_addr, out_port);
-}
-
 /* ---- public API ---- */
 
 void
@@ -1548,9 +1534,10 @@ mqvpn_config_defaults(mqvpn_file_config_t *cfg)
     cfg->reinjection_srtt_factor_pct = 110;
     cfg->reinjection_hard_deadline_ms = 500;
     cfg->reinjection_deadline_lower_bound_ms = 20;
-    cfg->max_clients = 64;
+    cfg->max_clients = 253;
     cfg->reconnect = 1;
     cfg->reconnect_interval = 5;
+    cfg->status_interval = 30;
     cfg->no_routes = 0;
     cfg->manage_routes = 1;
     cfg->udp_gso = 1;
@@ -1560,6 +1547,8 @@ mqvpn_config_defaults(mqvpn_file_config_t *cfg)
         0; /* opt-in; memset above already zeroes this, set explicitly for clarity */
     cfg->tun_offload = 1;
     cfg->tun_gro = 1;
+    cfg->bbr2_fast_convergence = 1;
+    cfg->bbr2_rttvar_compensation = 1;
     mqvpn_reorder_config_default(&cfg->reorder); /* §16: reorder defaults (mode OFF) */
     mqvpn_hybrid_config_default(&cfg->hybrid);   /* H1: hybrid defaults (disabled) */
 }
@@ -1658,6 +1647,7 @@ mqvpn_config_load(mqvpn_file_config_t *cfg, const char *path)
      * report wrong line numbers after blank lines. */
     int lineno = 0;
     int section = SEC_NONE;
+    int bad = 0;
     for (char *line = start, *next; line; line = next) {
         next = strchr(line, '\n');
         if (next) *next++ = '\0';
@@ -1701,10 +1691,10 @@ mqvpn_config_load(mqvpn_file_config_t *cfg, const char *path)
             continue;
         }
         *eq = '\0';
-        handle_kv(cfg, section, trim(t), trim(eq + 1), lineno, path);
+        handle_kv(cfg, section, trim(t), trim(eq + 1), lineno, path, &bad);
     }
 
     warn_if_secret_file_exposed(cfg, mode, path);
     free(buf);
-    return 0;
+    return bad ? -1 : 0;
 }

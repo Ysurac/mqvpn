@@ -92,7 +92,7 @@ test_defaults(void)
     ASSERT_EQ_STR(cfg.key_file, "server.key", "default key_file");
     ASSERT_EQ_STR(cfg.tls_ciphers, "", "default tls_ciphers");
     ASSERT_EQ_INT(cfg.insecure, 0, "default insecure");
-    ASSERT_EQ_INT(cfg.max_clients, 64, "default max_clients");
+    ASSERT_EQ_INT(cfg.max_clients, 253, "default max_clients");
     ASSERT_EQ_INT(cfg.max_sessions_per_user, 0, "default max_sessions_per_user");
     ASSERT_EQ_INT(cfg.n_paths, 0, "default n_paths");
     ASSERT_EQ_INT(cfg.n_dns, 0, "default n_dns");
@@ -278,11 +278,118 @@ test_parse_cc_json(void)
     ASSERT_EQ_STR(cfg.cc, "cubic", "cc cubic from JSON");
 }
 
+/* [Multipath] Bbr2FastConvergence / Bbr2RttvarCompensation: default true (the
+ * flags mqvpn has always set), each switchable to false on its own, JSON flat
+ * at top level like the other [Multipath] keys. Only true/false are accepted;
+ * any other value fails the load and leaves the flag at its default. */
+static void
+test_parse_bbr2_flags(void)
+{
+    mqvpn_file_config_t cfg;
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(cfg.bbr2_fast_convergence, 1, "Bbr2FastConvergence defaults true");
+    ASSERT_EQ_INT(cfg.bbr2_rttvar_compensation, 1,
+                  "Bbr2RttvarCompensation defaults true");
+
+    /* A file that never names the keys keeps them true. */
+    char *p = write_tmp("[Multipath]\nCC = bbr2\n");
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(mqvpn_config_load(&cfg, p), 0, "bbr2 flags absent load ok");
+    unlink(p);
+    ASSERT_EQ_INT(cfg.bbr2_fast_convergence, 1, "Bbr2FastConvergence absent stays true");
+    ASSERT_EQ_INT(cfg.bbr2_rttvar_compensation, 1,
+                  "Bbr2RttvarCompensation absent stays true");
+
+    /* Each key is independent: false on one leaves the other untouched. */
+    p = write_tmp("[Multipath]\nBbr2FastConvergence = false\n");
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(mqvpn_config_load(&cfg, p), 0, "Bbr2FastConvergence false load ok");
+    unlink(p);
+    ASSERT_EQ_INT(cfg.bbr2_fast_convergence, 0, "ini Bbr2FastConvergence=false");
+    ASSERT_EQ_INT(cfg.bbr2_rttvar_compensation, 1, "rttvar untouched by fastconv");
+
+    p = write_tmp("[Multipath]\nBbr2RttvarCompensation = false\n");
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(mqvpn_config_load(&cfg, p), 0, "Bbr2RttvarCompensation false load ok");
+    unlink(p);
+    ASSERT_EQ_INT(cfg.bbr2_rttvar_compensation, 0, "ini Bbr2RttvarCompensation=false");
+    ASSERT_EQ_INT(cfg.bbr2_fast_convergence, 1, "fastconv untouched by rttvar");
+
+    p = write_tmp(
+        "[Multipath]\nBbr2FastConvergence = true\nBbr2RttvarCompensation = true\n");
+    mqvpn_config_defaults(&cfg);
+    cfg.bbr2_fast_convergence = 0;
+    cfg.bbr2_rttvar_compensation = 0;
+    ASSERT_EQ_INT(mqvpn_config_load(&cfg, p), 0, "bbr2 flags true load ok");
+    unlink(p);
+    ASSERT_EQ_INT(cfg.bbr2_fast_convergence, 1, "ini Bbr2FastConvergence=true");
+    ASSERT_EQ_INT(cfg.bbr2_rttvar_compensation, 1, "ini Bbr2RttvarCompensation=true");
+
+    /* dev's INI bools are lenient: yes/on/1 and no/off/0 work too. */
+    const char *keys[] = {"Bbr2FastConvergence", "Bbr2RttvarCompensation"};
+    const char *lenient[] = {"on", "off", "yes", "no", "1", "0"};
+    for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+        for (size_t i = 0; i < sizeof(lenient) / sizeof(lenient[0]); i++) {
+            char ini[96];
+            snprintf(ini, sizeof(ini), "[Multipath]\n%s = %s\n", keys[k], lenient[i]);
+            p = write_tmp(ini);
+            mqvpn_config_defaults(&cfg);
+            ASSERT_EQ_INT(mqvpn_config_load(&cfg, p), 0, ini);
+            unlink(p);
+            int want = (i % 2 == 0) ? 1 : 0;
+            ASSERT_EQ_INT(k == 0 ? cfg.bbr2_fast_convergence
+                                 : cfg.bbr2_rttvar_compensation,
+                          want, ini);
+            ASSERT_EQ_INT(k == 0 ? cfg.bbr2_rttvar_compensation
+                                 : cfg.bbr2_fast_convergence,
+                          1, ini);
+        }
+    }
+
+    /* Any other value is a load error, and the flag keeps its default. */
+    const char *rejected[] = {"auto", "", "bogus"};
+    for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+        for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); i++) {
+            char ini[96];
+            snprintf(ini, sizeof(ini), "[Multipath]\n%s = %s\n", keys[k], rejected[i]);
+            p = write_tmp(ini);
+            mqvpn_config_defaults(&cfg);
+            ASSERT_EQ_INT(mqvpn_config_load(&cfg, p), -1, ini);
+            unlink(p);
+            ASSERT_EQ_INT(cfg.bbr2_fast_convergence, 1, ini);
+            ASSERT_EQ_INT(cfg.bbr2_rttvar_compensation, 1, ini);
+        }
+    }
+
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(&cfg,
+                                                 "{\"bbr2_fast_convergence\": false,"
+                                                 " \"bbr2_rttvar_compensation\": true}"),
+                  0, "bbr2 flags json load ok");
+    ASSERT_EQ_INT(cfg.bbr2_fast_convergence, 0, "json bbr2_fast_convergence=false");
+    ASSERT_EQ_INT(cfg.bbr2_rttvar_compensation, 1, "json bbr2_rttvar_compensation=true");
+
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(
+        mqvpn_config_load_json_filecfg(&cfg, "{\"bbr2_rttvar_compensation\": false}"), 0,
+        "bbr2 rttvar json load ok");
+    ASSERT_EQ_INT(cfg.bbr2_rttvar_compensation, 0, "json bbr2_rttvar_compensation=false");
+    ASSERT_EQ_INT(cfg.bbr2_fast_convergence, 1, "json fastconv absent stays true");
+
+    /* JSON takes booleans only. */
+    const char *bad_json[] = {"{\"bbr2_fast_convergence\": \"false\"}",
+                              "{\"bbr2_rttvar_compensation\": 0}"};
+    for (size_t i = 0; i < sizeof(bad_json) / sizeof(bad_json[0]); i++) {
+        mqvpn_config_defaults(&cfg);
+        ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(&cfg, bad_json[i]), -1, bad_json[i]);
+    }
+}
+
 static void
 test_parse_init_max_path_id_bounds(void)
 {
     const char *ini_ok = "[Multipath]\n"
-                         "InitMaxPathId = 4294967295\n";
+                         "InitMaxPathId = 128\n";
     char *path = write_tmp(ini_ok);
     mqvpn_file_config_t cfg;
     mqvpn_config_defaults(&cfg);
@@ -290,10 +397,10 @@ test_parse_init_max_path_id_bounds(void)
     unlink(path);
 
     ASSERT_EQ_INT(rc, 0, "InitMaxPathId max parse ok");
-    ASSERT_EQ_ULL(cfg.init_max_path_id, 4294967295ULL, "InitMaxPathId max stored");
+    ASSERT_EQ_ULL(cfg.init_max_path_id, 128ULL, "InitMaxPathId max stored");
 
     const char *ini_bad = "[Multipath]\n"
-                          "InitMaxPathId = 4294967296\n";
+                          "InitMaxPathId = 129\n";
     path = write_tmp(ini_bad);
     mqvpn_config_defaults(&cfg);
     rc = mqvpn_config_load(&cfg, path);
@@ -308,12 +415,12 @@ test_parse_init_max_path_id_json_bounds(void)
 {
     mqvpn_file_config_t cfg;
     mqvpn_config_defaults(&cfg);
-    int rc = mqvpn_config_load_json_filecfg(&cfg, "{\"init_max_path_id\":4294967295}");
+    int rc = mqvpn_config_load_json_filecfg(&cfg, "{\"init_max_path_id\":128}");
     ASSERT_EQ_INT(rc, 0, "JSON init_max_path_id max parse ok");
-    ASSERT_EQ_ULL(cfg.init_max_path_id, 4294967295ULL, "JSON init_max_path_id max");
+    ASSERT_EQ_ULL(cfg.init_max_path_id, 128ULL, "JSON init_max_path_id max");
 
     mqvpn_config_defaults(&cfg);
-    rc = mqvpn_config_load_json_filecfg(&cfg, "{\"init_max_path_id\":4294967296}");
+    rc = mqvpn_config_load_json_filecfg(&cfg, "{\"init_max_path_id\":129}");
     ASSERT_EQ_INT(rc, 0, "JSON init_max_path_id overflow is warning-only");
     ASSERT_EQ_ULL(cfg.init_max_path_id, 0, "JSON init_max_path_id overflow ignored");
 }
@@ -425,25 +532,43 @@ test_boolean_parsing(void)
     unlink(path);
     ASSERT_EQ_INT(cfg.insecure, 1, "insecure=true");
 
-    const char *ini_yes = "[Server]\n"
-                          "Address = host:443\n"
-                          "Insecure = yes\n";
+    /* true/yes/on/1 and false/no/off/0 (any case) are booleans; anything else
+     * fails the load instead of being read as false. */
+    const char *accepted[] = {"yes", "On", "1", "no", "OFF", "0"};
+    const int accepted_val[] = {1, 1, 1, 0, 0, 0};
+    for (size_t i = 0; i < sizeof(accepted) / sizeof(accepted[0]); i++) {
+        char ini[96];
+        snprintf(ini, sizeof(ini), "[Server]\nAddress = host:443\nInsecure = %s\n",
+                 accepted[i]);
+        path = write_tmp(ini);
+        mqvpn_config_defaults(&cfg);
+        ASSERT_EQ_INT(mqvpn_config_load(&cfg, path), 0, accepted[i]);
+        unlink(path);
+        ASSERT_EQ_INT(cfg.insecure, accepted_val[i], accepted[i]);
+    }
 
-    path = write_tmp(ini_yes);
+    const char *rejected[] = {"auto", "", "2", "enabled", "truee"};
+    for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); i++) {
+        char ini[96];
+        snprintf(ini, sizeof(ini), "[Server]\nAddress = host:443\nInsecure = %s\n",
+                 rejected[i]);
+        path = write_tmp(ini);
+        mqvpn_config_defaults(&cfg);
+        ASSERT_EQ_INT(mqvpn_config_load(&cfg, path), -1, rejected[i]);
+        unlink(path);
+    }
+
+    /* A later valid duplicate does not cancel an earlier invalid line. */
+    path = write_tmp("[Server]\nAddress = host:443\nInsecure = bogus\nInsecure = true\n");
     mqvpn_config_defaults(&cfg);
-    mqvpn_config_load(&cfg, path);
+    ASSERT_EQ_INT(mqvpn_config_load(&cfg, path), -1, "invalid then valid duplicate");
     unlink(path);
-    ASSERT_EQ_INT(cfg.insecure, 1, "insecure=yes");
 
-    const char *ini_one = "[Server]\n"
-                          "Address = host:443\n"
-                          "Insecure = 1\n";
-
-    path = write_tmp(ini_one);
+    path = write_tmp("[Server]\nAddress = host:443\nInsecure = TRUE\n");
     mqvpn_config_defaults(&cfg);
-    mqvpn_config_load(&cfg, path);
+    ASSERT_EQ_INT(mqvpn_config_load(&cfg, path), 0, "insecure=TRUE loads");
     unlink(path);
-    ASSERT_EQ_INT(cfg.insecure, 1, "insecure=1");
+    ASSERT_EQ_INT(cfg.insecure, 1, "insecure=TRUE");
 
     const char *ini_false = "[Server]\n"
                             "Address = host:443\n"
@@ -644,16 +769,12 @@ static void
 test_max_paths_exceeded(void)
 {
     /* (MQVPN_CONFIG_MAX_PATHS + 1)th path should be ignored */
-    const char *ini = "[Multipath]\n"
-                      "Path = eth0\n"
-                      "Path = eth1\n"
-                      "Path = eth2\n"
-                      "Path = eth3\n"
-                      "Path = eth4\n"
-                      "Path = eth5\n"
-                      "Path = eth6\n"
-                      "Path = eth7\n"
-                      "Path = eth8\n";
+    char ini[64 + (MQVPN_CONFIG_MAX_PATHS + 1) * 16];
+    char last[16];
+    int off = snprintf(ini, sizeof(ini), "[Multipath]\n");
+    for (int i = 0; i <= MQVPN_CONFIG_MAX_PATHS; i++)
+        off += snprintf(ini + off, sizeof(ini) - off, "Path = eth%d\n", i);
+    snprintf(last, sizeof(last), "eth%d", MQVPN_CONFIG_MAX_PATHS - 1);
 
     char *path = write_tmp(ini);
     mqvpn_file_config_t cfg;
@@ -663,20 +784,22 @@ test_max_paths_exceeded(void)
 
     ASSERT_EQ_INT(rc, 0, "max paths exceeded no error");
     ASSERT_EQ_INT(cfg.n_paths, MQVPN_CONFIG_MAX_PATHS, "capped at MAX paths");
-    ASSERT_EQ_STR(cfg.paths[MQVPN_CONFIG_MAX_PATHS - 1], "eth7",
-                  "last accepted path is eth7");
+    ASSERT_EQ_STR(cfg.paths[MQVPN_CONFIG_MAX_PATHS - 1], last,
+                  "last accepted path is the MAXth");
 }
 
 static void
 test_max_paths_exceeded_json(void)
 {
     /* JSON path array exceeding cap must be silently capped (parity with INI). */
-    const char *json = "{"
-                       "\"mode\":\"client\","
-                       "\"server\":\"1.2.3.4:443\","
-                       "\"paths\":[\"eth0\",\"eth1\",\"eth2\",\"eth3\","
-                       "\"eth4\",\"eth5\",\"eth6\",\"eth7\",\"eth8\"]"
-                       "}";
+    char json[128 + (MQVPN_CONFIG_MAX_PATHS + 1) * 16];
+    char last[16];
+    int off = snprintf(json, sizeof(json),
+                       "{\"mode\":\"client\",\"server\":\"1.2.3.4:443\",\"paths\":[");
+    for (int i = 0; i <= MQVPN_CONFIG_MAX_PATHS; i++)
+        off += snprintf(json + off, sizeof(json) - off, "%s\"eth%d\"", i ? "," : "", i);
+    snprintf(json + off, sizeof(json) - off, "]}");
+    snprintf(last, sizeof(last), "eth%d", MQVPN_CONFIG_MAX_PATHS - 1);
 
     mqvpn_file_config_t cfg;
     mqvpn_config_defaults(&cfg);
@@ -684,14 +807,14 @@ test_max_paths_exceeded_json(void)
 
     ASSERT_EQ_INT(rc, 0, "JSON max paths exceeded no error");
     ASSERT_EQ_INT(cfg.n_paths, MQVPN_CONFIG_MAX_PATHS, "JSON capped at MAX paths");
-    ASSERT_EQ_STR(cfg.paths[MQVPN_CONFIG_MAX_PATHS - 1], "eth7",
-                  "JSON last accepted path is eth7");
+    ASSERT_EQ_STR(cfg.paths[MQVPN_CONFIG_MAX_PATHS - 1], last,
+                  "JSON last accepted path is the MAXth");
 }
 
 static void
 test_max_clients_edge_cases(void)
 {
-    /* MaxClients = 0 → should fallback to 64 */
+    /* MaxClients = 0 → should fallback to 253 */
     const char *ini_zero = "[Auth]\n"
                            "MaxClients = 0\n";
 
@@ -700,9 +823,9 @@ test_max_clients_edge_cases(void)
     mqvpn_config_defaults(&cfg);
     mqvpn_config_load(&cfg, path);
     unlink(path);
-    ASSERT_EQ_INT(cfg.max_clients, 64, "MaxClients=0 → default 64");
+    ASSERT_EQ_INT(cfg.max_clients, 253, "MaxClients=0 → default 253");
 
-    /* MaxClients = -1 → should fallback to 64 */
+    /* MaxClients = -1 → should fallback to 253 */
     const char *ini_neg = "[Auth]\n"
                           "MaxClients = -1\n";
 
@@ -710,9 +833,9 @@ test_max_clients_edge_cases(void)
     mqvpn_config_defaults(&cfg);
     mqvpn_config_load(&cfg, path);
     unlink(path);
-    ASSERT_EQ_INT(cfg.max_clients, 64, "MaxClients=-1 → default 64");
+    ASSERT_EQ_INT(cfg.max_clients, 253, "MaxClients=-1 → default 253");
 
-    /* MaxClients = abc → invalid, fallback to 64 */
+    /* MaxClients = abc → invalid, fallback to 253 */
     const char *ini_abc = "[Auth]\n"
                           "MaxClients = abc\n";
 
@@ -720,7 +843,7 @@ test_max_clients_edge_cases(void)
     mqvpn_config_defaults(&cfg);
     mqvpn_config_load(&cfg, path);
     unlink(path);
-    ASSERT_EQ_INT(cfg.max_clients, 64, "MaxClients=abc → default 64");
+    ASSERT_EQ_INT(cfg.max_clients, 253, "MaxClients=abc → default 253");
 
     /* MaxClients = 128 → valid */
     const char *ini_valid = "[Auth]\n"
@@ -1040,6 +1163,30 @@ test_reconnect_interval_invalid_string(void)
     ASSERT_EQ_INT(cfg.reconnect_interval, 5, "invalid interval → default 5");
 }
 
+static void
+test_status_interval(void)
+{
+    mqvpn_file_config_t cfg;
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(cfg.status_interval, 30, "default status interval 30s");
+
+    const char *ini = "[Interface]\n"
+                      "StatusInterval = 0\n";
+    char *path = write_tmp(ini);
+    mqvpn_config_defaults(&cfg);
+    mqvpn_config_load(&cfg, path);
+    unlink(path);
+    ASSERT_EQ_INT(cfg.status_interval, 0, "StatusInterval = 0 turns the log off");
+
+    ini = "[Interface]\n"
+          "StatusInterval = -1\n";
+    path = write_tmp(ini);
+    mqvpn_config_defaults(&cfg);
+    mqvpn_config_load(&cfg, path);
+    unlink(path);
+    ASSERT_EQ_INT(cfg.status_interval, 30, "negative status interval -> default 30");
+}
+
 /* ================================================================
  *  MTU config tests
  * ================================================================ */
@@ -1129,13 +1276,16 @@ test_pmtud_parse(void)
     unlink(path);
     ASSERT_EQ_INT(cfg.pmtud, 1, "PMTUD true parsed");
 
-    /* "on" is accepted; "2" is not a boolean, so it is ignored with a
-     * warning and not read as off */
-    path = write_tmp("[Interface]\nPMTUD = on\nPMTUD = 2\n");
+    path = write_tmp("[Interface]\nPMTUD = on\n");
     mqvpn_config_defaults(&cfg);
-    mqvpn_config_load(&cfg, path);
+    ASSERT_EQ_INT(mqvpn_config_load(&cfg, path), 0, "PMTUD on loads");
     unlink(path);
-    ASSERT_EQ_INT(cfg.pmtud, 1, "PMTUD 2 ignored, on kept");
+    ASSERT_EQ_INT(cfg.pmtud, 1, "PMTUD on parsed");
+
+    path = write_tmp("[Interface]\nPMTUD = bogus\n");
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(mqvpn_config_load(&cfg, path), -1, "PMTUD bogus fails the load");
+    unlink(path);
 }
 
 static void
@@ -1458,6 +1608,18 @@ test_json_users_with_fixed_ip(void)
     ASSERT_EQ_STR(cfg.user_fixed_ips[0], "10.0.0.5", "json user[0] fixed_ip");
     ASSERT_EQ_STR(cfg.user_names[1], "bob", "json user[1] name");
     ASSERT_EQ_STR(cfg.user_fixed_ips[1], "", "json user[1] no fixed_ip");
+
+    /* The string form splits like INI User = NAME:KEY:FIXED_IP. */
+    mqvpn_config_defaults(&cfg);
+    rc = mqvpn_config_load_json_filecfg(
+        &cfg, "{\"users\":[\"alice:s3cret:10.0.0.5\",\"bob:b1:\",\"carol:c1\"]}");
+    ASSERT_EQ_INT(rc, 0, "json user string with fixed_ip parse ok");
+    ASSERT_EQ_INT(cfg.n_users, 3, "3 string users parsed");
+    ASSERT_EQ_STR(cfg.user_keys[0], "s3cret", "json string user[0] key");
+    ASSERT_EQ_STR(cfg.user_fixed_ips[0], "10.0.0.5", "json string user[0] fixed_ip");
+    ASSERT_EQ_STR(cfg.user_keys[1], "b1", "json string user[1] key");
+    ASSERT_EQ_STR(cfg.user_fixed_ips[1], "", "json string user[1] empty fixed_ip");
+    ASSERT_EQ_STR(cfg.user_fixed_ips[2], "", "json string user[2] no fixed_ip");
 }
 
 static void
@@ -1733,17 +1895,13 @@ test_backup_path_ini_parse(void)
 static void
 test_backup_path_ini_max_cap(void)
 {
-    /* 9 backup paths → capped at MQVPN_CONFIG_MAX_PATHS (8) */
-    const char *ini = "[Multipath]\n"
-                      "BackupPath = b0\n"
-                      "BackupPath = b1\n"
-                      "BackupPath = b2\n"
-                      "BackupPath = b3\n"
-                      "BackupPath = b4\n"
-                      "BackupPath = b5\n"
-                      "BackupPath = b6\n"
-                      "BackupPath = b7\n"
-                      "BackupPath = b8\n";
+    /* MQVPN_CONFIG_MAX_PATHS + 1 backup paths → capped at MQVPN_CONFIG_MAX_PATHS */
+    char ini[64 + (MQVPN_CONFIG_MAX_PATHS + 1) * 24];
+    char last[16];
+    int off = snprintf(ini, sizeof(ini), "[Multipath]\n");
+    for (int i = 0; i <= MQVPN_CONFIG_MAX_PATHS; i++)
+        off += snprintf(ini + off, sizeof(ini) - off, "BackupPath = b%d\n", i);
+    snprintf(last, sizeof(last), "b%d", MQVPN_CONFIG_MAX_PATHS - 1);
 
     char *path = write_tmp(ini);
     mqvpn_file_config_t cfg;
@@ -1752,8 +1910,9 @@ test_backup_path_ini_max_cap(void)
     unlink(path);
 
     ASSERT_EQ_INT(rc, 0, "backup path cap no error");
-    ASSERT_EQ_INT(cfg.n_backup_paths, 8, "capped at 8 backup paths");
-    ASSERT_EQ_STR(cfg.backup_paths[7], "b7", "backup_path[7]");
+    ASSERT_EQ_INT(cfg.n_backup_paths, MQVPN_CONFIG_MAX_PATHS,
+                  "capped at MAX backup paths");
+    ASSERT_EQ_STR(cfg.backup_paths[MQVPN_CONFIG_MAX_PATHS - 1], last, "last backup path");
 }
 
 static void
@@ -2013,7 +2172,7 @@ test_json_numeric_type_strict(void)
         mqvpn_config_defaults(&cfg);
         cfg.max_clients = 99;
         ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(&cfg, json), 0, json);
-        ASSERT_EQ_INT(cfg.max_clients, 64, json);
+        ASSERT_EQ_INT(cfg.max_clients, 253, json);
     }
 
     static const char *pid_bad[] = {"18446744073709551615", "18446744073709551616", "-1"};
@@ -2320,7 +2479,7 @@ test_parse_control_unknown_key(void)
 }
 
 /* ================================================================
- *  mqvpn_resolve_control_endpoint helper tests (per-field merge)
+ *  mqvpn_resolve_control_endpoint_ex helper tests (per-field merge)
  * ================================================================ */
 
 static void
@@ -2329,10 +2488,11 @@ test_resolve_ini_only(void)
     char buf[256] = {0};
     const char *out_addr = NULL;
     int out_port = 0;
-    int rc = mqvpn_resolve_control_endpoint("127.0.0.1:9090", /* file_listen */
-                                            NULL,             /* cli_addr */
-                                            0, 0,             /* cli_port, cli_port_set */
-                                            buf, sizeof(buf), &out_addr, &out_port);
+    int rc = mqvpn_resolve_control_endpoint_ex("127.0.0.1:9090", /* file_listen */
+                                               NULL, 0, /* file_addr, file_port */
+                                               NULL,    /* cli_addr */
+                                               0, 0,    /* cli_port, cli_port_set */
+                                               buf, sizeof(buf), &out_addr, &out_port);
     ASSERT_EQ_INT(rc, 0, "resolve INI only ok");
     ASSERT_EQ_INT(out_port, 9090, "INI port");
     ASSERT_TRUE(out_addr != NULL && strcmp(out_addr, "127.0.0.1") == 0, "INI addr");
@@ -2344,8 +2504,8 @@ test_resolve_cli_port_overrides(void)
     char buf[256] = {0};
     const char *out_addr = NULL;
     int out_port = 0;
-    int rc = mqvpn_resolve_control_endpoint("127.0.0.1:9090", NULL, 9091, 1, buf,
-                                            sizeof(buf), &out_addr, &out_port);
+    int rc = mqvpn_resolve_control_endpoint_ex("127.0.0.1:9090", NULL, 0, NULL, 9091, 1,
+                                               buf, sizeof(buf), &out_addr, &out_port);
     ASSERT_EQ_INT(rc, 0, "resolve CLI port override ok");
     ASSERT_EQ_INT(out_port, 9091, "CLI port wins");
     ASSERT_TRUE(out_addr != NULL && strcmp(out_addr, "127.0.0.1") == 0,
@@ -2358,8 +2518,8 @@ test_resolve_cli_addr_overrides(void)
     char buf[256] = {0};
     const char *out_addr = NULL;
     int out_port = 0;
-    int rc = mqvpn_resolve_control_endpoint("127.0.0.1:9090", "0.0.0.0", 0, 0, buf,
-                                            sizeof(buf), &out_addr, &out_port);
+    int rc = mqvpn_resolve_control_endpoint_ex("127.0.0.1:9090", NULL, 0, "0.0.0.0", 0, 0,
+                                               buf, sizeof(buf), &out_addr, &out_port);
     ASSERT_EQ_INT(rc, 0, "resolve CLI addr override ok");
     ASSERT_EQ_INT(out_port, 9090, "INI port preserved");
     ASSERT_TRUE(out_addr != NULL && strcmp(out_addr, "0.0.0.0") == 0, "CLI addr wins");
@@ -2371,9 +2531,9 @@ test_resolve_explicit_disable(void)
     char buf[256] = {0};
     const char *out_addr = NULL;
     int out_port = -1;
-    int rc = mqvpn_resolve_control_endpoint("127.0.0.1:9090", NULL, 0,
-                                            1, /* cli_port=0, cli_port_set=1 */
-                                            buf, sizeof(buf), &out_addr, &out_port);
+    int rc = mqvpn_resolve_control_endpoint_ex("127.0.0.1:9090", NULL, 0, NULL, 0,
+                                               1, /* cli_port=0, cli_port_set=1 */
+                                               buf, sizeof(buf), &out_addr, &out_port);
     ASSERT_EQ_INT(rc, 0, "resolve explicit disable ok");
     ASSERT_EQ_INT(out_port, 0, "--control-port 0 disables even when INI is set");
 }
@@ -2384,8 +2544,8 @@ test_resolve_no_input(void)
     char buf[256] = {0};
     const char *out_addr = NULL;
     int out_port = -1;
-    int rc = mqvpn_resolve_control_endpoint("", NULL, 0, 0, buf, sizeof(buf), &out_addr,
-                                            &out_port);
+    int rc = mqvpn_resolve_control_endpoint_ex("", NULL, 0, NULL, 0, 0, buf, sizeof(buf),
+                                               &out_addr, &out_port);
     ASSERT_EQ_INT(rc, 0, "resolve no input ok");
     ASSERT_EQ_INT(out_port, 0, "disabled when no INI and no CLI");
     ASSERT_TRUE(out_addr == NULL, "addr stays NULL when no input");
@@ -2397,8 +2557,8 @@ test_resolve_malformed_ini(void)
     char buf[256] = {0};
     const char *out_addr = NULL;
     int out_port = -1;
-    int rc = mqvpn_resolve_control_endpoint("not_a_host_port", NULL, 0, 0, buf,
-                                            sizeof(buf), &out_addr, &out_port);
+    int rc = mqvpn_resolve_control_endpoint_ex("not_a_host_port", NULL, 0, NULL, 0, 0,
+                                               buf, sizeof(buf), &out_addr, &out_port);
     ASSERT_EQ_INT(rc, -1, "malformed INI returns -1");
 }
 
@@ -2409,13 +2569,13 @@ test_resolve_trailing_garbage_port(void)
     char buf[256] = {0};
     const char *out_addr = NULL;
     int out_port = -1;
-    int rc = mqvpn_resolve_control_endpoint("127.0.0.1:9090garbage", NULL, 0, 0, buf,
-                                            sizeof(buf), &out_addr, &out_port);
+    int rc = mqvpn_resolve_control_endpoint_ex("127.0.0.1:9090garbage", NULL, 0, NULL, 0,
+                                               0, buf, sizeof(buf), &out_addr, &out_port);
     ASSERT_EQ_INT(rc, -1, "trailing garbage in port returns -1");
 
     /* Same for IPv6 bracket form. */
-    rc = mqvpn_resolve_control_endpoint("[::1]:9090garbage", NULL, 0, 0, buf, sizeof(buf),
-                                        &out_addr, &out_port);
+    rc = mqvpn_resolve_control_endpoint_ex("[::1]:9090garbage", NULL, 0, NULL, 0, 0, buf,
+                                           sizeof(buf), &out_addr, &out_port);
     ASSERT_EQ_INT(rc, -1, "trailing garbage in v6 port returns -1");
 }
 
@@ -2427,20 +2587,20 @@ test_resolve_port_leading_junk(void)
     const char *out_addr = NULL;
     int out_port = -1;
 
-    int rc = mqvpn_resolve_control_endpoint("127.0.0.1: 9090", NULL, 0, 0, buf,
-                                            sizeof(buf), &out_addr, &out_port);
+    int rc = mqvpn_resolve_control_endpoint_ex("127.0.0.1: 9090", NULL, 0, NULL, 0, 0,
+                                               buf, sizeof(buf), &out_addr, &out_port);
     ASSERT_EQ_INT(rc, -1, "leading whitespace in port returns -1");
 
-    rc = mqvpn_resolve_control_endpoint("127.0.0.1:+9090", NULL, 0, 0, buf, sizeof(buf),
-                                        &out_addr, &out_port);
+    rc = mqvpn_resolve_control_endpoint_ex("127.0.0.1:+9090", NULL, 0, NULL, 0, 0, buf,
+                                           sizeof(buf), &out_addr, &out_port);
     ASSERT_EQ_INT(rc, -1, "leading + sign in port returns -1");
 
-    rc = mqvpn_resolve_control_endpoint("127.0.0.1:-9090", NULL, 0, 0, buf, sizeof(buf),
-                                        &out_addr, &out_port);
+    rc = mqvpn_resolve_control_endpoint_ex("127.0.0.1:-9090", NULL, 0, NULL, 0, 0, buf,
+                                           sizeof(buf), &out_addr, &out_port);
     ASSERT_EQ_INT(rc, -1, "leading - sign in port returns -1");
 
-    rc = mqvpn_resolve_control_endpoint("127.0.0.1:", NULL, 0, 0, buf, sizeof(buf),
-                                        &out_addr, &out_port);
+    rc = mqvpn_resolve_control_endpoint_ex("127.0.0.1:", NULL, 0, NULL, 0, 0, buf,
+                                           sizeof(buf), &out_addr, &out_port);
     ASSERT_EQ_INT(rc, -1, "empty port returns -1");
 }
 
@@ -3013,20 +3173,44 @@ test_redundant_ports_ini_json(void)
 }
 
 static void
-test_redundant_ini_onoff(void)
+test_redundant_ini_bool(void)
 {
-    const char *vals[] = {"on", "off", "ON", "Off", "true", "no", "bogus"};
-    const int want[] = {1, 0, 1, 0, 1, 0, 0};
+    const char *vals[] = {"true", "false", "TRUE", "False", "on", "off", "no", "bogus"};
+    const int want_rc[] = {0, 0, 0, 0, 0, 0, 0, -1};
+    const int want[] = {1, 0, 1, 0, 1, 0, 0, 0};
     for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
         char ini[64];
         snprintf(ini, sizeof(ini), "[Multipath]\nRedundant = %s\n", vals[i]);
         char *path = write_tmp(ini);
         mqvpn_file_config_t c;
         mqvpn_config_defaults(&c);
-        mqvpn_config_load(&c, path);
+        ASSERT_EQ_INT(mqvpn_config_load(&c, path), want_rc[i], vals[i]);
         unlink(path);
         ASSERT_EQ_INT(c.redundant, want[i], vals[i]);
     }
+}
+
+static void
+test_json_bool_strict(void)
+{
+    /* A bool key must be a JSON true/false; a string such as "on" (or even
+     * "true") fails the load, in every scope. */
+    const char *bad[] = {
+        "{\"insecure\":\"true\"}",
+        "{\"hybrid\":{\"enabled\":\"on\"}}",
+        "{\"reorder\":{\"enabled\":\"on\"}}",
+        "{\"advanced\":{\"udp_gso\":1}}",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        mqvpn_file_config_t c;
+        mqvpn_config_defaults(&c);
+        ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(&c, bad[i]), -1, bad[i]);
+    }
+    mqvpn_file_config_t c;
+    mqvpn_config_defaults(&c);
+    ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(&c, "{\"hybrid\":{\"enabled\":true}}"),
+                  0, "hybrid enabled true loads");
+    ASSERT_EQ_INT(c.hybrid.enabled, 1, "hybrid enabled true");
 }
 
 static void
@@ -3074,8 +3258,10 @@ test_ini_json_scalar_parity(void)
                       "SyncPathLabels = false\n"
                       "PushPathLabels = true\n"
                       "Redundant = true\n"
+                      "Bbr2FastConvergence = false\n"
+                      "Bbr2RttvarCompensation = false\n"
                       "[Reorder]\n"
-                      "Enabled = on\n"
+                      "Enabled = true\n"
                       "MaxWaitMs = 55\n"
                       "CapPackets = 256\n"
                       "MaxBytesPerFlow = 5000000\n"
@@ -3141,8 +3327,10 @@ test_ini_json_scalar_parity(void)
                        "\"sync_path_labels\":false,"
                        "\"push_path_labels\":true,"
                        "\"redundant\":true,"
+                       "\"bbr2_fast_convergence\":false,"
+                       "\"bbr2_rttvar_compensation\":false,"
                        "\"reorder\":{"
-                       "\"enabled\":\"on\","
+                       "\"enabled\":true,"
                        "\"max_wait_ms\":55,"
                        "\"cap_packets\":256,"
                        "\"max_bytes_per_flow\":5000000,"
@@ -3311,7 +3499,7 @@ test_ini_json_invalid_scalar_parity(void)
     ASSERT_EQ_INT(a.tun_mtu, 0, "invalid mtu ini keeps default");
     ASSERT_EQ_INT(b.tun_mtu, 0, "invalid mtu json keeps default");
 
-    /* MaxClients invalid → 64 on both sides */
+    /* MaxClients invalid → 253 on both sides */
     p = write_tmp("[Auth]\nMaxClients = -3\n");
     mqvpn_config_defaults(&a);
     rc = mqvpn_config_load(&a, p);
@@ -3319,10 +3507,10 @@ test_ini_json_invalid_scalar_parity(void)
     ASSERT_EQ_INT(rc, 0, "invalid max_clients ini load rc 0");
     mqvpn_config_defaults(&b);
     mqvpn_config_load_json_filecfg(&b, "{\"max_clients\":-3}");
-    ASSERT_EQ_INT(a.max_clients, 64, "invalid max_clients ini -> 64");
-    ASSERT_EQ_INT(b.max_clients, 64, "invalid max_clients json -> 64");
+    ASSERT_EQ_INT(a.max_clients, 253, "invalid max_clients ini -> 253");
+    ASSERT_EQ_INT(b.max_clients, 253, "invalid max_clients json -> 253");
 
-    /* MaxClients PARSE-FAIL → 64 on both sides. NOTE: on the JSON side this
+    /* MaxClients PARSE-FAIL → 253 on both sides. NOTE: on the JSON side this
      * passes against pre-refactor code for a coincidental reason (old code
      * silently skips the write and the default happens to be 64); after A3
      * the table writes the 64 fallback explicitly + warns (accepted
@@ -3335,17 +3523,17 @@ test_ini_json_invalid_scalar_parity(void)
     ASSERT_EQ_INT(rc, 0, "parse-fail max_clients ini load rc 0");
     mqvpn_config_defaults(&b);
     mqvpn_config_load_json_filecfg(&b, "{\"max_clients\":\"abc\"}");
-    ASSERT_EQ_INT(a.max_clients, 64, "parse-fail max_clients ini -> 64");
-    ASSERT_EQ_INT(b.max_clients, 64, "parse-fail max_clients json -> 64");
+    ASSERT_EQ_INT(a.max_clients, 253, "parse-fail max_clients ini -> 253");
+    ASSERT_EQ_INT(b.max_clients, 253, "parse-fail max_clients json -> 253");
 
     /* InitMaxPathId over bound → keep default 0 on both sides */
-    p = write_tmp("[Multipath]\nInitMaxPathId = 4294967296\n");
+    p = write_tmp("[Multipath]\nInitMaxPathId = 129\n");
     mqvpn_config_defaults(&a);
     rc = mqvpn_config_load(&a, p);
     unlink(p);
     ASSERT_EQ_INT(rc, 0, "over-bound impid ini load rc 0");
     mqvpn_config_defaults(&b);
-    mqvpn_config_load_json_filecfg(&b, "{\"init_max_path_id\":4294967296}");
+    mqvpn_config_load_json_filecfg(&b, "{\"init_max_path_id\":129}");
     ASSERT_EQ_INT((int)a.init_max_path_id, 0, "over-bound impid ini keeps 0");
     ASSERT_EQ_INT((int)b.init_max_path_id, 0, "over-bound impid json keeps 0");
 
@@ -3492,11 +3680,12 @@ test_ini_bool_words(void)
         load_ini(&cfg, text);
         ASSERT_EQ_INT(cfg.reconnect, 0, no[i]);
     }
-    /* Unrecognized: warn and keep the default (Reconnect defaults to on). */
-    load_ini(&cfg, "[Interface]\nReconnect = maybe\nKillSwitch = enable\n");
-    ASSERT_EQ_INT(cfg.reconnect, 1, "unknown bool keeps default true");
-    ASSERT_EQ_INT(cfg.kill_switch, 0, "unknown bool keeps default false");
-    /* [Reorder] Enabled shares the vocabulary (+ auto). */
+    /* Unrecognized: the load fails rather than reading it as false. */
+    ASSERT_EQ_INT(load_ini(&cfg, "[Interface]\nReconnect = maybe\n"), -1,
+                  "unknown bool fails the load");
+    ASSERT_EQ_INT(load_ini(&cfg, "[Interface]\nKillSwitch = enable\n"), -1,
+                  "unknown bool fails the load");
+    /* [Reorder] Enabled shares the vocabulary. */
     load_ini(&cfg, "[Reorder]\nEnabled = Yes\n");
     ASSERT_EQ_INT(cfg.reorder.mode, MQVPN_REORDER_ON, "reorder Enabled=Yes");
     load_ini(&cfg, "[Reorder]\nEnabled = 0\n");
@@ -3637,6 +3826,17 @@ test_resolve_control_endpoint_ex(void)
     load_ini(&cfg, "[Control]\nPort = 9097\nAddr = 127.0.0.1\n");
     ASSERT_EQ_INT(cfg.control_port, 9097, "[Control] Port parsed");
     ASSERT_EQ_STR(cfg.control_addr, "127.0.0.1", "[Control] Addr parsed");
+
+    /* Out-of-range ports are refused (default kept), as --control-port is. */
+    load_ini(&cfg, "[Control]\nPort = 70000\n");
+    ASSERT_EQ_INT(cfg.control_port, 0, "[Control] Port 70000 rejected");
+    load_ini(&cfg, "[Control]\nControlPort = 65536\n");
+    ASSERT_EQ_INT(cfg.control_port, 0, "[Control] ControlPort 65536 rejected");
+    mqvpn_config_defaults(&cfg);
+    mqvpn_config_load_json_filecfg(&cfg, "{\"control_port\":70000}");
+    ASSERT_EQ_INT(cfg.control_port, 0, "JSON control_port 70000 rejected");
+    load_ini(&cfg, "[Control]\nPort = 65535\n");
+    ASSERT_EQ_INT(cfg.control_port, 65535, "[Control] Port 65535 accepted");
 }
 
 static void
@@ -3673,6 +3873,7 @@ main(void)
     test_parse_scheduler_wlb_udp_pin();
     test_parse_cc_ini();
     test_parse_cc_json();
+    test_parse_bbr2_flags();
     test_parse_init_max_path_id_bounds();
     test_parse_init_max_path_id_json_bounds();
     test_comments_whitespace();
@@ -3713,6 +3914,7 @@ main(void)
     test_reconnect_config_true();
     test_reconnect_interval_invalid();
     test_reconnect_interval_invalid_string();
+    test_status_interval();
 
     /* MTU tests */
     test_mtu_default();
@@ -3781,7 +3983,7 @@ main(void)
     test_parse_control_json();
     test_parse_control_unknown_key();
 
-    /* mqvpn_resolve_control_endpoint helper tests */
+    /* mqvpn_resolve_control_endpoint_ex helper tests */
     test_resolve_ini_only();
     test_resolve_cli_port_overrides();
     test_resolve_cli_addr_overrides();
@@ -3817,7 +4019,8 @@ main(void)
     /* INI/JSON scalar-key parity */
     test_ini_json_scalar_parity();
     test_redundant_ports_ini_json();
-    test_redundant_ini_onoff();
+    test_redundant_ini_bool();
+    test_json_bool_strict();
     test_ini_json_invalid_scalar_parity();
 
     /* JSON parser strictness */

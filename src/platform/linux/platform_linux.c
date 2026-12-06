@@ -26,9 +26,8 @@
 #include <stdio.h>
 #include <inttypes.h>
 
-#define STATUS_INTERVAL_SEC 30
-#define BULK_READ_COUNT     64
-#define TUN_BUF_SIZE        65536
+#define BULK_READ_COUNT 64
+#define TUN_BUF_SIZE    65536
 /* Teardown RX-offload telemetry line (client and server cleanup labels).
  * ONE format definition, same drift hazard and consumers as
  * MQVPN_UDP_TX_LINE_FMT in mqvpn_internal.h. */
@@ -186,9 +185,10 @@ cb_tunnel_config_ready(const mqvpn_tunnel_info_t *info, void *user_ctx)
     mqvpn_client_set_tun_active(p->client, 1, p->tun.fd);
 
     /* Start periodic status log */
-    if (!p->ev_status) p->ev_status = evtimer_new(p->eb, status_log_cb, p);
+    if (p->status_interval_sec > 0 && !p->ev_status)
+        p->ev_status = evtimer_new(p->eb, status_log_cb, p);
     if (p->ev_status) {
-        struct timeval tv = {.tv_sec = STATUS_INTERVAL_SEC};
+        struct timeval tv = {.tv_sec = p->status_interval_sec};
         event_add(p->ev_status, &tv);
     }
 
@@ -246,12 +246,8 @@ cb_state_changed(mqvpn_client_state_t old_state, mqvpn_client_state_t new_state,
                  void *user_ctx)
 {
     platform_ctx_t *p = (platform_ctx_t *)user_ctx;
-    static const char *names[] = {"IDLE",         "CONNECTING",  "AUTHENTICATING",
-                                  "TUNNEL_READY", "ESTABLISHED", "RECONNECTING",
-                                  "CLOSED"};
-    const char *os = (old_state < 7) ? names[old_state] : "?";
-    const char *ns = (new_state < 7) ? names[new_state] : "?";
-    LOG_INF("state: %s → %s", os, ns);
+    LOG_INF("state: %s → %s", mqvpn_client_state_string(old_state),
+            mqvpn_client_state_string(new_state));
 
     /* On ESTABLISHED: re-add any paths whose socket was freed by the
      * rollback in netmon_try_readd_removed_path() during the previous
@@ -427,7 +423,7 @@ status_log_cb(evutil_socket_t fd, short what, void *arg)
 
     /* Re-arm timer */
     if (p->ev_status) {
-        struct timeval tv = {.tv_sec = STATUS_INTERVAL_SEC};
+        struct timeval tv = {.tv_sec = p->status_interval_sec};
         event_add(p->ev_status, &tv);
     }
 }
@@ -647,16 +643,18 @@ on_signal(evutil_socket_t sig, short what, void *arg)
  * ctx's numbers to p only once the library has finalised it (bind_ctx NULL),
  * and the teardown harvest runs after ctrl_socket_destroy. */
 static void
-cli_rx_stats(void *arg, uint64_t *receives, uint64_t *datagrams)
+cli_rx_stats(void *arg, uint64_t *receives, uint64_t *datagrams, uint64_t *queue_drops)
 {
     platform_ctx_t *p = (platform_ctx_t *)arg;
     *receives = p->gro_receives;
     *datagrams = p->gro_datagrams;
+    *queue_drops = p->rx_queue_drops;
     for (int i = 0; i < p->n_paths; i++) {
-        uint64_t r, d;
-        platform_read_rx_stats(&p->paths[i], &r, &d);
+        uint64_t r, d, q;
+        platform_read_rx_stats(&p->paths[i], &r, &d, &q);
         *receives += r;
         *datagrams += d;
+        *queue_drops += q;
     }
 }
 
@@ -865,6 +863,7 @@ linux_platform_run_client(const mqvpn_client_cfg_t *cfg)
      * INI NoRoutes) and manage_routes (ManageRoutes / --no-manage-routes). */
     ctx.manage_routes = cfg->manage_routes && !cfg->no_routes;
     ctx.pmtud = cfg->pmtud;
+    ctx.status_interval_sec = cfg->status_interval;
     ctx.udp_gro = cfg->udp_gro;
     ctx.udp_gso = cfg->udp_gso;
     ctx.tun_offload = cfg->tun_offload;
@@ -1051,10 +1050,11 @@ linux_platform_run_client(const mqvpn_client_cfg_t *cfg)
     /* Kill switch: block everything but the server before the first packet
      * goes out, and keep it up until the process exits — reconnects and
      * TUN rebuilds only add/remove the TUN ACCEPT. Rules a crashed instance
-     * left behind go first. Done after the signal handlers are armed, so a
-     * SIGTERM from here on still reaches the cleanup. */
+     * left behind go first, kill switch on or off: a run without it would
+     * otherwise stay blocked by them. Done after the signal handlers are
+     * armed, so a SIGTERM from here on still reaches the cleanup. */
+    killswitch_flush_stale();
     if (ctx.killswitch_enabled) {
-        killswitch_flush_stale();
         if (setup_killswitch(&ctx) < 0) {
             LOG_ERR("killswitch setup failed, aborting");
             goto cleanup;
@@ -1096,10 +1096,11 @@ cleanup:
      *      are order-independent — the server does them the other way
      *      round, and both lines report the same totals either way. */
     for (int i = 0; i < ctx.n_paths; i++) {
-        uint64_t r, d;
-        platform_read_rx_stats(&ctx.paths[i], &r, &d);
+        uint64_t r, d, q;
+        platform_read_rx_stats(&ctx.paths[i], &r, &d, &q);
         ctx.gro_receives += r;
         ctx.gro_datagrams += d;
+        ctx.rx_queue_drops += q;
     }
 
     /* Library teardown FIRST, while every callback-owned platform object is
@@ -1635,13 +1636,16 @@ svr_create_udp_socket(const char *addr, int port, struct sockaddr_storage *out_a
  * harvest runs after ctrl_socket_destroy, so no request survives to see a
  * ctx's numbers both live and accumulated. */
 static void
-svr_rx_stats(void *arg, uint64_t *receives, uint64_t *datagrams)
+svr_rx_stats(void *arg, uint64_t *receives, uint64_t *datagrams, uint64_t *queue_drops)
 {
     server_platform_ctx_t *sp = (server_platform_ctx_t *)arg;
     mqvpn_bind_posix_stats_t st = {.struct_size = sizeof(st)};
     if (sp->bind_ctx) mqvpn_bind_posix_server_get_stats(sp->bind_ctx, &st);
     *receives = sp->gro_receives + st.rx_receives;
     *datagrams = sp->gro_datagrams + st.rx_datagrams;
+    /* A property of the one listen socket, which outlives every control
+     * request: nothing to accumulate across transport ctxs. */
+    *queue_drops = st.rx_queue_drops;
 }
 
 int
@@ -1712,20 +1716,8 @@ linux_platform_run_server(const mqvpn_server_cfg_t *cfg)
     }
     mqvpn_config_set_max_clients(lib_cfg, cfg->max_clients);
     mqvpn_config_set_max_sessions_per_user(lib_cfg, cfg->max_sessions_per_user);
-    mqvpn_scheduler_t sched = MQVPN_SCHED_MINRTT;
-    switch (cfg->scheduler) {
-    case MQVPN_SCHED_WLB: sched = MQVPN_SCHED_WLB; break;
-    case MQVPN_SCHED_BACKUP: sched = MQVPN_SCHED_BACKUP; break;
-    case MQVPN_SCHED_BACKUP_FEC: sched = MQVPN_SCHED_BACKUP_FEC; break;
-    case MQVPN_SCHED_RAP: sched = MQVPN_SCHED_RAP; break;
-    case MQVPN_SCHED_WLB_UDP_PIN: sched = MQVPN_SCHED_WLB_UDP_PIN; break;
-    case MQVPN_SCHED_WRTT: sched = MQVPN_SCHED_WRTT; break;
-    case MQVPN_SCHED_WRR: sched = MQVPN_SCHED_WRR; break;
-    case MQVPN_SCHED_REDUNDANT: sched = MQVPN_SCHED_REDUNDANT; break;
-    case MQVPN_SCHED_DSCP: sched = MQVPN_SCHED_DSCP; break;
-    default: break;
-    }
-    mqvpn_config_set_scheduler(lib_cfg, sched);
+    /* main.c fills scheduler from the name table; the setter rejects others. */
+    mqvpn_config_set_scheduler(lib_cfg, (mqvpn_scheduler_t)cfg->scheduler);
     mqvpn_config_set_allow_client_scheduler(lib_cfg, cfg->allow_client_scheduler);
     mqvpn_config_set_cc(lib_cfg, (mqvpn_cc_t)cfg->cc);
     mqvpn_config_set_reinjection(lib_cfg, (mqvpn_reinjection_t)cfg->reinjection);
@@ -1733,6 +1725,8 @@ linux_platform_run_server(const mqvpn_server_cfg_t *cfg)
                                                  cfg->reinj_hard_deadline_ms,
                                                  cfg->reinj_deadline_lower_bound_ms);
     mqvpn_config_set_init_max_path_id(lib_cfg, cfg->init_max_path_id);
+    mqvpn_config_set_bbr2_fast_convergence(lib_cfg, cfg->bbr2_fast_convergence);
+    mqvpn_config_set_bbr2_rttvar_compensation(lib_cfg, cfg->bbr2_rttvar_compensation);
     mqvpn_config_set_tun_mtu(lib_cfg, cfg->tun_mtu);
     mqvpn_config_set_fec(lib_cfg, cfg->fec_enable);
     mqvpn_config_set_fec_scheme(lib_cfg, (mqvpn_fec_scheme_t)cfg->fec_scheme);

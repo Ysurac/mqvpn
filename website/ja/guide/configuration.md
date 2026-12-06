@@ -5,7 +5,10 @@ mqvpn は INI と JSON の両方の設定ファイルに対応しています。
 BOM の有無にかかわらず UTF-8 ファイルと Windows の改行（CRLF）に対応します。
 NUL バイトを含むファイルはエラーになります。INI のセクション名とキー名は
 大文字・小文字を区別しません。壊れたセクション見出しには警告を出し、
-次の有効なセクション見出しまで、その下のキーを無視します。
+次の有効なセクション見出しまで、その下のキーを無視します。オン・オフを指定するキーには
+`true` か `false` を書きます（大文字・小文字は区別しません。INI では `yes`/`no`、`on`/`off`、
+`1`/`0` も使えます。JSON では引用符なしの `true`/`false`）。それ以外の値はエラーになり
+mqvpn は起動しません。
 
 ## INI 形式
 
@@ -13,7 +16,7 @@ NUL バイトを含むファイルはエラーになります。INI のセクシ
 
 - セクション名とキーは大文字・小文字を区別しません。
 - 最初の空白以外の文字が `#` または `;` の行はコメントです。スペースまたはタブの後に続く `#` / `;` もコメントの開始になるため、`Scheduler = wlb   # default` は `wlb` を設定します。他の文字の直後に書いた `#` / `;` は値の一部として扱われます（`a#b` は `a#b` のまま）。`mqvpn --genkey` が生成する鍵（base64）や通常のパスに「空白 + `#` / `;`」が含まれることはありません。どうしても必要な値は INI では書けないので JSON を使ってください。
-- 真偽値は `true`/`false`、`yes`/`no`、`on`/`off`、`1`/`0` を大文字・小文字を問わず受け付けます。それ以外の値は警告を出し、そのキーはデフォルト値のままになります。
+- 真偽値は `true`/`false`、`yes`/`no`、`on`/`off`、`1`/`0` を大文字・小文字を問わず受け付けます。それ以外の値はエラーになり、mqvpn は起動しません。
 - 設定できる長さを超える値は警告付きで無視されます（途中で切り詰められることはありません）。未知のキーやセクションは行番号付きで警告されます。
 - 同じスカラーキーが 2 回現れた場合は最後の行が有効です。JSON では最初に現れたキーが有効です。
 - 事前共有鍵（`[Auth] Key` または `User`）を含むファイルを他のユーザーが読める状態だと、起動時に警告が出ます。`chmod 600` で制限してください。
@@ -39,13 +42,14 @@ User = bob:<BOB_PSK>
 
 [Multipath]
 Scheduler = wlb
+AllowClientScheduler = true
 # CC = bbr2                     # Congestion control (bbr2|bbr|cubic|new_reno|copa|unlimited|none)
 
 [Hybrid]
 Enabled = true
 
 [Reorder]
-Enabled = on
+Enabled = true
 ```
 
 CA が発行した証明書を使う場合、`Cert` (JSON では `cert_file`) にはサーバー証明書と中間証明書を連結した fullchain を指定します。Let's Encrypt では `cert.pem` ではなく `fullchain.pem` です。クライアントはサーバーが送った chain をそのまま検証し、足りない中間証明書を取りに行かないため、leaf だけのファイルでは、その中間証明書を元から信頼していないクライアントで検証に失敗します。
@@ -70,6 +74,9 @@ LogLevel = info
 
 [Multipath]
 Scheduler = wlb
+# このクライアントのダウンロード方向では、サーバーのスケジューラを上の Scheduler で上書きする
+# (サーバー側で AllowClientScheduler = true が必要):
+# RequestServerScheduler = true
 # CC = bbr2                     # Congestion control (bbr2|bbr|cubic|new_reno|copa|unlimited|none)
 Path = eth0
 Path = wlan0
@@ -78,7 +85,7 @@ Path = wlan0
 # Enabled = true
 
 # [Reorder]                     # 内側 QUIC などの大きな転送向け。詳細は [Reorder] の節
-# Enabled = on
+# Enabled = true
 ```
 
 ## JSON 形式
@@ -103,11 +110,12 @@ JSON は構造化された設定管理や自動化ツールとの連携に便利
     { "name": "alice", "key": "<ALICE_PSK>" },
     { "name": "bob", "key": "<BOB_PSK>" }
   ],
-  "max_clients": 64,
+  "max_clients": 253,
   "scheduler": "wlb",
+  "allow_client_scheduler": true,
   "cc": "bbr2",
   "hybrid": { "enabled": true },
-  "reorder": { "enabled": "on" }
+  "reorder": { "enabled": true }
 }
 ```
 
@@ -135,9 +143,11 @@ JSON は構造化された設定管理や自動化ツールとの連携に便利
 }
 ```
 
+上の例にない `[Interface]` と `[Multipath]` のキーも、JSON では最上位に書きます。JSON での名前は `mtu` (`MTU`)、`path_mtu` (`PathMTU`)、`pmtud` (`PMTUD`)、`manage_routes` (`ManageRoutes`)、`init_max_path_id` (`InitMaxPathId`)、`bbr2_fast_convergence` (`Bbr2FastConvergence`)、`bbr2_rttvar_compensation` (`Bbr2RttvarCompensation`)、`reinjection` (`Reinjection`)、`reinjection_srtt_factor_pct` (`ReinjectionSrttFactorPct`)、`reinjection_hard_deadline_ms` (`ReinjectionHardDeadlineMs`)、`reinjection_deadline_lower_bound_ms` (`ReinjectionDeadlineLowerBoundMs`)、`redundant` (`Redundant`)、`redundant_ports` (`RedundantPorts`) です。
+
 ## マルチユーザー認証
 
-サーバーでは複数のユーザーをそれぞれ個別の PSK で認証できます。JSON config では `users` 配列で設定します。各要素はオブジェクト形式（`{"name":"alice","key":"..."}`）または省略形の文字列（`"alice:key"`）のどちらでも指定可能です。INI config では `[Auth]` セクションに `User = NAME:KEY` 行を複数書きます。[Control API](#control-api) を使って実行中にユーザーを管理することもできます。
+サーバーでは複数のユーザーをそれぞれ個別の PSK で認証できます。JSON config では `users` 配列で設定します。各要素はオブジェクト形式（`{"name":"alice","key":"..."}`）または省略形の文字列（`"alice:key"`、固定 IP 付きなら INI と同じく `"alice:key:10.0.0.5"`）のどちらでも指定可能です。INI config では `[Auth]` セクションに `User = NAME:KEY` 行を複数書きます。[Control API](#control-api) を使って実行中にユーザーを管理することもできます。
 
 設定のユーザー名は最大63バイトです。長い名前は切り詰めずに拒否します。
 INI では警告を出してそのエントリを無視し、JSON と `--user` ではエラーになります。
@@ -181,6 +191,7 @@ sudo mqvpn --config /etc/mqvpn/server.json
 | `KillSwitch` | VPN 外への通信を遮断（クライアントのみ）。起動時からプロセス終了まで有効で、切断中・再接続中や、接続を諦めた後（`Reconnect = false`）も遮断し続ける。トンネルが IPv4 のみでも、トンネル外の IPv6 は常に遮断する。DHCP と IPv6 近隣探索は許可される。特定のネットワークアダプタに bind するアプリケーションがトンネルを迂回するのも防ぐ。キルスイッチ有効時、再接続でサーバーのホスト名を再解決できるのは、遮断中でも DNS リゾルバに到達できる場合のみで、そうでなければ前回解決したアドレスを使い続ける | `false` |
 | `Reconnect` | 自動再接続を有効化（クライアントのみ） | `true` |
 | `ReconnectInterval` | 最初の再接続試行までの待ち時間（秒、クライアントのみ）。失敗するたびに待ち時間が 2 倍になり、上限は 60 秒（60 を超える値は 60 として扱う）。接続に成功すると、次はこの値から数え直す | `5` |
+| `StatusInterval` | クライアントが `info` レベルで出力する `[STATUS]` 行（接続とパスごとのカウンタ）の間隔（秒）。`0` で出力しない | `30` |
 | `ManageRoutes` | ホストのルーティングテーブルを管理する（VPN ルートとサーバー pin ルート）。自前でルーティングを管理する場合は `false`（または `--no-manage-routes`）を指定し、ログに `manage_routes=off: host routing table left untouched` が出る。`NoRoutes = true` と同じスイッチで、ルートが設定されるのは `ManageRoutes` が true かつ `NoRoutes` が false のときだけ。経路の設定だけでは、ソケットを特定のアダプタに bind するアプリケーションは止められない — 下の注記を参照 | `true` |
 | `NoRoutes` | 自動ルート設定をすべて行わず、ルートを自分で管理する（クライアントのみ、CLI では `--no-routes`）。`ManageRoutes = false` と同等 | `false` |
 | `RouteViaServer` | すべての通信をトンネルインターフェースではなくサーバーのトンネルアドレス経由にする: catch-all ルート `0.0.0.0/1` と `128.0.0.0/1` をサーバーのトンネル IP 経由で設定する（クライアントのみ、CLI では `--route-via-server`）。ホスト自身のデフォルトルートは変更しない | `false` |
@@ -213,7 +224,7 @@ sudo mqvpn --config /etc/mqvpn/server.json
 | `Key` | 事前共有鍵（base64、`mqvpn --genkey` で生成） | `User` 未設定時は必須 |
 | `User` | サーバー: ユーザー個別の PSK（`NAME:KEY` または `NAME:KEY:FIXED_IP` 形式、複数指定可）。クライアント: `NAME:KEY` はその名前と鍵を使い、`NAME` だけの場合は `Username` と同じくクライアントのユーザー名を設定する | — |
 | `Username` | クライアントのみ: サーバーのステータス出力やログでこのクライアントを識別するために送る名前。認証には影響しない | — |
-| `MaxClients` | 最大同時接続クライアント数（サーバーのみ） | `64` |
+| `MaxClients` | 最大同時接続クライアント数（サーバーのみ）。上限は 253（クライアントごとにサブネットのアドレスを 1 つ使用、/24 で最大） | `253` |
 | `MaxSessionsPerUser` | サーバーのみ: 認証情報（鍵）ごとの最大同時トンネル数。1 つの鍵で `MaxClients` の枠をすべて使われないようにする。`0` = 無制限 | `0` |
 
 ユーザー名は 1〜63 バイトで、`"`、`\`、制御文字は使えません。鍵は最大 255 バイトです。コマンドラインの `--user` が不正な場合は起動がエラーで止まり、設定ファイルの不正な `User` 行は警告付きでスキップされます。
@@ -248,20 +259,22 @@ JSON ではクライアント・サーバーとも `auth_key` を使います（
 | `FecScheme` | FEC 方式: `galois_calculation`, `packet_mask`, `reed_solomon`, `xor` のいずれか | `reed_solomon` |
 | `SyncPathLabels` | パスごとの weight / DSCP マスクをクライアントとサーバーで共有する。クライアント: 自分の値をサーバーに通知する。サーバー: クライアントが通知した値を下り方向に採用する。どちらか一方でも `false` にすると共有されない | `true` |
 | `PushPathLabels` | サーバー側で固定した weight / DSCP マスクをクライアントへ送り、クライアントの上り方向にも適用する。サーバー: 送信する。クライアント: 受け入れる。両側で有効にする必要がある | `false` |
-| `InitMaxPathId` | MP-QUIC draft-21 テスト用ノブ: transport parameters で広告する初期 Maximum Path Identifier（`1`–`4294967295`、`0` = xquic デフォルト `8`） | `0` |
-| `Reinjection` | 投機的複製モード（`off`, `deadline`, または `idle`）。`dgram` は廃止されました。設定ファイルで指定すると警告が出て `off` で動作します。パケットを複製するには冗長モード（`Redundant = on`）を使ってください。 | `off` |
+| `InitMaxPathId` | 接続を通して使えるパス ID の初期数（番号は 0〜N。パスを作るたびに、作り直しも含めて新しい番号を使う。足りなくなるとサーバーが 128 まで追加する）。`1`–`128`。未設定（`0`）なら `8` | `0` |
+| `Bbr2FastConvergence` | `CC = bbr2` のとき、xquic の BBRv2 高速収束拡張を有効にします。往復時間が 1 往復ごとに 4 分の 1 を超えて増えると帯域の推定値を早めに下げられるようにし、帯域の探索を 2〜3 秒ごとではなく 5〜8 往復ごとに行います。`false` にすると標準の BBRv2 の動作になります。`CC` がほかの値のときは無視されます。 | `true` |
+| `Bbr2RttvarCompensation` | `CC = bbr2` のとき、往復時間がばらつく間は、送信済みで確認応答をまだ受け取っていないデータをより多く許す xquic の BBRv2 拡張を有効にします。`false` にすると標準の BBRv2 の上限になります。`CC` がほかの値のときは無視されます。 | `true` |
+| `Reinjection` | 投機的複製モード（`off`, `deadline`, または `idle`）。`dgram` は廃止されました。設定ファイルで指定すると警告が出て `off` で動作します。パケットを複製するには冗長モード（`Redundant = true`）を使ってください。 | `off` |
 | `ReinjectionSrttFactorPct` | `deadline` モード: factor × min_srtt を超えた未 ACK パケットを複製、パーセント指定（`100`–`1000`） | `110` |
 | `ReinjectionHardDeadlineMs` | `deadline` モード: 複製デッドラインの上限クランプ（`1`–`60000`） | `500` |
 | `ReinjectionDeadlineLowerBoundMs` | `deadline` モード: 下限クランプ。上限を超える値は上限に切り詰め（`1`–`60000`） | `20` |
-| `Redundant` | クライアント専用。`on` にすると、送信する UDP パケットのコピーを複数の回線で同時に送り、1 本の回線が切れてもライブ配信などが途切れにくくなります。そのトラフィックのデータ使用量は、2 本なら最大 2 倍、3 本なら最大 3 倍です。どの回線もそのトラフィックを単独で運べる速度があることを推奨します。回線が足りないことが多い場合はオフにしてください。[冗長モード](./multipath#冗長モード)を参照してください。 | `off` |
-| `RedundantPorts` | クライアント専用。`Redundant = on` のとき複製する宛先ポートをカンマ区切りで指定します（最大 16 個）。空の場合はすべての UDP を複製します。`Redundant = on` のとき、不正な値を指定するとクライアントは起動時に停止します。 | 空 |
+| `Redundant` | クライアント専用。`true` にすると、送信する UDP パケットのコピーを複数の回線で同時に送り、1 本の回線が切れてもライブ配信などが途切れにくくなります。そのトラフィックのデータ使用量は、2 本なら最大 2 倍、3 本なら最大 3 倍です。どの回線もそのトラフィックを単独で運べる速度があることを推奨します。回線が足りないことが多い場合はオフにしてください。[冗長モード](./multipath#冗長モード)を参照してください。 | `false` |
+| `RedundantPorts` | クライアント専用。`Redundant = true` のとき複製する宛先ポートをカンマ区切りで指定します（最大 16 個）。空の場合はすべての UDP を複製します。`Redundant = true` のとき、不正な値を指定するとクライアントは起動時に停止します。 | 空 |
 
 このバージョンのサーバーは、`AllowClientScheduler` が `false` の場合でも、接続中の各クライアントに、そのクライアントに対して使っているスケジューラを通知します。`RequestServerScheduler` を設定したクライアントは、接続後に `server scheduler: <name> (requested <name>)` とログに出力します。
 
 スケジューラの詳細は[マルチパス](./multipath)、Reinjection のモード別ガイドは
 [マルチパスの Reinjection 節](./multipath)を参照してください。
 
-古い設定では `ReinjectionControl = true` と `ReinjectionMode`（別名 `ReinjCtl`、値は `default`、`deadline`、`dgram`）が使われていることがあります。これらは今も読み込まれますが、`Reinjection` が `off` のままのときだけ有効で、`default` は `idle` に対応します。新しい設定では `Reinjection` を使ってください。
+古い設定では `ReinjectionControl`（JSON では `reinjection_control`）を true にし、`ReinjectionMode`（JSON では `reinjection_mode`。別名 `ReinjCtl`、JSON では `reinj_ctl`。値は `default`、`deadline`、`dgram`）を指定していることがあります。これらは今も読み込まれますが、`Reinjection` が `off` のままのときだけ有効で、`default` は `idle` に対応します。新しい設定では `Reinjection` を使ってください。
 
 > `backup_fec` は実験的機能で、両ピアが mqvpn 0.4.0 以降かつ FEC ビルド
 > (`-DXQC_ENABLE_FEC=ON -DXQC_ENABLE_XOR=ON`) を有効にしている必要があります。
@@ -271,13 +284,13 @@ JSON ではクライアント・サーバーとも `auth_key` を使います（
 
 ### `[Reorder]`
 
-内側 UDP トラフィック向けの、フロー単位の reorder バッファです。mqvpn のマルチパス集約によって複数経路に分散される単一の内側コネクション（例: 内側 QUIC）を対象とし、順序が乱れたデータグラムを短時間だけ保持して順序どおりに配送することで、内側エンドポイントが受け取る順序の乱れを軽減します。デフォルトは無効（`Enabled = off`）で、無効時はこのセクションは効果を持たず、パケットはそのまま転送されます。サーバーとクライアントの両方で `Enabled = on` のときだけ有効になり、そのときクライアントのログに `peer advertised mqvpn-reorder` が出ます。
+内側 UDP トラフィック向けの、フロー単位の reorder バッファです。mqvpn のマルチパス集約によって複数経路に分散される単一の内側コネクション（例: 内側 QUIC）を対象とし、順序が乱れたデータグラムを短時間だけ保持して順序どおりに配送することで、内側エンドポイントが受け取る順序の乱れを軽減します。デフォルトは無効（`Enabled = false`）で、無効時はこのセクションは効果を持たず、パケットはそのまま転送されます。サーバーとクライアントの両方で `Enabled = true` のときだけ有効になり、そのときクライアントのログに `peer advertised mqvpn-reorder` が出ます。
 
 > **対象範囲:** reorder バッファは **内側 UDP フローのみ** に適用されます。**内側 TCP は reorder バッファでは扱いません。** 内側 TCP は代わりに、後述する hybrid mode（[`[Hybrid]`](#hybrid)）を有効化してください。QUIC stream によって reordering されます。
 
 | キー | 説明 | デフォルト |
 |------|------|-----------|
-| `Enabled` | マスタースイッチ（`on` / `off`） | `off` |
+| `Enabled` | マスタースイッチ（`true` / `false`） | `false` |
 | `MaxWaitMs` | 欠落データグラムをスキップするまで、ギャップを保持する時間（ms） | `30` |
 | `CapPackets` | フローあたりの最大バッファデータグラム数（2 のべき乗、最大 `65536`） | `1024` |
 | `MaxBytesPerFlow` | フローあたりの最大バッファバイト数 | `1572864` |
@@ -297,7 +310,7 @@ reorder はスループットとレイテンシのトレードオフで、bulk �
 
 ```ini
 [Reorder]
-Enabled = on
+Enabled = true
 
 [ReorderRule]          # bulk な内側 QUIC: reorder 有効
 Proto = udp
@@ -315,7 +328,7 @@ JSON でも同様に設定できます。`reorder` オブジェクトは上記 I
 ```json
 {
   "reorder": {
-    "enabled": "on",
+    "enabled": true,
     "max_wait_ms": 30,
     "cap_packets": 1024,
     "max_bytes_per_flow": 1572864,
@@ -438,7 +451,7 @@ JSON の設定は（上記の `reorder`、`hybrid`、`advanced` オブジェク�
 | INI | JSON |
 |-----|------|
 | `[Interface]` `TunName`, `Listen`, `Subnet`, `Subnet6`, `LogLevel`, `DNS`, `MTU` | `tun_name`, `listen`, `subnet`, `subnet6`, `log_level`, `dns`（配列）, `mtu` |
-| `[Interface]` `KillSwitch`, `Reconnect`, `ReconnectInterval` | `kill_switch`, `reconnect`, `reconnect_interval` |
+| `[Interface]` `KillSwitch`, `Reconnect`, `ReconnectInterval`, `StatusInterval` | `kill_switch`, `reconnect`, `reconnect_interval`, `status_interval` |
 | `[Interface]` `ManageRoutes`, `NoRoutes`, `RouteViaServer` | `manage_routes`, `no_routes`, `route_via_server` |
 | `[Server]` `Address`, `ServerName`, `Insecure`, `PinnedPubkey` | `server_addr`, `tls_server_name`, `insecure`, `pinned_pubkey` |
 | `[TLS]` `Cert`, `Key`, `Cipher` / `Ciphers` | `cert_file`, `key_file`, `cipher` / `ciphers` / `tls_ciphers` |

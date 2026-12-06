@@ -47,9 +47,8 @@
 #  include <netinet/in.h>
 #  include <net/if.h>
 
-#  define STATUS_INTERVAL_SEC 30
-#  define BULK_READ_COUNT     64
-#  define TUN_BUF_SIZE        65536
+#  define BULK_READ_COUNT 64
+#  define TUN_BUF_SIZE    65536
 static void status_log_cb(evutil_socket_t fd, short what, void *arg);
 
 /* ================================================================
@@ -199,9 +198,10 @@ cb_tunnel_config_ready(const mqvpn_tunnel_info_t *info, void *user_ctx)
     mqvpn_client_set_tun_active(p->client, 1, p->tun.fd);
 
     /* Start periodic status log */
-    if (!p->ev_status) p->ev_status = evtimer_new(p->eb, status_log_cb, p);
+    if (p->status_interval_sec > 0 && !p->ev_status)
+        p->ev_status = evtimer_new(p->eb, status_log_cb, p);
     if (p->ev_status) {
-        struct timeval tv = {.tv_sec = STATUS_INTERVAL_SEC};
+        struct timeval tv = {.tv_sec = p->status_interval_sec};
         event_add(p->ev_status, &tv);
     }
 
@@ -260,12 +260,8 @@ cb_state_changed(mqvpn_client_state_t old_state, mqvpn_client_state_t new_state,
                  void *user_ctx)
 {
     platform_ctx_t *p = (platform_ctx_t *)user_ctx;
-    static const char *names[] = {"IDLE",         "CONNECTING",  "AUTHENTICATING",
-                                  "TUNNEL_READY", "ESTABLISHED", "RECONNECTING",
-                                  "CLOSED"};
-    const char *os = (old_state < 7) ? names[old_state] : "?";
-    const char *ns = (new_state < 7) ? names[new_state] : "?";
-    LOG_INF("state: %s → %s", os, ns);
+    LOG_INF("state: %s → %s", mqvpn_client_state_string(old_state),
+            mqvpn_client_state_string(new_state));
 
     /* On RECONNECTING or CLOSED, tear down TUN and platform resources so
      * that stale fd events don't fire ("tun read: Bad file descriptor").
@@ -389,7 +385,7 @@ status_log_cb(evutil_socket_t fd, short what, void *arg)
 
     /* Re-arm timer */
     if (p->ev_status) {
-        struct timeval tv = {.tv_sec = STATUS_INTERVAL_SEC};
+        struct timeval tv = {.tv_sec = p->status_interval_sec};
         event_add(p->ev_status, &tv);
     }
 }
@@ -576,6 +572,7 @@ darwin_platform_run_client(const mqvpn_client_cfg_t *cfg)
     ctx.killswitch_enabled = cfg->kill_switch;
     ctx.manage_routes = cfg->manage_routes;
     ctx.pmtud = cfg->pmtud;
+    ctx.status_interval_sec = cfg->status_interval;
 
     /* Pre-set TUN name (save to tun_name_cfg too — survives TUN destroy/recreate) */
     if (cfg->tun_name) {

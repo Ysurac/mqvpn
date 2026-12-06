@@ -47,8 +47,14 @@
 #include <xquic/xqc_http3.h>
 
 #include "addr_pool.h"
+
+/* get_status sizes its client arrays by MQVPN_MAX_USERS: it must cover every
+ * session the pool can hold (offsets 2..MQVPN_ADDR_POOL_MAX). */
+_Static_assert(MQVPN_MAX_USERS >= MQVPN_ADDR_POOL_MAX - 1,
+               "MQVPN_MAX_USERS must cover every pool address (addr_pool.h)");
 #include "auth.h"
 #include "dgram_frame.h"
+#include "json_util.h" /* mqvpn_user_name_ok */
 #include "flow_sched.h"
 #include "mqvpn_path_label.h"
 #include "icmp.h"
@@ -172,6 +178,7 @@ struct svr_conn_s {
     size_t dgram_mss;
     uint64_t dgram_lost_cnt;
     uint64_t dgram_acked_cnt;
+    uint64_t dgram_dropped_cnt; /* refused by xquic (-XQC_EAGAIN) */
 
     /* Wall-clock time the CONNECT-IP request was accepted (control API) */
     uint64_t connected_at_us;
@@ -341,6 +348,8 @@ struct mqvpn_server_s {
      * so one slow or stalled client never stalls the others' downlink, and
      * a blocked session's release (close, re-establishment) unblocks it. */
     int n_dgram_blocked;
+    /* TUN packets dropped because xquic returned -XQC_EAGAIN for their
+     * client (all clients) */
     uint64_t tun_drop_cnt;
 
     /* Timer: next wake (from xquic set_event_timer) */
@@ -503,6 +512,7 @@ static void server_log(mqvpn_server_t *s, mqvpn_log_level_t level, const char *f
 #endif
 
 #include "mqvpn_conn_settings.h"
+#include "mqvpn_engine_keys.h"
 
 static void
 server_log(mqvpn_server_t *s, mqvpn_log_level_t level, const char *fmt, ...)
@@ -1217,8 +1227,11 @@ cb_h3_conn_close(xqc_h3_conn_t *h3_conn, const xqc_cid_t *cid, void *conn_user_d
 
     mqvpn_server_t *s = conn->server;
     svr_log_conn_stats(s, "server conn stats", conn->username, cid ? cid : &conn->cid);
-    LOG_I(s, "server dgram summary: acked=%" PRIu64 " lost=%" PRIu64 " (user=%s)",
-          conn->dgram_acked_cnt, conn->dgram_lost_cnt, conn->username);
+    LOG_I(s,
+          "server dgram summary: acked=%" PRIu64 " lost=%" PRIu64 " dropped=%" PRIu64
+          " (user=%s)",
+          conn->dgram_acked_cnt, conn->dgram_lost_cnt, conn->dgram_dropped_cnt,
+          conn->username);
 
     svr_session_release(s, conn);
 
@@ -2022,9 +2035,7 @@ svr_format_peer_addr(const svr_conn_t *conn, char *buf, size_t buflen)
 static int
 svr_x_user_name_acceptable(const mqvpn_server_t *s, const char *name)
 {
-    for (const char *p = name; *p; p++) {
-        if (*p == '"' || *p == '\\' || (unsigned char)*p < 0x20) return 0;
-    }
+    if (!mqvpn_user_name_ok(name, sizeof(((svr_conn_t *)0)->username))) return 0;
     for (int i = 0; i < s->config.n_users; i++) {
         if (strcmp(s->config.user_names[i], name) == 0) return 0;
     }
@@ -3149,7 +3160,7 @@ mqvpn_server_new(const mqvpn_config_t *cfg, const mqvpn_server_callbacks_t *cbs,
     memcpy(&s->cbs, cbs, cbs_size);
     s->user_ctx = user_ctx; // lgtm[cpp/stack-address-escape]
     s->log_level = cfg->log_level;
-    s->max_clients = cfg->max_clients > 0 ? cfg->max_clients : 64;
+    s->max_clients = cfg->max_clients > 0 ? cfg->max_clients : 253;
     s->max_sessions_per_user =
         cfg->max_sessions_per_user > 0 ? cfg->max_sessions_per_user : 0;
     mqvpn_ptb_bucket_init(&s->ptb_bucket);
@@ -3313,23 +3324,13 @@ mqvpn_server_new(const mqvpn_config_t *cfg, const mqvpn_server_callbacks_t *cbs,
         .path_removed_notify = cb_path_removed,
     };
 
-    /* xquic INFO emits per-packet logs (effectively DEBUG-grade noise that
-     * also tanks throughput on slow consoles like Windows PowerShell). Map
-     * mqvpn INFO -> xquic WARN so --log-level info shows mqvpn state without
-     * the per-packet flood; users who want xquic detail use --log-level debug.
-     * Mirrors the client-side mapping in mqvpn_client.c. */
-    int xqc_log_level;
-    switch (cfg->log_level) {
-    case MQVPN_LOG_DEBUG: xqc_log_level = XQC_LOG_DEBUG; break;
-    case MQVPN_LOG_INFO: xqc_log_level = XQC_LOG_WARN; break;
-    case MQVPN_LOG_WARN: xqc_log_level = XQC_LOG_WARN; break;
-    case MQVPN_LOG_ERROR: xqc_log_level = XQC_LOG_ERROR; break;
-    default: xqc_log_level = XQC_LOG_WARN; break;
-    }
-
     xqc_config_t xconfig;
     if (xqc_engine_get_default_config(&xconfig, XQC_ENGINE_SERVER) < 0) goto cleanup;
-    xconfig.cfg_log_level = (xqc_log_level_t)xqc_log_level;
+    xconfig.cfg_log_level = mqvpn_xqc_log_level(cfg->log_level);
+    if (mqvpn_engine_keys_set_server(&xconfig, cfg->tls_key) != 0) {
+        LOG_E(s, "cannot make the engine keys from the TLS key file '%s'", cfg->tls_key);
+        goto cleanup;
+    }
 
 #if defined(__linux__)
     /* `cfg` is mqvpn_server_new's own parameter, holding the same udp_gso
@@ -3383,6 +3384,8 @@ mqvpn_server_new(const mqvpn_config_t *cfg, const mqvpn_server_callbacks_t *cbs,
         /* set by the batched-send registration a few lines above; 0 on
          * non-Linux, where that block is compiled out entirely */
         .defer_send_flush = (s->tx_batch != 0),
+        .disable_bbr2_fast_convergence = (s->config.bbr2_fast_convergence == 0),
+        .disable_bbr2_rttvar_compensation = (s->config.bbr2_rttvar_compensation == 0),
     };
     mqvpn_build_conn_settings(&cs_input, &conn_settings);
 
@@ -3428,6 +3431,16 @@ mqvpn_server_new(const mqvpn_config_t *cfg, const mqvpn_server_callbacks_t *cbs,
 #else
         LOG_W(s, "FEC enabled in config but unavailable in this xquic build");
 #endif
+    }
+    /* Read back from the built settings, so this is the flag set xquic is
+     * handed (xqc_server_set_conn_settings copies cc_params whole). The
+     * "bbr2 flags: " line is byte-identical on both endpoints. */
+    if (conn_settings.cong_ctrl_callback.xqc_cong_ctl_init ==
+        xqc_bbr2_cb.xqc_cong_ctl_init) {
+        uint32_t f = conn_settings.cc_params.cc_optimization_flags;
+        LOG_I(s, "bbr2 flags: fast_convergence=%s rttvar_compensation=%s",
+              (f & XQC_BBR2_FLAG_FAST_CONVERGENCE) ? "on" : "off",
+              (f & XQC_BBR2_FLAG_RTTVAR_COMPENSATION) ? "on" : "off");
     }
     xqc_server_set_conn_settings(s->engine, &conn_settings);
 
@@ -3908,10 +3921,17 @@ mqvpn_server_on_tun_packet(mqvpn_server_t *s, const uint8_t *pkt, size_t len)
     if (frame_buf != stack_buf) free(frame_buf);
 
     if (xret == -XQC_EAGAIN) {
-        /* This packet is dropped either way (the platform does not retry
-         * it). Block only this session; pause TUN reading only once every
-         * session is blocked, so other clients keep receiving. */
+        /* xquic cannot take this client's datagram now (its send queue is
+         * full, or 1-RTT is not ready yet): drop it, as the client does (the
+         * platform does not retry it). Block only this session; pause TUN
+         * reading only once every session is blocked, so other clients keep
+         * receiving. */
+        target->dgram_dropped_cnt++;
         s->tun_drop_cnt++;
+        if ((target->dgram_dropped_cnt % 1024) == 1) {
+            LOG_I(s, "datagram dropped on EAGAIN: dropped=%" PRIu64 " (user=%s)",
+                  target->dgram_dropped_cnt, target->username);
+        }
         svr_conn_set_dgram_blocked(s, target, 1);
         if (svr_tun_paused(s)) {
             LOG_D(s, "TUN read paused (QUIC backpressure) (user=%s)", target->username);
@@ -4210,13 +4230,8 @@ mqvpn_server_add_user(mqvpn_server_t *s, const char *username, const char *key)
 {
     if (!s || !username || !key || username[0] == '\0' || key[0] == '\0')
         return MQVPN_ERR_INVALID_ARG;
-    if (strlen(username) >= sizeof(s->config.user_names[0])) return MQVPN_ERR_INVALID_ARG;
-
-    /* Reject characters that would break JSON serialization in control API */
-    for (const char *p = username; *p; p++) {
-        if (*p == '"' || *p == '\\' || (unsigned char)*p < 0x20)
-            return MQVPN_ERR_INVALID_ARG;
-    }
+    if (!mqvpn_user_name_ok(username, sizeof(s->config.user_names[0])))
+        return MQVPN_ERR_INVALID_ARG;
 
     for (int i = 0; i < s->config.n_users; i++) {
         if (strcmp(s->config.user_names[i], username) == 0) {
@@ -4437,6 +4452,31 @@ mqvpn_server_set_path_dscp_mask_by_iface(mqvpn_server_t *s, const char *user,
     return MQVPN_ERR_INVALID_ARG; /* user not found / not connected */
 }
 
+/* Pool offset of `ip` (dotted IPv4 inside the client pool, .1 included), or
+ * -1. Shared by set_user_fixed_ip and fixed_ip_available. */
+static int
+svr_fixed_ip_offset(const mqvpn_server_t *s, const char *ip, uint32_t *off)
+{
+    struct in_addr a;
+    if (inet_pton(AF_INET, ip, &a) != 1) return -1;
+    uint32_t base_h = ntohl(s->pool.base.s_addr);
+    uint32_t addr_h = ntohl(a.s_addr);
+    if (addr_h <= base_h || addr_h - base_h > s->pool.pool_size) return -1;
+    *off = addr_h - base_h;
+    return 0;
+}
+
+int
+mqvpn_server_fixed_ip_available(const mqvpn_server_t *s, const char *ip)
+{
+    uint32_t off;
+    if (!s || !ip || svr_fixed_ip_offset(s, ip, &off) < 0 || off == 1)
+        return MQVPN_ERR_INVALID_ARG;
+    if (s->n_pinned_ips >= MQVPN_MAX_USERS) return MQVPN_ERR_MAX_CLIENTS;
+    if (s->pool.used[off]) return MQVPN_ERR_POOL_FULL;
+    return MQVPN_OK;
+}
+
 int
 mqvpn_server_set_user_fixed_ip(mqvpn_server_t *s, const char *username, const char *ip)
 {
@@ -4473,15 +4513,8 @@ mqvpn_server_set_user_fixed_ip(mqvpn_server_t *s, const char *username, const ch
         return MQVPN_OK;
     }
 
-    /* Parse new IP */
-    struct in_addr new_ip;
-    if (inet_pton(AF_INET, ip, &new_ip) != 1) return MQVPN_ERR_INVALID_ARG;
-
-    uint32_t base_h = ntohl(s->pool.base.s_addr);
-    uint32_t addr_h = ntohl(new_ip.s_addr);
-    if (addr_h <= base_h || addr_h - base_h > s->pool.pool_size)
-        return MQVPN_ERR_INVALID_ARG;
-    uint32_t new_offset = addr_h - base_h;
+    uint32_t new_offset;
+    if (svr_fixed_ip_offset(s, ip, &new_offset) < 0) return MQVPN_ERR_INVALID_ARG;
     if (new_offset == 1) {
         LOG_W(s, "fixed IP %s for user '%s' is the server's own address, rejected", ip,
               username);
@@ -4529,8 +4562,9 @@ mqvpn_server_set_user_fixed_ip(mqvpn_server_t *s, const char *username, const ch
  * every path not yet CLOSED, and closed ones while room is left. xquic
  * lists every path that reached ACTIVE, closed ones included, until the
  * connection ends, and each network that comes back takes a new path ID, so
- * on a long-lived connection the first MQVPN_MAX_PATHS entries can all be
- * closed paths while the paths that carry the traffic come after them.
+ * a long-lived connection can list more than MQVPN_MAX_PATHS closed paths.
+ * xquic puts the paths not yet CLOSED first; counting them first keeps them
+ * all whatever the order.
  * Writes up to MQVPN_MAX_PATHS indices to idx and returns how many. */
 static int
 svr_status_paths(const xqc_conn_stats_t *st, uint32_t idx[MQVPN_MAX_PATHS])

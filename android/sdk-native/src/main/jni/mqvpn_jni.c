@@ -50,6 +50,31 @@
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, LOG_TAG, __VA_ARGS__)
 
+/* C values the Kotlin side writes as plain numbers. If one fails, change the
+ * named Kotlin file in the same commit. */
+_Static_assert(MQVPN_STATE_CONNECTING == 1 && MQVPN_STATE_AUTHENTICATING == 2 &&
+                   MQVPN_STATE_RECONNECTING == 5 && MQVPN_STATE_CLOSED == 6,
+               "client states: MqvpnTunnel.kt, MqvpnVpnService.kt");
+_Static_assert(MQVPN_ERR_ENGINE == -3 && MQVPN_ERR_TLS == -4 && MQVPN_ERR_AUTH == -5 &&
+                   MQVPN_ERR_PROTOCOL == -6 && MQVPN_ERR_CLOSED == -10 &&
+                   MQVPN_ERR_ABI_MISMATCH == -11 && MQVPN_ERR_TIMEOUT == -12 &&
+                   MQVPN_ERR_INVALID_STATE == -13,
+               "error codes: MqvpnError.kt, MqvpnTunnel.kt, MqvpnVpnService.kt");
+_Static_assert(MQVPN_PATH_PENDING == 0 && MQVPN_PATH_ACTIVE == 1 &&
+                   MQVPN_PATH_DEGRADED == 2 && MQVPN_PATH_STANDBY == 3 &&
+                   MQVPN_PATH_CLOSED == 4,
+               "path status: app EventLog.kt, Derive.kt");
+_Static_assert(MQVPN_SCHED_MINRTT == 0 && MQVPN_SCHED_WLB == 1 &&
+                   MQVPN_SCHED_BACKUP_FEC == 3 && MQVPN_SCHED_WLB_UDP_PIN == 5,
+               "MqvpnConfig.Scheduler");
+_Static_assert(MQVPN_CC_BBR2 == 0 && MQVPN_CC_BBR == 1 && MQVPN_CC_CUBIC == 2,
+               "MqvpnConfig.CongestionControl");
+_Static_assert(MQVPN_LOG_DEBUG == 0 && MQVPN_LOG_INFO == 1 && MQVPN_LOG_WARN == 2 &&
+                   MQVPN_LOG_ERROR == 3,
+               "MqvpnConfig.LogLevel");
+_Static_assert(MQVPN_RPROF_CELLULAR_BOND == 3 && MQVPN_RPROF_FIBER_LTE == 4,
+               "MqvpnConfig.ReorderProfile");
+
 /* Android transport policy. Pushed to BOTH the core (mqvpn_config_set_udp_gso
  * in clientNew) and the bind (reactorAddPath), the way the Linux platform
  * pushes its parsed UdpGso to both, so core batching and bind GSO can never
@@ -792,6 +817,8 @@ JNI_FN(configSetKillswitchHint)(JNIEnv *env, jobject thiz, jlong cfg, jboolean e
 }
 
 /* configSetPathMtu(cfg, mtu) → int */
+_Static_assert(MQVPN_MTU_MIN == 1280 && MQVPN_MTU_MAX == 9000,
+               "MqvpnTunnel.kt checks pathMtu against 1280..9000");
 JNIEXPORT jint JNICALL
 JNI_FN(configSetPathMtu)(JNIEnv *env, jobject thiz, jlong cfg, jint mtu)
 {
@@ -1327,13 +1354,12 @@ JNIEXPORT jobjectArray JNICALL
 JNI_FN(getPaths)(JNIEnv *env, jobject thiz, jlong client)
 {
     (void)thiz;
-    enum { MAX_PATHS = 8 };
-    mqvpn_path_info_t paths[MAX_PATHS];
+    mqvpn_path_info_t paths[MQVPN_MAX_PATHS];
     paths[0].struct_size = sizeof(paths[0]); /* array stride */
     int n_paths = 0;
 
     int rc = mqvpn_client_get_paths((const mqvpn_client_t *)(intptr_t)client, paths,
-                                    MAX_PATHS, &n_paths);
+                                    MQVPN_MAX_PATHS, &n_paths);
     if (rc != MQVPN_OK || n_paths <= 0) return NULL;
 
     /* Classes and boxing methods: looked up once per call. */
@@ -1413,7 +1439,8 @@ JNI_FN(getInterest)(JNIEnv *env, jobject thiz, jlong client)
 /*
  * getReorderStats(client) → LongArray:
  * [deliveredCount, gapCount, gapFilledCount, gapTimeoutCount,
- *  ackDemoteCount, p50Ms, p99Ms]
+ *  ackDemoteCount, p50Ms, p99Ms,
+ *  residence_bucket[0..11]]   (19 entries; buckets at indices 7-18)
  */
 JNIEXPORT jlongArray JNICALL
 JNI_FN(getReorderStats)(JNIEnv *env, jobject thiz, jlong client)
@@ -1427,14 +1454,18 @@ JNI_FN(getReorderStats)(JNIEnv *env, jobject thiz, jlong client)
     double p50 = mqvpn_reorder_latency_buffered_percentile(&st, 0.50);
     double p99 = mqvpn_reorder_latency_buffered_percentile(&st, 0.99);
 
-    jlong values[7] = {
+    jlong values[19] = {
         (jlong)st.delivered_count,  (jlong)st.gap_count,
         (jlong)st.gap_filled_count, (jlong)st.gap_timeout_count,
         (jlong)st.ack_demote_count, (jlong)(p50 + 0.5),
         (jlong)(p99 + 0.5),
     };
-    jlongArray arr = (*env)->NewLongArray(env, 7);
-    if (arr) (*env)->SetLongArrayRegion(env, arr, 0, 7, values);
+    _Static_assert(MQVPN_REORDER_LAT_BUCKETS == 12,
+                   "bucket count changed: update this array and the Kotlin decoder");
+    for (int i = 0; i < 12; i++)
+        values[7 + i] = (jlong)st.residence_bucket[i];
+    jlongArray arr = (*env)->NewLongArray(env, 19);
+    if (arr) (*env)->SetLongArrayRegion(env, arr, 0, 19, values);
     return arr;
 }
 

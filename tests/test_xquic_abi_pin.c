@@ -20,12 +20,6 @@
  * future xquic merge renumbers the enum, this file fails to compile and the
  * mirror must be updated in lockstep.
  *
- * app_path_status is deliberately NOT pinned here: mqvpn only relays those
- * classes to xquic through the named xqc_conn_mark_path_* calls (see
- * client_notify_xqc_path_state) and xqc_conn_create_path's documented
- * path_status argument (1 = standby), never by enum value, so there is no
- * ABI value dependency to guard.
- *
  * There is no runtime behaviour here — the _Static_asserts are the test.
  */
 
@@ -49,9 +43,15 @@ PIN_PATH_STATE(MQVPN_XQC_PATH_STATE_CLOSED, XQC_PATH_STATE_CLOSED);
  * libmqvpn.h). This assert turns the comment into enforcement: a bump
  * cannot compile without touching this pin, forcing the SemVer/layout
  * conversation the comment asks for. */
+#if defined(__linux__) && defined(__x86_64__) && !defined(__ANDROID__)
+_Static_assert(MQVPN_MAX_PATHS == 16,
+               "MQVPN_MAX_PATHS is ABI-frozen (embedded in mqvpn_client_info_t "
+               "layout) — see libmqvpn.h before changing this pin");
+#else
 _Static_assert(MQVPN_MAX_PATHS == 8,
                "MQVPN_MAX_PATHS is ABI-frozen (embedded in mqvpn_client_info_t "
                "layout) — see libmqvpn.h before changing this pin");
+#endif
 
 int
 main(void)

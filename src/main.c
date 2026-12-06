@@ -32,6 +32,11 @@
 #include <string.h>
 #include <getopt.h>
 
+_Static_assert(sizeof(((mqvpn_server_cfg_t *)0)->user_names) /
+                       sizeof(((mqvpn_server_cfg_t *)0)->user_names[0]) ==
+                   MQVPN_MAX_USERS,
+               "vpn_server.h user arrays must match MQVPN_MAX_USERS (libmqvpn.h)");
+
 #ifndef MQVPN_GIT_COMMIT
 #  define MQVPN_GIT_COMMIT "unknown"
 #endif
@@ -116,7 +121,7 @@ usage(const char *prog)
         "                            (default: 0 = 1400-byte packets)\n"
         "  --pmtud                   Discover the path MTU (both ends, default off);\n"
         "                            --path-mtu is the cap\n"
-        "  --max-clients N           Max concurrent clients (server mode, default 64)\n"
+        "  --max-clients N           Max concurrent clients (server mode, default 253)\n"
         "  --no-sync-path-labels     Don't sync per-path weight/dscp_mask between\n"
         "                            client and server; configure them independently.\n"
         "                            Server: don't auto-adopt the client's own value\n"
@@ -173,8 +178,9 @@ parse_mtu_arg(const char *opt, const char *str, int *out)
     errno = 0;
     long lv = strtol(str, &end, 10);
     if (end == str || !end || *end != '\0' || errno == ERANGE ||
-        (lv != 0 && (lv < 1280 || lv > 9000))) {
-        fprintf(stderr, "error: %s must be 0 or 1280..9000\n", opt);
+        (lv != 0 && (lv < MQVPN_MTU_MIN || lv > MQVPN_MTU_MAX))) {
+        fprintf(stderr, "error: %s must be 0 or %d..%d\n", opt, MQVPN_MTU_MIN,
+                MQVPN_MTU_MAX);
         return -1;
     }
     *out = (int)lv;
@@ -390,7 +396,8 @@ main(int argc, char *argv[])
             /* Reject leading '-' explicitly: strtoull silently wraps "-1" to
              * UINT64_MAX rather than failing. */
             if (optarg[0] == '-' || optarg[0] == '\0') {
-                fprintf(stderr, "error: --init-max-path-id must be 0..4294967295\n");
+                fprintf(stderr, "error: --init-max-path-id must be 0..%llu\n",
+                        (unsigned long long)MQVPN_INIT_MAX_PATH_ID_MAX);
                 return 1;
             }
             char *end = NULL;
@@ -398,7 +405,8 @@ main(int argc, char *argv[])
             unsigned long long v = strtoull(optarg, &end, 10);
             if (!end || *end != '\0' || errno == ERANGE ||
                 v > MQVPN_INIT_MAX_PATH_ID_MAX) {
-                fprintf(stderr, "error: --init-max-path-id must be 0..4294967295\n");
+                fprintf(stderr, "error: --init-max-path-id must be 0..%llu\n",
+                        (unsigned long long)MQVPN_INIT_MAX_PATH_ID_MAX);
                 return 1;
             }
             init_max_path_id = (uint64_t)v;
@@ -416,7 +424,7 @@ main(int argc, char *argv[])
             break;
         case 0x10f: cli_pmtud = 1; break;
         case 'M':
-            /* 0 keeps its historical meaning: the library default (64). */
+            /* 0 keeps its historical meaning: the library default (253). */
             if (parse_cli_int(optarg, 0, INT_MAX, &max_clients) < 0) {
                 fprintf(stderr, "error: --max-clients must be a non-negative integer\n");
                 return 1;
@@ -797,6 +805,7 @@ main(int argc, char *argv[])
             .n_dns = n_dns,
             .reconnect = eff_reconnect,
             .reconnect_interval = file_cfg.reconnect_interval,
+            .status_interval = file_cfg.status_interval,
             .kill_switch = kill_switch >= 0 ? kill_switch : file_cfg.kill_switch,
             .route_via_server =
                 route_via_server >= 0 ? route_via_server : file_cfg.route_via_server,
@@ -806,6 +815,8 @@ main(int argc, char *argv[])
             .control_port = eff_control_port,
             .control_addr = eff_control_addr,
             .init_max_path_id = eff_init_max_path_id,
+            .bbr2_fast_convergence = file_cfg.bbr2_fast_convergence,
+            .bbr2_rttvar_compensation = file_cfg.bbr2_rttvar_compensation,
             .tun_mtu = eff_tun_mtu,
             .path_mtu = eff_path_mtu,
             .pmtud = eff_pmtud,
@@ -896,6 +907,8 @@ main(int argc, char *argv[])
             .control_addr = eff_control_addr,
             .control_port = eff_control_port,
             .init_max_path_id = eff_init_max_path_id,
+            .bbr2_fast_convergence = file_cfg.bbr2_fast_convergence,
+            .bbr2_rttvar_compensation = file_cfg.bbr2_rttvar_compensation,
             .tun_mtu = eff_tun_mtu,
             .path_mtu = eff_path_mtu,
             .pmtud = eff_pmtud,

@@ -5,7 +5,7 @@
  * libmqvpn — Multipath QUIC VPN library
  *
  * Public API header (single file).
- * Version: 0.18.0 (callback ABI version 3)
+ * Version: 0.19.2 (callback ABI version 3)
  *
  * Thread safety: All functions must be called from a single thread
  * (the "tick thread"). Debug builds assert this (ASSERT_TICK_THREAD inside the library).
@@ -38,8 +38,8 @@ extern "C" {
 /* ─── Version ─── */
 
 #define MQVPN_VERSION_MAJOR 0
-#define MQVPN_VERSION_MINOR 18
-#define MQVPN_VERSION_PATCH 0
+#define MQVPN_VERSION_MINOR 19
+#define MQVPN_VERSION_PATCH 2
 
 /* ─── ABI ─── */
 
@@ -47,19 +47,29 @@ extern "C" {
 
 /* ─── Capacity constants ─── */
 
-#define MQVPN_MAX_USERS 64
-/* ABI-FROZEN — do not bump. MQVPN_MAX_PATHS is baked into the layout of
- * public structs (mqvpn_client_info_t embeds paths[MQVPN_MAX_PATHS] by
- * value), and the library fills that array bounded by ITS OWN compiled-in
- * value: a caller built against an older header linked to a newer .so
- * with a larger value would take an out-of-bounds write past its
- * caller-provided storage (stack or heap).
+/* Named users (auth table) and the per-call client arrays of the status
+ * API. 253 = every client address a /24 pool can hand out (.1 is the
+ * server's), so get_status can report every concurrent session. Not part
+ * of any public struct layout: the arrays are caller-bounded. */
+#define MQVPN_MAX_USERS 253
+/* ABI-FROZEN per platform — do not bump. MQVPN_MAX_PATHS is baked into the
+ * layout of public structs (mqvpn_client_info_t embeds
+ * paths[MQVPN_MAX_PATHS] by value), and the library fills that array
+ * bounded by ITS OWN compiled-in value: a caller built against an older
+ * header linked to a newer .so with a larger value would take an
+ * out-of-bounds write past its caller-provided storage (stack or heap).
+ * Linux x86_64 has 16: OpenMPTCProuter's x86_64 routers aggregate up to 16
+ * WANs, and their amd64 VPS has to take as many paths per client.
  * If more path headroom is ever needed, add a caller-bounded paginated
  * API instead (mqvpn_client_get_paths already takes max_paths and is the
  * model to follow). Enforced: tests/test_xquic_abi_pin.c pins this value
  * at compile time, so a bump cannot build without meeting this comment. */
-#define MQVPN_MAX_PATHS            8
-#define MQVPN_INIT_MAX_PATH_ID_MAX UINT64_C(0xffffffff)
+#if defined(__linux__) && defined(__x86_64__) && !defined(__ANDROID__)
+#  define MQVPN_MAX_PATHS 16
+#else
+#  define MQVPN_MAX_PATHS 8
+#endif
+#define MQVPN_INIT_MAX_PATH_ID_MAX UINT64_C(128)
 /* Persisted per-(user,iface) weight/dscp_mask policy entries (server-only,
  * config.h's "path_policy" JSON array) — not MQVPN_MAX_USERS*MQVPN_MAX_PATHS
  * since in practice only a handful of paths are ever pinned; see
@@ -312,6 +322,9 @@ typedef enum {
     MQVPN_STATE_CLOSED = 6,
     MQVPN_STATE__COUNT = 7,
 } mqvpn_client_state_t;
+
+/* State name as the CLI logs it ("IDLE" ... "CLOSED"); "?" for other values. */
+MQVPN_API const char *mqvpn_client_state_string(mqvpn_client_state_t state);
 
 /*
  * Path lifecycle:
@@ -796,14 +809,35 @@ MQVPN_API int mqvpn_config_set_killswitch_hint(mqvpn_config_t *cfg, int enable);
 
 /* draft-21 §4.6: set the initial Maximum Path Identifier advertised in TP.
  * 0 = use xquic default (XQC_DEFAULT_INIT_MAX_PATH_ID = 8). Valid explicit
- * values are 1..MQVPN_INIT_MAX_PATH_ID_MAX. Set lower (e.g. 2) to
+ * values are 1..MQVPN_INIT_MAX_PATH_ID_MAX (128): xquic provisions
+ * connection ID sets for every path ID up to it at handshake, at a cost
+ * that grows with the square of the value. Set lower (e.g. 2) to
  * deterministically trigger G-P16 PATHS_BLOCKED. */
 MQVPN_API int mqvpn_config_set_init_max_path_id(mqvpn_config_t *cfg, uint64_t v);
-/* TUN MTU cap: 0 = auto (MSS-derived), 1280..9000 = upper bound. */
+
+/* [Multipath] Bbr2FastConvergence. Non-zero (default) enables xquic's BBRv2
+ * fast-convergence extension: in PROBE_BW cruise and down the max-bandwidth
+ * filter also advances whenever a round's smoothed RTT exceeds the previous
+ * round's by a quarter, probing is gated on an extra RTT-check round, and
+ * the wall-clock wait between bandwidth probes is not applied. 0 gives
+ * standard BBRv2 behaviour for all three. Ignored unless the congestion
+ * controller is BBR2. */
+MQVPN_API int mqvpn_config_set_bbr2_fast_convergence(mqvpn_config_t *cfg, int on);
+
+/* [Multipath] Bbr2RttvarCompensation. Non-zero (default) enables xquic's
+ * BBRv2 extension that adds congestion-window headroom for the windowed RTT
+ * variation. 0 gives standard BBRv2 cwnd sizing. Ignored unless the
+ * congestion controller is BBR2. */
+MQVPN_API int mqvpn_config_set_bbr2_rttvar_compensation(mqvpn_config_t *cfg, int on);
+
+/* Range of the two MTU settings below; 0 is also accepted. */
+#define MQVPN_MTU_MIN 1280
+#define MQVPN_MTU_MAX 9000
+/* TUN MTU cap: 0 = auto (MSS-derived), MQVPN_MTU_MIN..MAX = upper bound. */
 MQVPN_API int mqvpn_config_set_tun_mtu(mqvpn_config_t *cfg, int mtu);
 /* Underlay path MTU the outer QUIC packets are sized for: 0 = default
- * (1400-byte packets, TUN MTU ~1382), 1280..9000 = largest IP packet the
- * path carries. Packets are capped at xquic's limit (TUN MTU 1418).
+ * (1400-byte packets, TUN MTU ~1382), MQVPN_MTU_MIN..MAX = largest IP packet
+ * the path carries. Packets are capped at xquic's limit (TUN MTU 1418).
  * IPv6 requires capacity for 1280 inner bytes, including room for reorder:
  * insufficient capacity fails server_start or notifies client tunnel_closed
  * with MQVPN_ERR_INVALID_ARG when IPv6 is assigned. */
@@ -1346,7 +1380,10 @@ MQVPN_API int mqvpn_server_egress_fd_budget(mqvpn_server_t *server);
 /* Feed data from platform into the engine. Same accepted-not-sent contract
  * as mqvpn_client_on_tun_packet: with the batched send path engaged the
  * datagram may wait for the caller's next mqvpn_server_tick() — feed, then
- * tick promptly. */
+ * tick promptly. The TUN is shared by every client, so a packet xquic cannot
+ * take for its client right now is dropped and only that client is marked
+ * blocked; it returns MQVPN_ERR_AGAIN (and get_interest reports the TUN not
+ * readable) only while every client is blocked. */
 MQVPN_API int mqvpn_server_on_tun_packet(mqvpn_server_t *server, const uint8_t *pkt,
                                          size_t len);
 

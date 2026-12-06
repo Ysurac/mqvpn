@@ -318,6 +318,9 @@ struct mqvpn_client_s {
      * mqvpn_conn_settings.h. Independent of the transport's own GSO capability:
      * a bind without GSO still batches its writes. */
     int tx_batch;
+    /* 1 once the BBR2 flag set has been logged; reconnects rebuild the same
+     * settings and need not repeat it. */
+    int bbr2_flags_logged;
 
     /* Multipath (Level 1) */
     path_entry_t paths[MQVPN_MAX_PATHS];
@@ -520,31 +523,6 @@ path_fsm_fire_path_event(mqvpn_client_t *c, const path_entry_t *p)
     if (c->cbs.path_event) c->cbs.path_event(p->handle, p->status, c->user_ctx);
 }
 
-/* G-P15 (draft-21 §3.3 ¶6): emit PATH_STATUS to peer when local lifecycle
- * moves a live path between classes. app_status is an internal relay code
- * from g_p15_xqc_app_status_for (1=standby, 2=available) that this switch
- * decodes to the named xqc_conn_mark_path_* calls — the raw value is never
- * handed to xquic, so it is NOT an xquic-ABI value dependency.
- *
- * Nothing reaches here today: no FSM event moves ACTIVE <-> STANDBY (a
- * standby path is created standby, see client_path_starts_standby), so the
- * two codes are kept for the day one does. No-op without an engine or
- * connection, or for a path that is not live. */
-MQVPN_INTERNAL
-void
-client_notify_xqc_path_state(mqvpn_client_t *c, const path_entry_t *p, int app_status)
-{
-    if (!c || !c->engine || !c->conn) return;
-    if (!p->xquic_path_live) return;
-    const xqc_cid_t *cid = &c->conn->cid;
-    uint64_t pid = p->xqc_path_id;
-    switch (app_status) {
-    case 1: xqc_conn_mark_path_standby(c->engine, cid, pid); break;
-    case 2: xqc_conn_mark_path_available(c->engine, cid, pid); break;
-    default: break;
-    }
-}
-
 #define LOG_D(c, ...) client_log(c, MQVPN_LOG_DEBUG, __VA_ARGS__)
 #define LOG_I(c, ...) client_log(c, MQVPN_LOG_INFO, __VA_ARGS__)
 #define LOG_W(c, ...) client_log(c, MQVPN_LOG_WARN, __VA_ARGS__)
@@ -682,12 +660,15 @@ find_path_by_handle(mqvpn_client_t *c, mqvpn_path_handle_t h)
  * and the iface string a MQVPN_CAPSULE_PATH_LABEL_PUSH carries). Used only by
  * the server-pushed path_label adopter below: every other lookup in this
  * file is keyed by handle or xquic path_id, which the server has no way to
- * know about — iface name is the one identifier both ends share. */
+ * know about — iface name is the one identifier both ends share. Live slots
+ * only: a dropped slot keeps its name until reused, and a desktop re-add of
+ * the same iface may sit in a later slot. */
 static path_entry_t *
 find_path_by_name(mqvpn_client_t *c, const char *name)
 {
     for (int i = 0; i < c->n_paths; i++) {
-        if (strcmp(c->paths[i].name, name) == 0) return &c->paths[i];
+        if (c->paths[i].transport_attached && strcmp(c->paths[i].name, name) == 0)
+            return &c->paths[i];
     }
     return NULL;
 }
@@ -752,23 +733,6 @@ get_path_entry_for_send(mqvpn_client_t *c, uint64_t xqc_path_id)
     return (idx >= 0) ? &c->paths[idx] : NULL;
 }
 
-/* Pick the next active path index for the next handshake attempt.
- * Skips paths that the platform has marked inactive or the library has
- * already closed. Returns the input index if no other candidate exists. */
-static int
-client_next_primary_idx(const mqvpn_client_t *c, int from_idx)
-{
-    if (c->n_paths <= 0) return 0;
-    int start = (from_idx + 1) % c->n_paths;
-    int i = start;
-    do {
-        const path_entry_t *p = &c->paths[i];
-        if (p->transport_attached && p->status != MQVPN_PATH_CLOSED) return i;
-        i = (i + 1) % c->n_paths;
-    } while (i != start);
-    return from_idx;
-}
-
 /* Test-only wrappers: expose primary-rotation internals so test_api can
  * lock in the issue #46 + OMR-backport composite fallback semantics
  * without driving xquic.  Hidden from libmqvpn.so's dynamic export
@@ -811,14 +775,6 @@ mqvpn_client_test_transport_send(mqvpn_client_t *c, mqvpn_path_handle_t h,
     if (!p || !p->transport_attached) return MQVPN_TX_FAILED;
     return path_transport_send(c, p, bufs, n, (const struct sockaddr *)&c->server_addr,
                                c->server_addrlen);
-}
-
-MQVPN_INTERNAL
-int
-mqvpn_client_test_next_primary_idx(const mqvpn_client_t *c, int from_idx)
-{
-    if (!c) return -1;
-    return client_next_primary_idx(c, from_idx);
 }
 
 MQVPN_INTERNAL
@@ -1295,11 +1251,11 @@ cb_xqc_log_write(xqc_log_level_t lvl, const void *buf, size_t size, void *user_d
 
     /* Reverse map: xquic→mqvpn for display severity. xquic enum is
      * REPORT=0, FATAL=1, ERROR=2, WARN=3, STATS=4, INFO=5, DEBUG=6.
-     * This is intentionally NOT the inverse of map_log_level_to_xquic
-     * below — the forward map shifts INFO→WARN to suppress xquic's
-     * per-packet noise at the engine level; this reverse map keeps
-     * incoming severity honest so a real xquic warning is shown as a
-     * warning, not relabelled as INFO. Don't symmetrize the two. */
+     * This is intentionally NOT the inverse of mqvpn_xqc_log_level
+     * (mqvpn_conn_settings.c) — the forward map shifts INFO→WARN to
+     * suppress xquic's per-packet noise at the engine level; this reverse
+     * map keeps incoming severity honest so a real xquic warning is shown
+     * as a warning, not relabelled as INFO. Don't symmetrize the two. */
     mqvpn_log_level_t ml;
     switch (lvl) {
     case XQC_LOG_REPORT:
@@ -1601,6 +1557,7 @@ cli_check_pinned_pubkey(cli_conn_t *conn, xqc_h3_conn_t *h3_conn)
           got[0] ? got : "(no certificate)");
     if (!conn->tunnel_notified) {
         conn->tunnel_notified = 1; /* cb_h3_conn_close then reports nothing more */
+        conn->notified_reason = MQVPN_ERR_TLS; /* no reconnect: same key every retry */
         if (c->cbs.tunnel_closed) c->cbs.tunnel_closed(MQVPN_ERR_TLS, c->user_ctx);
     }
     xqc_h3_conn_close(c->engine, &conn->cid);
@@ -1666,7 +1623,7 @@ cli_signal_connect_fail(cli_conn_t *conn, mqvpn_error_t reason, int status_for_l
     assert(!conn->tunnel_ok);          /* every caller gates on !tunnel_ok / non-200 */
     conn->tunnel_notified = 1;
     conn->notified_reason = reason;
-    /* "CONNECT-IP request failed" is an e2e marker (tests/test_e2e_wrong_psk.sh)
+    /* "CONNECT-IP request failed" is an e2e marker (scripts/ci_e2e/test_multiclient.sh)
      * and must keep printing once for the CONNECT-IP witnesses. A TLS
      * rejection never sent a request, so it stays silent here —
      * cli_report_cert_rejected already logged "TLS certificate verification
@@ -1975,12 +1932,12 @@ cli_tcp_lane_open_stream(void *client_ctx, void *flow_handle, const mqvpn_flow_k
     ssize_t ret = xqc_h3_request_send_headers(req, &headers, 0);
     if (ret < 0 && ret != -XQC_EAGAIN) {
         LOG_E(c, "connect-tcp: send headers failed (%zd)", ret);
-        xqc_h3_request_close(req); /* close notify frees stream */
-        /* abort_pending clears f->h3_request/f->stream (they point at the
-         * just-closed request) and never closes H3 itself — bind ran before
-         * send per the plan order, and we already closed the request one
-         * line up. */
-        return mqvpn_tcp_lane_abort_pending(flow_handle);
+        /* Remove the flow before closing: the close notify (it frees
+         * `stream`) may run inside the close call and must not find it.
+         * abort_pending never closes H3 itself. */
+        int aborted = mqvpn_tcp_lane_abort_pending(flow_handle);
+        xqc_h3_request_close(req);
+        return aborted;
     }
 
     LOG_D(c, "connect-tcp: stream %" PRIu64 " opened for %s", xqc_h3_stream_id(req),
@@ -2654,14 +2611,14 @@ cli_connect_ip_on_body(cli_stream_t *stream, xqc_h3_request_t *h3_request)
         info.has_server_scheduler = conn->has_peer_sched;
         info.server_scheduler = conn->has_peer_sched ? conn->peer_sched : 0;
 
-        /* Primary path is now validated by handshake — drive
-         * VALIDATING -> ACTIVE via the standard event. tick_check_all_validations
-         * may also fire VALIDATION_OK if it polls between now and the next
-         * tick boundary; path_on_validation_ok's `if (state != VALIDATING)`
-         * guard makes the second dispatch a LOG_D no-op. */
+        /* The handshake validates only the bootstrap path (xquic path id 0):
+         * drive it VALIDATING -> ACTIVE via the standard event. A replacement
+         * path in the primary slot is still being validated by xquic and
+         * waits for the validation poll after ESTABLISHED. */
         int pidx = c->primary_path_idx;
         if (c->n_paths > 0 && pidx < c->n_paths && c->paths[pidx].transport_attached &&
-            c->paths[pidx].state == PATH_LC_VALIDATING) {
+            c->paths[pidx].state == PATH_LC_VALIDATING &&
+            c->paths[pidx].xqc_path_id == 0) {
             path_entry_t *pp = &c->paths[pidx];
             path_event_ctx_t v_ctx = {
                 .validated_target = PATH_LC_ACTIVE,
@@ -3523,6 +3480,7 @@ mqvpn_check_scheduler_preconditions(mqvpn_scheduler_t scheduler, int n_paths)
 }
 
 #include "mqvpn_conn_settings.h"
+#include "mqvpn_engine_keys.h"
 
 /* ─── Start a QUIC/H3 connection ─── */
 
@@ -3580,8 +3538,20 @@ cli_start_connection(mqvpn_client_t *c)
         /* set by init_xquic_engine, which runs in mqvpn_client_new() before
          * any cli_start_connection() — connect and reconnect alike */
         .defer_send_flush = (c->tx_batch != 0),
+        .disable_bbr2_fast_convergence = (c->config.bbr2_fast_convergence == 0),
+        .disable_bbr2_rttvar_compensation = (c->config.bbr2_rttvar_compensation == 0),
     };
     mqvpn_build_conn_settings(&cs_input, &cs);
+    /* Read back from the built settings, so this is the flag set xquic is
+     * handed. The "bbr2 flags: " line is byte-identical on both endpoints. */
+    if (!c->bbr2_flags_logged &&
+        cs.cong_ctrl_callback.xqc_cong_ctl_init == xqc_bbr2_cb.xqc_cong_ctl_init) {
+        uint32_t f = cs.cc_params.cc_optimization_flags;
+        LOG_I(c, "bbr2 flags: fast_convergence=%s rttvar_compensation=%s",
+              (f & XQC_BBR2_FLAG_FAST_CONVERGENCE) ? "on" : "off",
+              (f & XQC_BBR2_FLAG_RTTVAR_COMPENSATION) ? "on" : "off");
+        c->bbr2_flags_logged = 1;
+    }
 
     /* fec_enable: mqvpn-specific knob not covered by the shared builder (a
      * configurable FEC that can run independently of the backup_fec
@@ -3753,24 +3723,6 @@ cleanup:
  *  Public API — Lifecycle
  * ================================================================ */
 
-static int
-map_log_level_to_xquic(mqvpn_log_level_t level)
-{
-    /* xqc_log_level_t: REPORT=0, FATAL=1, ERROR=2, WARN=3, STATS=4, INFO=5, DEBUG=6
-     *
-     * mqvpn INFO is intentionally mapped to xquic WARN (one tier lower).
-     * xquic INFO emits per-packet logs (effectively DEBUG-grade), which
-     * tanks throughput on slow consoles like Windows PowerShell. Shifting
-     * keeps --log-level info usable; users who want xquic detail use
-     * --log-level debug. Do not restore the 1:1 mapping. */
-    switch (level) {
-    case MQVPN_LOG_DEBUG: return XQC_LOG_DEBUG;
-    case MQVPN_LOG_INFO: return XQC_LOG_WARN;
-    case MQVPN_LOG_WARN: return XQC_LOG_WARN;
-    case MQVPN_LOG_ERROR: return XQC_LOG_ERROR;
-    default: return XQC_LOG_WARN;
-    }
-}
 
 /* Create xquic engine with transport + H3 + datagram callbacks. Returns 0 on success. */
 static int
@@ -3819,7 +3771,8 @@ init_xquic_engine(mqvpn_client_t *c)
 
     xqc_config_t xconfig;
     if (xqc_engine_get_default_config(&xconfig, XQC_ENGINE_CLIENT) < 0) goto fail;
-    xconfig.cfg_log_level = (xqc_log_level_t)map_log_level_to_xquic(cfg->log_level);
+    xconfig.cfg_log_level = mqvpn_xqc_log_level(cfg->log_level);
+    if (mqvpn_engine_keys_set_client(&xconfig) != 0) goto fail;
 
 #if defined(__linux__)
     /* tx_batch is recorded rather than re-derived: cli_start_connection()

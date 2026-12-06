@@ -17,7 +17,8 @@ This is a fork of official mqvpn with path weight support.
 
   <p>
     <a href="https://docs.mqvpn.org/">Documentation</a> |
-    <a href="https://discord.gg/5rsqnZfBqu">Discord community</a>
+    <a href="https://discord.gg/5rsqnZfBqu">Discord community</a> |
+    <a href="https://x.com/m9vpn">Official X account</a>
   </p>
 
   <p>
@@ -153,7 +154,7 @@ sudo ./build/mqvpn --mode client --server 203.0.113.1:443 \
 sudo scripts/start_server.sh --subnet 10.0.0.0/24 --subnet6 fd00:abcd::/112
 ```
 
-This downloads the latest release, installs the binary, and generates a self-signed TLS certificate, auth key, and server config at `/etc/mqvpn/server.conf`. Add `--start` to start the server and register it for automatic startup on boot:
+This downloads the latest release, installs the binary, and generates a self-signed TLS certificate, auth key, and server config at `/etc/mqvpn/server.conf`. The generated config turns on hybrid mode and the reorder buffer on the server side; each takes effect only for clients that also turn it on. It also sets `AllowClientScheduler = true`, so a client can ask for its own download scheduler. Add `--start` to start the server and register it for automatic startup on boot:
 
 ```bash
 curl -fsSL https://github.com/mp0rta/mqvpn/releases/latest/download/install.sh \
@@ -240,7 +241,8 @@ Config files support both INI and JSON. CLI arguments override config values.
 Listen = 0.0.0.0:443
 Subnet = 10.0.0.0/24
 Subnet6 = 2001:db8:1::/112
-# MTU = 1280                   # TUN MTU (1280–9000, default: auto = ~1382)
+# TUN MTU (1280–9000, default: auto = ~1382)
+# MTU = 1280
 
 [TLS]
 Cert = /etc/mqvpn/server.crt
@@ -248,13 +250,15 @@ Key = /etc/mqvpn/server.key       # TLS private key (PEM file)
 # Cipher = TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384
 
 [Auth]
-Key = mPyVpoQWcp/5gr404xvS19aRC03o0XS2mrb2tZJ1Ii4=   # PSK example (mqvpn --genkey)
+# PSK example (mqvpn --genkey)
+Key = mPyVpoQWcp/5gr404xvS19aRC03o0XS2mrb2tZJ1Ii4=
 User = alice:alice-secret
 User = bob:bob-secret
 User = carol:carol-secret:10.0.0.50   # fixed IP — always assigned this address
 
 [Multipath]
 Scheduler = wlb
+AllowClientScheduler = true
 # Scheduler = wrtt              # weighted RTT aggregation (set per-path weights via control API)
 # Scheduler = redundant         # broadcast every packet on every usable path (loss-critical, low-bitrate)
 # Scheduler = dscp               # route by inner packet's DSCP class (set per-path masks via control API)
@@ -271,7 +275,7 @@ Scheduler = wlb
 Enabled = true
 
 [Reorder]
-Enabled = on
+Enabled = true
 
 [Control]                  # or: Listen = 127.0.0.1:9090
 # Port = 9090          # enable JSON control API on this TCP port
@@ -302,6 +306,9 @@ DNS = 1.1.1.1, 8.8.8.8
 
 [Multipath]
 Scheduler = wlb
+# Override the server's scheduler with Scheduler above for this client's downloads
+# (needs AllowClientScheduler = true on the server):
+# RequestServerScheduler = true
 # Scheduler = wrtt              # weighted RTT aggregation (set per-path weights via control API)
 # Scheduler = redundant         # broadcast every packet on every usable path (loss-critical, low-bitrate)
 # Scheduler = dscp               # route by inner packet's DSCP class (set per-path masks via control API)
@@ -320,7 +327,7 @@ Path = wlan0
 # Enabled = true
 
 # [Reorder]                     # opt in for bulk inner QUIC; see the [Reorder] section
-# Enabled = on
+# Enabled = true
 
 [Control]                  # or: Listen = 127.0.0.1:9091
 # Port = 9091          # enable JSON control API on this TCP port
@@ -348,8 +355,9 @@ Server example:
         { "name": "carol", "key": "carol-secret", "fixed_ip": "10.0.0.50" },
         "bob:bob-secret"
     ],
-    "max_clients": 64,
+    "max_clients": 253,
     "scheduler": "wlb",
+    "allow_client_scheduler": true,
     "cc": "bbr2",
     "fec_enable": true,
     "fec_scheme": "reed_solomon",
@@ -361,7 +369,7 @@ Server example:
     "control_port": 9090,
     "control_addr": "127.0.0.1",
     "hybrid": { "enabled": true },
-    "reorder": { "enabled": "on" }
+    "reorder": { "enabled": true }
 }
 ```
 
@@ -616,15 +624,18 @@ it) and a no-op when either side has it off.
 
 ```ini
 [Reorder]
-Enabled = on
-MaxWaitMs = 50           # wait for a missing datagram this long (hold nominally <= 2x)
-CapPackets = 1024        # per-flow buffer cap (packets)
+Enabled = true
+# wait for a missing datagram this long (hold nominally <= 2x)
+MaxWaitMs = 50
+# per-flow buffer cap (packets)
+CapPackets = 1024
 
 # Optional: target specific inner flows with a tuned preset
 [ReorderRule]
 Proto = udp
 Port = 443
-Profile = cellular_bond  # cellular_bond (wait=50ms, cap=1024) | fiber_lte (wait=50ms, cap=2048)
+# cellular_bond (wait=50ms, cap=1024) | fiber_lte (wait=50ms, cap=2048)
+Profile = cellular_bond
 ```
 
 INI/JSON only (no CLI flag). Best on asymmetric-RTT path pairs (e.g. Wi-Fi +
@@ -642,16 +653,20 @@ or more active paths — silently inactive with only one.
 
 ```ini
 [Multipath]
-Reinjection = off                     # off (default) | deadline | idle
-ReinjectionSrttFactorPct = 110        # deadline mode: duplicate an unacked packet older than factor x min_srtt (100-1000; 110 = 1.1x)
-ReinjectionHardDeadlineMs = 500       # deadline mode: upper clamp (1-60000)
-ReinjectionDeadlineLowerBoundMs = 20  # deadline mode: lower clamp (1-60000; clamped down to the hard deadline if it would exceed it)
+# off (default) | deadline | idle
+Reinjection = off
+# deadline mode: duplicate an unacked packet older than factor x min_srtt (100-1000; 110 = 1.1x)
+ReinjectionSrttFactorPct = 110
+# deadline mode: upper clamp (1-60000)
+ReinjectionHardDeadlineMs = 500
+# deadline mode: lower clamp (1-60000; clamped down to the hard deadline if it would exceed it)
+ReinjectionDeadlineLowerBoundMs = 20
 ```
 
 - `deadline` — insurance for bonded tunnels running the [hybrid TCP lane](#hybrid-mode-tcp-lane). Most of the time it does nothing and costs nothing. When a link suddenly goes bad, data already sent on it must be recovered before in-order delivery lets anything behind it through — even data that already arrived via the healthy link — which in bad cases stalls transfers for up to a second; `deadline` resends the late data on the healthy link right away, shrinking that stall to a barely noticeable blip. Protects stream (TCP-lane) traffic only — with the hybrid lane disabled its effect is limited to control streams and a warning is logged. Protects TCP/stream traffic only — with the hybrid lane disabled its effect is limited to control streams and a warning is logged.
 - `idle` — low-cost smoothing for interactive use (SSH, browsing): whenever the tunnel has nothing else to send, it uses that spare moment to send a copy of recent still-unconfirmed data over another link, shaving off occasional hiccups. No tuning needed.
 
-The former `dgram` value was removed. To keep live UDP streams alive across a dropped link, use redundant mode, which covers client uploads (`[Multipath] Redundant = on`; see the [website guide](https://docs.mqvpn.org/guide/multipath#redundant-mode)); every link should be able to carry the stream on its own (recommended).
+The former `dgram` value was removed. To keep live UDP streams alive across a dropped link, use redundant mode, which covers client uploads (`[Multipath] Redundant = true`; see the [website guide](https://docs.mqvpn.org/guide/multipath#redundant-mode)); every link should be able to carry the stream on its own (recommended).
 
 Per-path duplicated bytes are reported as `reinject_tx_bytes` in the control
 API `get_status` response.
@@ -677,9 +692,12 @@ classifier (per packet: protocol + Tcp mode + tunnel-subnet carve-out)
 ```ini
 [Hybrid]
 Enabled = true
-Tcp = auto              # stream | raw | auto (per-flow: TCP lane once >=2 paths are active)
-TcpMaxFlows = 256        # concurrent TCP-lane flow cap (client, up to 4096) / per-session cap (server)
-EgressAllow = 10.0.5.0/24  # server: punch a hole through the default-deny egress ACL
+# stream | raw | auto (per-flow: TCP lane once >=2 paths are active)
+Tcp = auto
+# concurrent TCP-lane flow cap (client, up to 4096) / per-session cap (server)
+TcpMaxFlows = 256
+# server: punch a hole through the default-deny egress ACL
+EgressAllow = 10.0.5.0/24
 ```
 
 Disabled by default; existing users see no behavior change. See

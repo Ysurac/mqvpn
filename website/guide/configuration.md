@@ -5,7 +5,10 @@ mqvpn supports both INI and JSON config files. If the file content starts with `
 UTF-8 files with or without a BOM and Windows (CRLF) line endings are supported.
 Files containing a NUL byte are rejected. INI section and key names are
 case-insensitive. A malformed section header produces a warning; its keys are
-ignored until the next valid section header.
+ignored until the next valid section header. On/off keys take `true` or
+`false` (in INI also `yes`/`no`, `on`/`off` and `1`/`0`, any case; JSON uses
+`true`/`false` without quotes); any other value is an error and mqvpn does
+not start.
 
 ## INI Format
 
@@ -13,7 +16,7 @@ Syntax rules:
 
 - Section names and keys are case-insensitive.
 - A line whose first non-space character is `#` or `;` is a comment. A `#` or `;` that follows a space or tab also starts a comment, so `Scheduler = wlb   # default` sets `wlb`. A `#` or `;` written directly after other characters stays part of the value (`a#b` is read as `a#b`). Keys from `mqvpn --genkey` (base64) and normal paths never contain a space followed by `#` or `;`; a value that really needs one cannot be written in INI (use JSON).
-- Booleans accept `true`/`false`, `yes`/`no`, `on`/`off` and `1`/`0`, in any case. Any other value logs a warning and the key keeps its default.
+- Booleans accept `true`/`false`, `yes`/`no`, `on`/`off` and `1`/`0`, in any case. Any other value is an error and mqvpn does not start.
 - A value longer than the setting allows is ignored with a warning (it is never cut short). Unknown keys and sections log a warning with the line number.
 - If a scalar key appears twice, the last line wins. In JSON, the first occurrence of a key wins.
 - If the file holds a pre-shared key (`[Auth] Key` or `User`) and other users can read it, mqvpn logs a warning at startup. Restrict it with `chmod 600`.
@@ -39,13 +42,14 @@ User = bob:<BOB_PSK>
 
 [Multipath]
 Scheduler = wlb
+AllowClientScheduler = true
 # CC = bbr2                     # Congestion control (bbr2|bbr|cubic|new_reno|copa|unlimited|none)
 
 [Hybrid]
 Enabled = true
 
 [Reorder]
-Enabled = on
+Enabled = true
 ```
 
 When you use a CA-issued certificate, `Cert` (`cert_file` in JSON) must contain
@@ -75,6 +79,9 @@ LogLevel = info
 
 [Multipath]
 Scheduler = wlb
+# Override the server's scheduler with Scheduler above for this client's downloads
+# (needs AllowClientScheduler = true on the server):
+# RequestServerScheduler = true
 # CC = bbr2                     # Congestion control (bbr2|bbr|cubic|new_reno|copa|unlimited|none)
 Path = eth0
 Path = wlan0
@@ -83,7 +90,7 @@ Path = wlan0
 # Enabled = true
 
 # [Reorder]                     # opt in for bulk inner QUIC; see the [Reorder] section
-# Enabled = on
+# Enabled = true
 ```
 
 ## JSON Format
@@ -108,11 +115,12 @@ The file must be strict JSON (RFC 8259): no comments, no trailing commas, and ke
     { "name": "alice", "key": "<ALICE_PSK>" },
     { "name": "bob", "key": "<BOB_PSK>" }
   ],
-  "max_clients": 64,
+  "max_clients": 253,
   "scheduler": "wlb",
+  "allow_client_scheduler": true,
   "cc": "bbr2",
   "hybrid": { "enabled": true },
-  "reorder": { "enabled": "on" }
+  "reorder": { "enabled": true }
 }
 ```
 
@@ -140,9 +148,19 @@ The file must be strict JSON (RFC 8259): no comments, no trailing commas, and ke
 }
 ```
 
+The `[Interface]` and `[Multipath]` keys these examples leave out are also
+top-level keys in JSON: `mtu` (`MTU`), `path_mtu` (`PathMTU`), `pmtud`
+(`PMTUD`), `manage_routes` (`ManageRoutes`), `init_max_path_id`
+(`InitMaxPathId`), `bbr2_fast_convergence` (`Bbr2FastConvergence`),
+`bbr2_rttvar_compensation` (`Bbr2RttvarCompensation`), `reinjection`
+(`Reinjection`), `reinjection_srtt_factor_pct` (`ReinjectionSrttFactorPct`),
+`reinjection_hard_deadline_ms` (`ReinjectionHardDeadlineMs`),
+`reinjection_deadline_lower_bound_ms` (`ReinjectionDeadlineLowerBoundMs`),
+`redundant` (`Redundant`) and `redundant_ports` (`RedundantPorts`).
+
 ## Multi-User Authentication
 
-The server can authenticate multiple users, each with their own PSK. In JSON config, add a `users` array where each entry is either an object (`{"name":"alice","key":"..."}`) or a shorthand string (`"alice:key"`). In INI config, use repeatable `User = NAME:KEY` lines in the `[Auth]` section. You can also use the [Control API](#control-api) to manage users at runtime.
+The server can authenticate multiple users, each with their own PSK. In JSON config, add a `users` array where each entry is either an object (`{"name":"alice","key":"..."}`) or a shorthand string (`"alice:key"`, or `"alice:key:10.0.0.5"` with a fixed IP, as in INI). In INI config, use repeatable `User = NAME:KEY` lines in the `[Auth]` section. You can also use the [Control API](#control-api) to manage users at runtime.
 
 Config usernames can be at most 63 bytes. Longer names are rejected instead of
 shortened: INI skips the entry with a warning; JSON and `--user` return an error.
@@ -186,6 +204,7 @@ sudo mqvpn --config /etc/mqvpn/server.json
 | `KillSwitch` | Block traffic outside the VPN tunnel (client only). Active from startup until the process exits, including while disconnected or reconnecting and after the connection is given up (`Reconnect = false`). Always blocks IPv6 outside the tunnel too, even when the tunnel carries IPv4 only; DHCP and IPv6 neighbor discovery stay allowed. Also stops applications that bind to a specific network adapter from bypassing the tunnel. With the kill switch on, re-resolving a server host name during a reconnect only works if the DNS resolver is reachable while blocked; otherwise the previously resolved address is kept. | `false` |
 | `Reconnect` | Enable automatic reconnection (client only) | `true` |
 | `ReconnectInterval` | Wait in seconds before the first reconnection attempt (client only). Each further failed attempt doubles the wait, up to 60 seconds; values above 60 act as 60. The wait starts again from this value after a successful connection. | `5` |
+| `StatusInterval` | Seconds between the `[STATUS]` lines the client logs at `info` level (connection and per-path counters). `0` turns them off. | `30` |
 | `ManageRoutes` | Manage the host routing table (VPN routes and server pin route). Set to `false` (or pass `--no-manage-routes`) to handle routing yourself; the log then shows `manage_routes=off: host routing table left untouched`. Same switch as `NoRoutes = true`: routes are installed only when `ManageRoutes` is true and `NoRoutes` is false. Routing alone does not stop applications that bind their sockets to a specific adapter — see the note below. | `true` |
 | `NoRoutes` | Skip all automatic route setup and manage routes yourself (client only; CLI `--no-routes`). Equivalent to `ManageRoutes = false`. | `false` |
 | `RouteViaServer` | Route all traffic through the server's tunnel address instead of the tunnel interface: installs the catch-all routes `0.0.0.0/1` and `128.0.0.0/1` via the server's tunnel IP (client only; CLI `--route-via-server`). The host's own default route is left untouched. | `false` |
@@ -218,7 +237,7 @@ Always set `Cert` and `Key` explicitly for a server: the defaults are file names
 | `Key` | Pre-shared key (base64, generate with `mqvpn --genkey`) | Required unless `User` is set |
 | `User` | Server: per-user PSK in `NAME:KEY` or `NAME:KEY:FIXED_IP` format (repeatable). Client: `NAME:KEY` uses that name and key; a bare `NAME` sets the client username like `Username`. | — |
 | `Username` | Client only: name sent to the server to identify this client in its status output and logs; it does not affect authentication | — |
-| `MaxClients` | Maximum concurrent clients (server only) | `64` |
+| `MaxClients` | Maximum concurrent clients (server only). Never more than 253: one client address each, from a /24 or smaller subnet | `253` |
 | `MaxSessionsPerUser` | Server only: maximum concurrent tunnels per credential, so one key cannot take every `MaxClients` slot. `0` = no limit | `0` |
 
 User names are 1–63 bytes and may not contain `"`, `\` or control characters; keys are at most 255 bytes. An invalid `--user` on the command line stops startup with an error; an invalid `User` line in a file is skipped with a warning.
@@ -253,20 +272,22 @@ Enables the [Control API](#control-api), in both client and server mode. Disable
 | `FecScheme` | FEC scheme: `galois_calculation`, `packet_mask`, `reed_solomon` or `xor` | `reed_solomon` |
 | `SyncPathLabels` | Share per-path weight / DSCP mask between client and server. Client: announce its own values to the server. Server: adopt the values the client announces for its downlink. Either side set to `false` turns the sharing off | `true` |
 | `PushPathLabels` | Push a weight / DSCP mask pinned on the server down to the client, so it also governs the client's uplink. Server: send it. Client: accept it. Both sides must enable it | `false` |
-| `InitMaxPathId` | MP-QUIC draft-21 test knob: initial Maximum Path Identifier advertised in transport parameters (`1`–`4294967295`; `0` = xquic default `8`) | `0` |
-| `Reinjection` | Speculative duplication mode (`off`, `deadline`, or `idle`). `dgram` is no longer supported; a config file that sets it gets a warning and runs with `off`. Use redundant mode (`Redundant = on`) to duplicate packets. | `off` |
+| `InitMaxPathId` | Initial number of path IDs the connection may use over its lifetime (IDs 0–N; each new path, including a re-added one, uses a fresh ID; the server grants more as needed, up to 128). `1`–`128`; unset or `0` uses `8` | `0` |
+| `Bbr2FastConvergence` | With `CC = bbr2`, enables xquic's BBRv2 fast-convergence extension, which lets the bandwidth estimate drop sooner when the round-trip time rises by more than a quarter from one round trip to the next, and probes for more bandwidth every 5 to 8 round trips instead of every 2 to 3 seconds. `false` gives standard BBRv2 behaviour. Ignored for other `CC` values. | `true` |
+| `Bbr2RttvarCompensation` | With `CC = bbr2`, enables xquic's BBRv2 extension that allows more data in flight (sent but not yet acknowledged) when the round-trip time varies. `false` gives the standard BBRv2 limit on data in flight. Ignored for other `CC` values. | `true` |
+| `Reinjection` | Speculative duplication mode (`off`, `deadline`, or `idle`). `dgram` is no longer supported; a config file that sets it gets a warning and runs with `off`. Use redundant mode (`Redundant = true`) to duplicate packets. | `off` |
 | `ReinjectionSrttFactorPct` | `deadline` mode: duplicate unacked packets older than factor × min_srtt, in percent (`100`–`1000`) | `110` |
 | `ReinjectionHardDeadlineMs` | `deadline` mode: upper clamp on the duplication deadline (`1`–`60000`) | `500` |
 | `ReinjectionDeadlineLowerBoundMs` | `deadline` mode: lower clamp; values above the hard deadline are clamped down to it (`1`–`60000`) | `20` |
-| `Redundant` | Client only. When `on`, copies of outgoing UDP packets are sent over more than one path at once, which helps live streams keep going when a path drops. That traffic uses up to twice the data with two paths, three times with three. Every connection should be fast enough to carry that traffic on its own (recommended); if your connections are often slower, leave it off. See [Redundant mode](./multipath#redundant-mode). | `off` |
-| `RedundantPorts` | Client only. Comma-separated destination ports (at most 16 entries) to duplicate when `Redundant = on`; empty duplicates all UDP. With `Redundant = on`, an invalid list stops the client at startup. | empty |
+| `Redundant` | Client only. When `true`, copies of outgoing UDP packets are sent over more than one path at once, which helps live streams keep going when a path drops. That traffic uses up to twice the data with two paths, three times with three. Every connection should be fast enough to carry that traffic on its own (recommended); if your connections are often slower, leave it off. See [Redundant mode](./multipath#redundant-mode). | `false` |
+| `RedundantPorts` | Client only. Comma-separated destination ports (at most 16 entries) to duplicate when `Redundant = true`; empty duplicates all UDP. With `Redundant = true`, an invalid list stops the client at startup. | empty |
 
 A server of this version tells each connected client which scheduler it uses for that client, even when `AllowClientScheduler` is `false`. A client that sets `RequestServerScheduler` logs `server scheduler: <name> (requested <name>)` after it connects.
 
 See [Multipath](./multipath) for scheduler details and
 [Reinjection](./multipath#reinjection-speculative-duplication) for per-mode guidance.
 
-Older configs may use `ReinjectionControl = true` with `ReinjectionMode` (alias `ReinjCtl`, values `default`, `deadline` or `dgram`). These are still read, but only when `Reinjection` is left at `off`; `default` maps to `idle`. New configs should use `Reinjection`.
+Older configs may set `ReinjectionControl` (JSON `reinjection_control`) to true, with `ReinjectionMode` (JSON `reinjection_mode`; alias `ReinjCtl`, JSON `reinj_ctl`; values `default`, `deadline` or `dgram`). These are still read, but only when `Reinjection` is left at `off`; `default` maps to `idle`. New configs should use `Reinjection`.
 
 > `backup_fec` is experimental and requires both peers to run mqvpn ≥ 0.4.0
 > with FEC build enabled (`-DXQC_ENABLE_FEC=ON -DXQC_ENABLE_XOR=ON`).
@@ -276,13 +297,13 @@ Older configs may use `ReinjectionControl = true` with `ReinjectionMode` (alias 
 
 ### `[Reorder]`
 
-A flow-aware reorder buffer for inner UDP traffic. It targets a single inner connection (e.g. inner QUIC) that is itself spread across multiple paths by mqvpn's multipath aggregation: by holding briefly out-of-order datagrams and delivering them in order, it reduces the reordering the inner endpoint sees. Disabled by default (`Enabled = off`); when off the section has no effect and packets are forwarded unchanged. It only takes effect when both the server and the client set `Enabled = on`; the client log then shows `peer advertised mqvpn-reorder`.
+A flow-aware reorder buffer for inner UDP traffic. It targets a single inner connection (e.g. inner QUIC) that is itself spread across multiple paths by mqvpn's multipath aggregation: by holding briefly out-of-order datagrams and delivering them in order, it reduces the reordering the inner endpoint sees. Disabled by default (`Enabled = false`); when off the section has no effect and packets are forwarded unchanged. It only takes effect when both the server and the client set `Enabled = true`; the client log then shows `peer advertised mqvpn-reorder`.
 
 > **Scope:** the reorder buffer applies to **inner UDP flows only. Inner TCP is not handled by the reorder buffer.** For inner TCP, enable hybrid mode ([`[Hybrid]`](#hybrid) below) instead — the QUIC stream layer restores ordering.
 
 | Key | Description | Default |
 |-----|-------------|---------|
-| `Enabled` | Master switch (`on` / `off`) | `off` |
+| `Enabled` | Master switch (`true` / `false`) | `false` |
 | `MaxWaitMs` | How long to hold a gap before skipping the missing datagram (ms) | `30` |
 | `CapPackets` | Max buffered datagrams per flow (power of two, at most `65536`) | `1024` |
 | `MaxBytesPerFlow` | Max buffered bytes per flow | `1572864` |
@@ -302,7 +323,7 @@ Reorder is a throughput-vs-latency trade-off — it helps bulk transfers but del
 
 ```ini
 [Reorder]
-Enabled = on
+Enabled = true
 
 [ReorderRule]          # bulk inner QUIC: reorder on
 Proto = udp
@@ -320,7 +341,7 @@ The same works in JSON. The `reorder` object uses snake_case keys mapping 1:1 to
 ```json
 {
   "reorder": {
-    "enabled": "on",
+    "enabled": true,
     "max_wait_ms": 30,
     "cap_packets": 1024,
     "max_bytes_per_flow": 1572864,
@@ -446,7 +467,7 @@ JSON configs are flat (except the `reorder`, `hybrid` and `advanced` objects abo
 | INI | JSON |
 |-----|------|
 | `[Interface]` `TunName`, `Listen`, `Subnet`, `Subnet6`, `LogLevel`, `DNS`, `MTU` | `tun_name`, `listen`, `subnet`, `subnet6`, `log_level`, `dns` (array), `mtu` |
-| `[Interface]` `KillSwitch`, `Reconnect`, `ReconnectInterval` | `kill_switch`, `reconnect`, `reconnect_interval` |
+| `[Interface]` `KillSwitch`, `Reconnect`, `ReconnectInterval`, `StatusInterval` | `kill_switch`, `reconnect`, `reconnect_interval`, `status_interval` |
 | `[Interface]` `ManageRoutes`, `NoRoutes`, `RouteViaServer` | `manage_routes`, `no_routes`, `route_via_server` |
 | `[Server]` `Address`, `ServerName`, `Insecure`, `PinnedPubkey` | `server_addr`, `tls_server_name`, `insecure`, `pinned_pubkey` |
 | `[TLS]` `Cert`, `Key`, `Cipher` / `Ciphers` | `cert_file`, `key_file`, `cipher` / `ciphers` / `tls_ciphers` |
