@@ -69,18 +69,18 @@ typedef struct mqvpn_client_cfg_s {
     uint64_t recv_rate_limit;     /* [Advanced] RecvRateLimit, bytes/sec; 0 = off */
     int udp_gso;                  /* [Advanced] UdpGso; default 1 */
     int udp_gro;                  /* [Advanced] UdpGro; default 1 */
-    int sync_path_labels;         /* [Multipath] SyncPathLabels; default 1 — announce this
-                                   * client's own weight/dscp_mask (mqvpn_path_label.h) to
-                                   * the server; 0 = never announce (client/server
-                                   * weight/dscp_mask configured independently) */
-    int push_path_labels;         /* [Multipath] PushPathLabels; default 0 — adopt a
-                                   * server-pushed weight/dscp_mask (MQVPN_CAPSULE_
-                                   * PATH_LABEL_PUSH) into the matching local path; 0 =
-                                   * ignore any such capsule received */
-    int tun_offload;              /* [Advanced] TunOffload; default 1 */
-    int tun_gro;                  /* [Advanced] TunGro; default 1 */
-    int client_mgmt_enabled;      /* [ClientManagement] Enabled; default 0 */
-    int client_mgmt_persistent;   /* [ClientManagement] Persistent; default 0 */
+    int sync_path_labels;       /* [Multipath] SyncPathLabels; default 1 — announce this
+                                 * client's own weight/dscp_mask (mqvpn_path_label.h) to
+                                 * the server; 0 = never announce (client/server
+                                 * weight/dscp_mask configured independently) */
+    int push_path_labels;       /* [Multipath] PushPathLabels; default 0 — adopt a
+                                 * server-pushed weight/dscp_mask (MQVPN_CAPSULE_
+                                 * PATH_LABEL_PUSH) into the matching local path; 0 =
+                                 * ignore any such capsule received */
+    int tun_offload;            /* [Advanced] TunOffload; default 1 */
+    int tun_gro;                /* [Advanced] TunGro; default 1 */
+    int client_mgmt_enabled;    /* [ClientManagement] Enabled; default 0 */
+    int client_mgmt_persistent; /* [ClientManagement] Persistent; default 0 */
     const char *client_mgmt_endpoint;     /* "" = OS default path */
     int client_mgmt_socket_mode;          /* permission bits of the socket */
     const char *client_mgmt_socket_group; /* "" = the client's own group */

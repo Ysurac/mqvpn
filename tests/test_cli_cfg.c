@@ -93,11 +93,14 @@ struct field {
     size_t off, size;
     int strings; /* 1 = const char * or an array of them */
 };
-#define FIELD(T, kind, x) {#x, offsetof(T, x), sizeof(((T *)0)->x), kind}
-#define CS(x)             FIELD(mqvpn_client_cfg_t, 1, x)
-#define CN(x)             FIELD(mqvpn_client_cfg_t, 0, x)
-#define SS(x)             FIELD(mqvpn_server_cfg_t, 1, x)
-#define SN(x)             FIELD(mqvpn_server_cfg_t, 0, x)
+#define FIELD(T, kind, x)                             \
+    {                                                 \
+        #x, offsetof(T, x), sizeof(((T *)0)->x), kind \
+    }
+#define CS(x) FIELD(mqvpn_client_cfg_t, 1, x)
+#define CN(x) FIELD(mqvpn_client_cfg_t, 0, x)
+#define SS(x) FIELD(mqvpn_server_cfg_t, 1, x)
+#define SN(x) FIELD(mqvpn_server_cfg_t, 0, x)
 
 static const struct field client_fields[] = {
     CN(client_mgmt_enabled),
