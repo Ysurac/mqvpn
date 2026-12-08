@@ -3,3 +3,10 @@ usr/share/doc/mqvpn/NOTICE
 usr/share/doc/mqvpn/third-party/boringssl.txt
 usr/share/doc/mqvpn/third-party/lwip.txt
 usr/share/doc/mqvpn/third-party/xquic.txt
+usr/share/doc/mqvpn/third-party/qrcodegen.txt
+usr/share/doc/mqvpn/NEWS.Debian.gz
+usr/share/doc/mqvpn-dev/LICENSE
+usr/share/doc/mqvpn-dev/NOTICE
+usr/share/doc/mqvpn-server/LICENSE
+usr/share/doc/mqvpn-server/NOTICE
+usr/share/doc/mqvpn-server/README.Debian

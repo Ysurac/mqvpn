@@ -7,3 +7,9 @@ etc/mqvpn/server.conf.example
 etc/mqvpn/client.conf.example
 etc/mqvpn/server.json.example
 etc/mqvpn/client.json.example
+usr/bin/mqvpnctl
+usr/bin/mqvpn-server-info
+usr/lib/mqvpn/mqvpn-server-setup
+usr/lib/systemd/system/mqvpn-desktop.service
+usr/lib/sysusers.d/mqvpn.conf
+usr/share/mqvpn/desktop.conf

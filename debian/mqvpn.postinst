@@ -12,6 +12,8 @@ case "$1" in
             chown root:root /etc/mqvpn
             chmod 0750 /etc/mqvpn
         fi
+        # The "mqvpn" group for SocketGroup and mqvpn-desktop.service.
+        systemd-sysusers mqvpn.conf 2>/dev/null || true
         ;;
 esac
 

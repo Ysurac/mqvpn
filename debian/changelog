@@ -43,6 +43,10 @@ mqvpn (0.22.0+20261208-1) UNRELEASED; urgency=medium
   * libmqvpn-dev no longer ships libmqvpn.a (upstream stopped installing
     it: it needs lwIP and BoringSSL archives no package ships). Link
     with -lmqvpn.
+  * The mqvpn package now ships mqvpn-server-info (server summary,
+    connection link and QR code) and /usr/lib/mqvpn/mqvpn-server-setup
+    (creates the TLS certificate and server.conf); neither runs on
+    install.
 
  -- mqvpn maintainers <maintainers@example.com>  Tue, 08 Dec 2026 18:00:00 +0100
 
