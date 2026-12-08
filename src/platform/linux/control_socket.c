@@ -512,6 +512,7 @@ ctrl_cmd_get_status(yyjson_val *req, char *resp, size_t resp_len, ctrl_socket_t 
     mqvpn_internal_client_sched_t sched[MQVPN_ADDR_POOL_MAX];
     int n_sched = 0;
     if (cli_ctx) {
+        memset(&sched[0], 0, sizeof(sched[0])); /* no vpn_ip/vpn_ip6 here */
         snprintf(sched[0].scheduler, sizeof(sched[0].scheduler), "%s",
                  mqvpn_client_scheduler_label(cli_ctx->client));
         n_sched = n_clients;
