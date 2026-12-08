@@ -1,3 +1,48 @@
+mqvpn (0.22.0+20261208-1) UNRELEASED; urgency=medium
+
+  * Merge of upstream 0.22.0 (up to 86cd2a9).
+  * feat(client): a management socket for a running client, off by
+    default ([ClientManagement] Enabled, Endpoint, SocketMode,
+    SocketGroup). The new mqvpnctl tool, in the mqvpn package, reads
+    the client's status, paths, stats and live events through it.
+  * feat(client): [ClientManagement] Persistent keeps the client running
+    without a connection; mqvpnctl connect, disconnect and reconnect
+    start and end connections, and [Server] Address may be left out.
+    Anyone who can reach the socket can connect with settings of their
+    own, so choose SocketGroup with care. In this mode the kill switch
+    ends with each connection.
+  * feat(packaging): mqvpn-desktop.service (not enabled) runs the client
+    as a service for a desktop app, and the package creates the "mqvpn"
+    group (systemd-sysusers). mqvpn-client@ units get /run/mqvpn for the
+    management socket.
+  * feat(redundant): the server drops the duplicate copies of redundant
+    mode when the client sends them numbered (RedundantDedup, on by
+    default; needs this version on both ends).
+  * feat(reorder)!: reorder is carried on its own RFC 9484 Context ID
+    (mqvpn-reorder v2). A client and a server where only one side runs
+    this version still connect, but without reorder; the server logs
+    that it was not negotiated.
+  * fix(client)!: a DNS entry that is not an IPv4 or IPv6 address stops
+    the client from starting; it used to be ignored with a warning.
+  * fix(client): the client exits with status 1 when it cannot put the
+    host back: kill switch rules it could not remove ("kill switch rules
+    could not be removed", with the commands to remove them by hand) or
+    a resolv.conf it could not restore.
+  * fix(dns): resolv.conf is left untouched when the original cannot be
+    backed up first. A host without resolv.conf gets an empty one back
+    when the client stops.
+  * fix(linux): kill switch rules of a client that is still running are
+    kept and logged ("kill switch MQVPN-KS-<pid> is kept, pid <pid> is
+    running"); the log line for removing a dead client's chain now reads
+    "kill switch MQVPN-KS-<pid> was left by a client that is gone,
+    removing it".
+  * fix: a client setting the library refuses stops the client, naming
+    the setting, instead of running on the default.
+  * xquic: bump to 2e46cc5 (mqvpn-omr-main; mqvpn-main b1fbf64): the
+    MASQUE datagram framing takes the Context ID.
+
+ -- mqvpn maintainers <maintainers@example.com>  Tue, 08 Dec 2026 18:00:00 +0100
+
 mqvpn (0.21.0+20261203-1) UNRELEASED; urgency=medium
 
   * Merge of upstream 0.21.0 (up to 74b8436).
