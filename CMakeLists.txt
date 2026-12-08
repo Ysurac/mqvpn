@@ -1955,6 +1955,50 @@ if(DPKG_CMD)
     set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
     set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "${DPKG_ARCH}")
     set(CPACK_DEBIAN_PACKAGE_MAINTAINER "mp0rta")
+    set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/mp0rta/mqvpn")
+    set(CPACK_DEBIAN_PACKAGE_SECTION "net")
+    # Policy modes: 0755 for maintainer scripts, 0644 for templates.
+    set(CPACK_DEBIAN_PACKAGE_CONTROL_STRICT_PERMISSION TRUE)
+
+    set(CPACK_DEB_COMPONENT_INSTALL ON)
+    set(CPACK_COMPONENTS_ALL runtime server dev)
+
+    set(CPACK_DEBIAN_RUNTIME_PACKAGE_NAME "mqvpn")
+    set(CPACK_DEBIAN_RUNTIME_FILE_NAME "mqvpn_${PROJECT_VERSION}_${DPKG_ARCH}.deb")
+    set(CPACK_DEBIAN_RUNTIME_PACKAGE_SHLIBDEPS ON)
+    # Not Recommends: apt installs those by default, and this one starts a server.
+    set(CPACK_DEBIAN_RUNTIME_PACKAGE_SUGGESTS "mqvpn-server")
+    set(CPACK_DEBIAN_RUNTIME_DESCRIPTION
+        "Multipath QUIC VPN using MASQUE CONNECT-IP (RFC 9484)")
+    configure_file(packaging/postinst ${CMAKE_BINARY_DIR}/packaging/postinst @ONLY)
+    set(CPACK_DEBIAN_RUNTIME_PACKAGE_CONTROL_EXTRA
+        "${CMAKE_BINARY_DIR}/packaging/postinst;${CMAKE_SOURCE_DIR}/packaging/postrm")
+
+    set(CPACK_DEBIAN_SERVER_PACKAGE_NAME "mqvpn-server")
+    set(CPACK_DEBIAN_SERVER_FILE_NAME "mqvpn-server_${PROJECT_VERSION}_${DPKG_ARCH}.deb")
+    set(CPACK_DEBIAN_SERVER_PACKAGE_SHLIBDEPS ON)
+    # >= and not =: without an apt repo, admins upgrade the debs one at a time.
+    set(CPACK_DEBIAN_SERVER_PACKAGE_DEPENDS
+        "mqvpn (>= ${PROJECT_VERSION}), init-system-helpers (>= 1.51), systemd, openssl, iproute2, iptables, procps")
+    set(CPACK_DEBIAN_SERVER_PACKAGE_PREDEPENDS "debconf (>= 0.5) | debconf-2.0")
+    set(CPACK_DEBIAN_SERVER_PACKAGE_BREAKS "mqvpn (<< ${MQVPN_DEB_SPLIT_VERSION}~)")
+    set(CPACK_DEBIAN_SERVER_PACKAGE_REPLACES "mqvpn (<< ${MQVPN_DEB_SPLIT_VERSION}~)")
+    set(CPACK_DEBIAN_SERVER_DESCRIPTION
+        "Multipath QUIC VPN server (systemd unit, NAT helper, TLS/PSK bootstrap)")
+    set(CPACK_DEBIAN_SERVER_PACKAGE_CONTROL_EXTRA
+        "${CMAKE_SOURCE_DIR}/packaging/server/postinst;${CMAKE_SOURCE_DIR}/packaging/server/prerm;${CMAKE_SOURCE_DIR}/packaging/server/postrm;${CMAKE_SOURCE_DIR}/packaging/server/templates;${CMAKE_SOURCE_DIR}/packaging/server/config")
+
+    set(CPACK_DEBIAN_DEV_PACKAGE_NAME "mqvpn-dev")
+    set(CPACK_DEBIAN_DEV_FILE_NAME "mqvpn-dev_${PROJECT_VERSION}_${DPKG_ARCH}.deb")
+    set(CPACK_DEBIAN_DEV_PACKAGE_SECTION "libdevel")
+    set(CPACK_DEBIAN_DEV_PACKAGE_SHLIBDEPS OFF)
+    # The headers must match the libmqvpn.so.4 that the symlink points to.
+    set(CPACK_DEBIAN_DEV_PACKAGE_DEPENDS "mqvpn (= ${PROJECT_VERSION})")
+    set(CPACK_DEBIAN_DEV_PACKAGE_BREAKS "mqvpn (<< ${MQVPN_DEB_SPLIT_VERSION}~)")
+    set(CPACK_DEBIAN_DEV_PACKAGE_REPLACES "mqvpn (<< ${MQVPN_DEB_SPLIT_VERSION}~)")
+    set(CPACK_DEBIAN_DEV_DESCRIPTION
+        "Multipath QUIC VPN library: development files (headers, libmqvpn.so link)")
+
     include(CPack)
 endif()
 
