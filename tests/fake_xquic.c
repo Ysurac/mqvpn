@@ -362,6 +362,14 @@ xqc_h3_conn_get_xqc_conn(xqc_h3_conn_t *h3c)
     return &fake_conn;
 }
 
+/* No TLS in the fake: the real accessor would read past fake_h3_conn. */
+void *
+xqc_h3_conn_get_ssl(xqc_h3_conn_t *h3c)
+{
+    assert(h3c == &fake_h3_conn);
+    return NULL;
+}
+
 void
 xqc_conn_set_dgram_flow_hash(xqc_connection_t *conn, uint32_t flow_hash)
 {
