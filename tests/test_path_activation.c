@@ -435,7 +435,7 @@ sim_stop(void)
 static int
 path_status(int i)
 {
-    mqvpn_path_info_t pi[MQVPN_MAX_PATHS];
+    mqvpn_path_info_t pi[MQVPN_MAX_PATHS] = {{.struct_size = sizeof(pi[0])}};
     int np = 0;
     if (mqvpn_client_get_paths(g_c, pi, MQVPN_MAX_PATHS, &np) != MQVPN_OK) return -1;
     for (int k = 0; k < np && k < MQVPN_MAX_PATHS; k++) {

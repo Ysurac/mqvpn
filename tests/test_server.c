@@ -4020,7 +4020,7 @@ TEST(client_reconnect_clears_backpressure)
     for (int k = 0; k < 100000 && rc == MQVPN_OK; k++)
         rc = mqvpn_client_on_tun_packet(lb.cli, pkt, sizeof(pkt));
     ASSERT_EQ(rc, MQVPN_ERR_AGAIN);
-    mqvpn_interest_t in;
+    mqvpn_interest_t in = {.struct_size = sizeof(in)};
     ASSERT_EQ(mqvpn_client_get_interest(lb.cli, &in), MQVPN_OK);
     ASSERT_EQ(in.tun_readable, 0);
 
@@ -4067,7 +4067,7 @@ TEST(client_reconnect_drops_dgram_queue)
     for (int k = 0; k < 2000; k++)
         ASSERT_EQ(mqvpn_client_on_tun_packet(lb.cli, pkt, sizeof(pkt)), MQVPN_OK);
     ASSERT_EQ(mqvpn_client_test_dgram_fq_dropped(lb.cli) > 0, 1);
-    mqvpn_interest_t in;
+    mqvpn_interest_t in = {.struct_size = sizeof(in)};
     ASSERT_EQ(mqvpn_client_get_interest(lb.cli, &in), MQVPN_OK);
     ASSERT_EQ(in.tun_readable, 1);
 

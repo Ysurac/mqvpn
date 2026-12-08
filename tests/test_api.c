@@ -1843,7 +1843,7 @@ TEST(get_paths_lifetime)
     mqvpn_path_desc_t desc = {0};
     desc.struct_size = sizeof(desc);
     snprintf(desc.iface, sizeof(desc.iface), "eth0");
-    mqvpn_path_info_t info[MQVPN_MAX_PATHS];
+    mqvpn_path_info_t info[MQVPN_MAX_PATHS] = {{.struct_size = sizeof(info[0])}};
     int n = -1;
 
     /* 1. just added */
@@ -1904,7 +1904,7 @@ TEST(get_path_stats_stride)
     ASSERT_NE(h0, (mqvpn_path_handle_t)-1);
     ASSERT_NE(h1, (mqvpn_path_handle_t)-1);
 
-    mqvpn_path_info_t info[MQVPN_MAX_PATHS];
+    mqvpn_path_info_t info[MQVPN_MAX_PATHS] = {{.struct_size = sizeof(info[0])}};
     int n = 0;
     ASSERT_EQ(mqvpn_client_get_paths(c, info, MQVPN_MAX_PATHS, &n), MQVPN_OK);
     ASSERT_EQ(n, 2);
