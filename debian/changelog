@@ -40,6 +40,9 @@ mqvpn (0.22.0+20261208-1) UNRELEASED; urgency=medium
     the setting, instead of running on the default.
   * xquic: bump to 2e46cc5 (mqvpn-omr-main; mqvpn-main b1fbf64): the
     MASQUE datagram framing takes the Context ID.
+  * libmqvpn-dev no longer ships libmqvpn.a (upstream stopped installing
+    it: it needs lwIP and BoringSSL archives no package ships). Link
+    with -lmqvpn.
 
  -- mqvpn maintainers <maintainers@example.com>  Tue, 08 Dec 2026 18:00:00 +0100
 
