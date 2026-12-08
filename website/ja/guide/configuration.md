@@ -143,16 +143,16 @@ JSON は構造化された設定管理や自動化ツールとの連携に便利
 }
 ```
 
-上の例にない `[Interface]` と `[Multipath]` のキーも、JSON では最上位に書きます。JSON での名前は `mtu` (`MTU`)、`path_mtu` (`PathMTU`)、`pmtud` (`PMTUD`)、`manage_routes` (`ManageRoutes`)、`init_max_path_id` (`InitMaxPathId`)、`bbr2_fast_convergence` (`Bbr2FastConvergence`)、`bbr2_rttvar_compensation` (`Bbr2RttvarCompensation`)、`reinjection` (`Reinjection`)、`reinjection_srtt_factor_pct` (`ReinjectionSrttFactorPct`)、`reinjection_hard_deadline_ms` (`ReinjectionHardDeadlineMs`)、`reinjection_deadline_lower_bound_ms` (`ReinjectionDeadlineLowerBoundMs`)、`redundant` (`Redundant`)、`redundant_ports` (`RedundantPorts`) です。
+上の例にない `[Interface]` と `[Multipath]` のキーも、JSON では最上位に書きます。JSON での名前は `mtu` (`MTU`)、`path_mtu` (`PathMTU`)、`pmtud` (`PMTUD`)、`manage_routes` (`ManageRoutes`)、`init_max_path_id` (`InitMaxPathId`)、`bbr2_fast_convergence` (`Bbr2FastConvergence`)、`bbr2_rttvar_compensation` (`Bbr2RttvarCompensation`)、`reinjection` (`Reinjection`)、`reinjection_srtt_factor_pct` (`ReinjectionSrttFactorPct`)、`reinjection_hard_deadline_ms` (`ReinjectionHardDeadlineMs`)、`reinjection_deadline_lower_bound_ms` (`ReinjectionDeadlineLowerBoundMs`)、`redundant` (`Redundant`)、`redundant_ports` (`RedundantPorts`)、`redundant_dedup` (`RedundantDedup`) です。
 
 ## マルチユーザー認証
 
-サーバーでは複数のユーザーをそれぞれ個別の PSK で認証できます。JSON config では `users` 配列で設定します。各要素はオブジェクト形式（`{"name":"alice","key":"..."}`）または省略形の文字列（`"alice:key"`、固定 IP 付きなら INI と同じく `"alice:key:10.0.0.5"`）のどちらでも指定可能です。INI config では `[Auth]` セクションに `User = NAME:KEY` 行を複数書きます。[Control API](#control-api) を使って実行中にユーザーを管理することもできます。
+サーバーでは複数のユーザーをそれぞれ個別の PSK で認証できます。JSON config では `users` 配列で設定します。各要素はオブジェクト形式（`{"name":"alice","key":"..."}`）または省略形の文字列（`"alice:key"`、固定 IP 付きなら INI と同じく `"alice:key:10.0.0.5"`）のどちらでも指定できます。INI config では `[Auth]` セクションに `User = NAME:KEY` 行を複数書きます。[Control API](#control-api) を使って実行中にユーザーを管理することもできます。
 
 設定のユーザー名は最大63バイトです。長い名前は切り詰めずに拒否します。
 INI では警告を出してそのエントリを無視し、JSON と `--user` ではエラーになります。
 
-`auth_key`（グローバルキー）と `users` を両方設定した場合、クライアントはどちらでも認証可能です。名前付きユーザーのみに制限するには、`auth_key` を設定から削除してください。
+`auth_key`（グローバルキー）と `users` を両方設定した場合、クライアントはどちらでも認証できます。名前付きユーザーのみに制限するには、`auth_key` を設定から削除してください。
 
 ユーザーに毎回同じ VPN アドレスを割り当てるには、アドレスを追加します。INI では `User = alice:KEY:10.0.0.10`、JSON ではユーザーのオブジェクトに `"ip": "10.0.0.10"` を書くか、文字列 `"alice:KEY:10.0.0.10"` を使います。コマンドラインでは `--user alice:KEY:10.0.0.10` です。アドレスは `Subnet` の範囲内で、サーバー自身のアドレス（先頭の 1 つ）以外にしてください。同じアドレスを 2 人に割り当てることはできません。このアドレスは、そのユーザーがオフラインの間も他の誰にも割り当てられません。同じユーザーが古い接続を残したまま再接続した場合は、新しい接続がアドレスを受け取り、古い接続は切断されます。そのユーザーに IPv6 アドレスもある場合は、そちらも変わりません。固定アドレスが `Subnet` 内の有効なアドレスでない場合、サーバー自身のアドレスである場合、または 2 人に割り当てられている場合、サーバーは起動しません。固定アドレスは、一度に 1 台の端末から接続するユーザーに割り当ててください。同じユーザーを 2 台の端末で使うと、お互いのアドレスを奪い合います。v0.21.0 で追加されました。
 
@@ -190,17 +190,17 @@ sudo mqvpn --config /etc/mqvpn/server.json
 | `Listen` | リッスンアドレス（サーバーのみ） | `0.0.0.0:443` |
 | `Subnet` | クライアント IPv4 プール（サーバーのみ） | `10.0.0.0/24` |
 | `Subnet6` | クライアント IPv6 プール（サーバーのみ）。各クライアントには `Subnet` と同じ位置のアドレスが割り当てられるため、同じ数のアドレスを収容できる必要がある（`/24` ならプレフィックス長 `/120` 以下） | — |
-| `TunName` | TUN デバイス名 | `mqvpn0` |
-| `DNS` | DNS サーバー（カンマ区切り、クライアントのみ、最大 4 個）。各エントリは IP アドレス（IPv4、または `%scope` 付きも可の IPv6）である必要があり、それ以外の値は警告付きで無視される。Windows では名前解決ポリシー（NRPT）のルールも追加し、すべての DNS 問い合わせをこれらのサーバーに送り、他のネットワークアダプターの DNS サーバーには送らないようにする。このルールは mqvpn の終了時に削除され、異常終了で残ったルールは次回の起動時（または再起動時）に削除される | — |
+| `TunName` | TUN デバイス名。Windows では `"` を含む名前は受け付けない | `mqvpn0` |
+| `DNS` | DNS サーバーの IPv4 または IPv6 アドレス（カンマ区切り、クライアントのみ、最大 4 個）。ホスト名を指定するとクライアントは起動しない。Windows では名前解決ポリシー（NRPT）のルールも追加し、すべての DNS 問い合わせをこれらのサーバーに送り、他のネットワークアダプターの DNS サーバーには送らないようにする。このルールは mqvpn の終了時に削除され、異常終了で残ったルールは次回の起動時（または再起動時）に削除される | — |
 | `LogLevel` | ログレベル（`debug`、`info`、`warn`、`error`） | `info` |
-| `KillSwitch` | VPN 外への通信を遮断（クライアントのみ）。起動時からプロセス終了まで有効で、切断中・再接続中や、接続を諦めた後（`Reconnect = false`）も遮断し続ける。トンネルが IPv4 のみでも、トンネル外の IPv6 は常に遮断する。DHCP と IPv6 近隣探索は許可される。特定のネットワークアダプタに bind するアプリケーションがトンネルを迂回するのも防ぐ。キルスイッチ有効時、再接続でサーバーのホスト名を再解決できるのは、遮断中でも DNS リゾルバに到達できる場合のみで、そうでなければ前回解決したアドレスを使い続ける。遮断するのはこのコンピューター自身が送信する通信だけで、他の機器のために中継する通信は対象外のため、ルーターでの使用は想定していない。別のプログラムがファイアウォールを書き換えると（ファイアウォールの再読み込みなど）、次にクライアントが接続または再接続するまで遮断は外れる。Linux のクライアントは `iptables` と `ip6tables` の両方を必要とし、遮断を設定できない場合は起動しない（カーネルが IPv6 に対応していないシステムでは `ip6tables` は不要） | `false` |
+| `KillSwitch` | VPN 外への通信を遮断（クライアントのみ）。起動時からプロセス終了まで有効で、切断中・再接続中や、接続を諦めた後（`Reconnect = false`）も遮断し続ける。トンネルが IPv4 のみでも、トンネル外の IPv6 は常に遮断する。DHCP と IPv6 近隣探索は許可される。特定のネットワークアダプタに bind するアプリケーションがトンネルを迂回するのも防ぐ。キルスイッチ有効時、再接続でサーバーのホスト名を再解決できるのは、遮断中でも DNS リゾルバに到達できる場合のみで、そうでなければ前回解決したアドレスを使い続ける。遮断するのはこのコンピューター自身が送信する通信だけで、他の機器のために中継する通信は対象外のため、ルーターでの使用は想定していない。別のプログラムがファイアウォールを書き換えると（ファイアウォールの再読み込みなど）、次にクライアントが接続または再接続するまで遮断は外れる。`[ClientManagement] Persistent` を有効にした場合、遮断は接続ごとに終わり、接続していない間は何も遮断しない。Linux のクライアントは `iptables` と `ip6tables` の両方を必要とし、遮断を設定できない場合は起動しない（カーネルが IPv6 に対応していないシステムでは `ip6tables` は不要） | `false` |
 | `Reconnect` | 自動再接続を有効化（クライアントのみ） | `true` |
 | `ReconnectInterval` | 最初の再接続試行までの待ち時間（秒、クライアントのみ）。失敗するたびに待ち時間が 2 倍になり、上限は 60 秒（60 を超える値は 60 として扱う）。接続に成功すると、次はこの値から数え直す | `5` |
 | `StatusInterval` | クライアントが `info` レベルで出力する `[STATUS]` 行（接続とパスごとのカウンタ）の間隔（秒）。`0` で出力しない | `30` |
-| `ManageRoutes` | ホストのルーティングテーブルを管理する（VPN ルートとサーバー pin ルート）。自前でルーティングを管理する場合は `false`（または `--no-manage-routes`）を指定し、ログに `manage_routes=off: host routing table left untouched` が出る。`NoRoutes = true` と同じスイッチで、ルートが設定されるのは `ManageRoutes` が true かつ `NoRoutes` が false のときだけ。経路の設定だけでは、ソケットを特定のアダプタに bind するアプリケーションは止められない — 下の注記を参照 | `true` |
+| `ManageRoutes` | ホストのルーティングテーブルを管理する（VPN ルートとサーバー pin ルート）。自前でルーティングを管理する場合は `false`（または `--no-manage-routes`）を指定し、ログに `manage_routes=off: host routing table left untouched` が出る。`NoRoutes = true` と同じスイッチで、ルートが設定されるのは `ManageRoutes` が true かつ `NoRoutes` が false のときだけ。経路の設定だけでは、ソケットを特定のアダプタに bind するアプリケーションは止められない。下の注記を参照 | `true` |
 | `NoRoutes` | 自動ルート設定をすべて行わず、ルートを自分で管理する（クライアントのみ、CLI では `--no-routes`）。`ManageRoutes = false` と同等 | `false` |
 | `RouteViaServer` | すべての通信をトンネルインターフェースではなくサーバーのトンネルアドレス経由にする: catch-all ルート `0.0.0.0/1` と `128.0.0.0/1` をサーバーのトンネル IP 経由で設定する（クライアントのみ、CLI では `--route-via-server`）。ホスト自身のデフォルトルートは変更しない | `false` |
-| `MTU` | TUN MTU（1280–9000）。クライアント: 上限指定 — ネゴシエーション値のほうが小さい場合はそちらが使われる。サーバー: TUN MTU を直接設定。 | auto（クライアント ~1382 ネゴシエーション、サーバー 1382） |
+| `MTU` | TUN MTU（1280–9000）。クライアント: 上限指定。ネゴシエーション値のほうが小さい場合はそちらが使われる。サーバー: TUN MTU を直接設定。 | auto（クライアント ~1382 ネゴシエーション、サーバー 1382） |
 | `PathMTU` | クライアントとサーバー間のネットワークがフラグメントなしで運べる最大の IP パケットサイズ（1280–9000）。mqvpn はこれに収まるように QUIC パケットのサイズを決める。IPv6 ヘッダを前提に計算するので IPv4 でも安全。1500 未満の値は相手にも伝わるため、クライアントの小さい値はサーバーから届くパケットのサイズも制限する。[より大きなトンネル MTU を使う](#using-a-larger-tunnel-mtu) を参照 | `0`（1400 バイトのパケット） |
 | `PMTUD` | 固定サイズに頼らず経路 MTU を探索する。パケットは小さいサイズから始まり、より大きなプローブが届く間は大きくしていく。`PathMTU` を設定した場合はそれが上限になる。両端で有効にする必要がある。[経路 MTU の探索](#discovering-the-path-mtu) を参照 | `false` |
 
@@ -275,6 +275,7 @@ JSON ではクライアント・サーバーとも `auth_key` を使います（
 | `ReinjectionDeadlineLowerBoundMs` | `deadline` モード: 下限クランプ。上限を超える値は上限に切り詰め（`1`–`60000`） | `20` |
 | `Redundant` | クライアント専用。`true` にすると、送信する UDP パケットのコピーを複数の回線で同時に送り、1 本の回線が切れてもライブ配信などが途切れにくくなります。そのトラフィックのデータ使用量は、2 本なら最大 2 倍、3 本なら最大 3 倍です。どの回線もそのトラフィックを単独で運べる速度があることを推奨します。回線が足りないことが多い場合はオフにしてください。[冗長モード](./multipath#冗長モード)を参照してください。 | `false` |
 | `RedundantPorts` | クライアント専用。`Redundant = true` のとき複製する宛先ポートをカンマ区切りで指定します（最大 16 個）。空の場合はすべての UDP を複製します。`Redundant = true` のとき、不正な値を指定するとクライアントは起動時に停止します。 | 空 |
+| `RedundantDedup` | `Redundant = true` のとき、サーバーは各パケットの最初のコピーだけを転送します。両端がこのバージョンである必要があります。そうでない場合は、これまでどおりコピーがそのままアプリケーションに届きます。どちらか一方で `false` にすると、コピーをそのまま通します。 | `true` |
 
 このバージョンのサーバーは、`AllowClientScheduler` が `false` の場合でも、接続中の各クライアントに、そのクライアントに対して使っているスケジューラを通知します。`RequestServerScheduler` を設定したクライアントは、接続後に `server scheduler: <name> (requested <name>)` とログに出力します。
 
@@ -291,9 +292,9 @@ JSON ではクライアント・サーバーとも `auth_key` を使います（
 
 ### `[Reorder]`
 
-内側 UDP トラフィック向けの、フロー単位の reorder バッファです。mqvpn のマルチパス集約によって複数経路に分散される単一の内側コネクション（例: 内側 QUIC）を対象とし、順序が乱れたデータグラムを短時間だけ保持して順序どおりに配送することで、内側エンドポイントが受け取る順序の乱れを軽減します。デフォルトは無効（`Enabled = false`）で、無効時はこのセクションは効果を持たず、パケットはそのまま転送されます。サーバーとクライアントの両方で `Enabled = true` のときだけ有効になり、そのときクライアントのログに `peer advertised mqvpn-reorder` が出ます。
+内側 UDP トラフィック向けの、フロー単位の reorder バッファです。mqvpn のマルチパス集約によって複数経路に分散される単一の内側コネクション（例: 内側 QUIC）を対象とし、順序が乱れたデータグラムを短時間だけ保持して順序どおりに配送することで、内側エンドポイントが受け取る順序の乱れを軽減します。デフォルトは無効（`Enabled = false`）で、無効時はこのセクションは効果を持たず、パケットはそのまま転送されます。サーバーとクライアントの両方で `Enabled = true` のときだけ有効になり、そのときクライアントのログに `peer advertised mqvpn-reorder` が出ます。また、両端が同じ Reorder の形式を使うバージョンで動いている必要があります。異なる場合でもトンネルは動作しますが、並べ替えは行われません。
 
-> **対象範囲:** reorder バッファは **内側 UDP フローのみ** に適用されます。**内側 TCP は reorder バッファでは扱いません。** 内側 TCP は代わりに、後述する hybrid mode（[`[Hybrid]`](#hybrid)）を有効化してください。QUIC stream によって reordering されます。
+> **対象範囲:** reorder バッファは **内側 UDP フローのみ** に適用されます。**内側 TCP は reorder バッファでは扱いません。** 内側 TCP には、代わりに後述する hybrid mode（[`[Hybrid]`](#hybrid)）を有効化してください。QUIC stream によって reordering されます。
 
 | キー | 説明 | デフォルト |
 |------|------|-----------|
@@ -311,9 +312,9 @@ JSON ではクライアント・サーバーとも `auth_key` を使います（
 | `IngressIdleSec` | 受信側のアイドル退避タイムアウト（`EgressIdleSec` より小さい必要あり） | `30` |
 | `EgressIdleSec` | 送信側のアイドル退避タイムアウト | `300` |
 
-ACK 方向のデモートは自動です。ACK / 制御ストリームのように見える（ほとんどが小さいパケットの）フローはパススルーへ移され、遅延されることがなくなります。これは内部的な挙動であり設定可能なつまみではありません — `ClassifyWindow` / `AckDemoteMaxLarge` / `SmallPacketThreshold` を通じて間接的に調整します。
+ACK 方向のデモートは自動です。ACK / 制御ストリームのように見える（ほとんどが小さいパケットの）フローはパススルーへ移され、遅延されることがなくなります。これは内部的な挙動で、直接の設定項目はありません。`ClassifyWindow` / `AckDemoteMaxLarge` / `SmallPacketThreshold` を通じて間接的に調整します。
 
-reorder はスループットとレイテンシのトレードオフで、bulk 転送には効きますが、対象になるすべてのフローに遅延を上乗せします。`MaxWaitMs` は欠落データグラムをスキップするまで受信側が待つ時間で、待っている最中に新たに開いたギャップは次の待ちに回されるため、保持時間は名目上 `MaxWaitMs` の 2 倍までです（バッファ上限によるフラッシュで早く解放されることがあり、期限は定期的に確認されるため、少し超過することがあります）。順序どおりに届いたデータグラムは遅延しません。1 本のトンネルは通常その両方のトラフィックを運ぶため、ポート単位の `[ReorderRule]` で、効く所（bulk な内側 QUIC）だけ有効にし、低遅延トラフィック（DNS, NTP, リアルタイム UDP）はパススルーさせられます。マッチしない UDP はデフォルトでパススルーなので、reorder したいポートだけルールを書けば済みます:
+reorder はスループットとレイテンシのトレードオフで、bulk 転送には効きますが、対象になるすべてのフローに遅延を上乗せします。`MaxWaitMs` は欠落データグラムをスキップするまで受信側が待つ時間で、待っている最中に新たに開いたギャップは次の待ちに回されるため、保持時間は名目上 `MaxWaitMs` の 2 倍までです（バッファ上限によるフラッシュで早く解放されることがあり、期限は定期的に確認されるため、少し超過することがあります）。順序どおりに届いたデータグラムは遅延しません。1 本のトンネルは通常その両方のトラフィックを運ぶため、ポート単位の `[ReorderRule]` で、効く所（bulk な内側 QUIC）だけ有効にし、低遅延トラフィック（DNS, NTP, リアルタイム UDP）はパススルーさせられます。マッチしない UDP はデフォルトでパススルーなので、reorder したいポートだけルールを書けば済みます。
 
 ```ini
 [Reorder]
@@ -330,7 +331,7 @@ Port = 53
 Profile = default_udp
 ```
 
-JSON でも同様に設定できます。`reorder` オブジェクトは上記 INI キーに 1:1 で対応する snake_case キーを使い、`reorder_rules` は `{proto, port, profile}` オブジェクトの配列です（各ルールには任意で `max_wait_ms` / `cap_packets` のオーバーライドを付けられます）:
+JSON でも同様に設定できます。`reorder` オブジェクトは上記 INI キーに 1:1 で対応する snake_case キーを使い、`reorder_rules` は `{proto, port, profile}` オブジェクトの配列です（各ルールには任意で `max_wait_ms` / `cap_packets` のオーバーライドを付けられます）。
 
 ```json
 {
@@ -358,7 +359,7 @@ JSON でも同様に設定できます。`reorder` オブジェクトは上記 I
 
 ### プロファイルプリセット
 
-各プロファイルは、実測でチューニングした `(MaxWaitMs, CapPackets)` のプリセットを持ちます。これらの値は 16 種類のリンク環境にわたる `netem` マルチパス実測スイープから選定したもので、手法と環境別データの詳細は[reorder-only マルチパス実測レポート](https://github.com/mp0rta/mqvpn/blob/main/docs/report/2026-06-18-reorder-only-datagram-multipath-connect-ip-en.md)にあります:
+各プロファイルは実測でチューニングした `(MaxWaitMs, CapPackets)` のプリセットを持ちます。これらの値は 16 種類のリンク環境にわたる `netem` マルチパス実測スイープから選定したもので、手法と環境別データの詳細は[reorder-only マルチパス実測レポート](https://github.com/mp0rta/mqvpn/blob/main/docs/report/2026-06-18-reorder-only-datagram-multipath-connect-ip-en.md)にあります。
 
 | プロファイル | `MaxWaitMs` | `CapPackets` | 備考 |
 |--------------|------------:|-------------:|------|
@@ -381,7 +382,7 @@ JSON でも同様に設定できます。`reorder` オブジェクトは上記 I
 
 reorder は**デフォルトで無効**であり、有効な範囲の中でのみ opt-in で使うことを想定しています。実測では、その範囲はおおむね RTT のばらつきが **15〜100 ms**、ジッタのある経路、または**帯域が非対称**なケースです。
 
-- **帯域の非対称が強い場合（おおむね 8:1 以上）:** `MaxWaitMs` を `150`〜`200` まで上げることを検討してください（未検証 — 実回線での検証を要するフォローアップとして扱ってください）。
+- **帯域の非対称が強い場合（おおむね 8:1 以上）:** `MaxWaitMs` を `150`〜`200` まで上げることを検討してください（未検証。実回線での検証を要するフォローアップとして扱ってください）。
 - **RTT のばらつきが極端な場合（285 ms 以上、静止衛星クラス）:** ここでは reorder はかえって性能を下げます。その種のトラフィックでは `Profile = default_udp` で無効のままにしてください。
 
 ### `[ReorderRule]`（繰り返し可）
@@ -391,18 +392,18 @@ reorder は**デフォルトで無効**であり、有効な範囲の中での�
 | `Proto` | マッチする L4 プロトコル（`udp`） | `udp` |
 | `Port` | マッチするポート（送信元または宛先） | — |
 | `Profile` | `cellular_bond`, `fiber_lte`, `quic_bulk`, `low_latency`, または `default_udp` | `quic_bulk` |
-| `MaxWaitMs` | このルールのみの保持時間（ms）のオーバーライド。`0` は警告付きで拒否されます — ポートを素通しさせたい場合は代わりに `Profile = default_udp` を使ってください | プロファイルプリセット |
+| `MaxWaitMs` | このルールのみの保持時間（ms）のオーバーライド。`0` は警告付きで拒否されます。ポートを素通しさせたい場合は代わりに `Profile = default_udp` を使ってください | プロファイルプリセット |
 | `CapPackets` | このルールのみのフローあたりバッファ上限のオーバーライド。`65536` 以下で 0 以外の 2 のべき乗である必要があり、そうでなければ警告付きで拒否されます | プロファイルプリセット |
 
 ### `[Hybrid]`
 
-内側 TCP をクライアントでローカル終端し、HTTP/3 リクエストストリームで中継することで、単一の TCP フローでも複数パスの帯域を集約できるようにします。デフォルト無効。レーン図・egress ACL の意味論・既知の制限は[ハイブリッドモード](./hybrid-mode)を参照してください。
+内側 TCP をクライアントでローカル終端し、HTTP/3 リクエストストリームで中継することで、単一の TCP フローでも複数パスの帯域を集約できるようにします。デフォルトは無効です。レーン図・egress ACL の挙動・既知の制限は[ハイブリッドモード](./hybrid-mode)を参照してください。
 
 | キー | 説明 | 対象 | デフォルト |
 |------|------|------|-----------|
 | `Enabled` | マスタースイッチ | client + server | `false` |
-| `Tcp` | フロー単位の TCP レーンポリシー: `stream`（トンネルのサブネット宛、接続先のサーバアドレス宛、[既知の制限](./hybrid-mode#既知の制限)に挙げた一部の IPv6 形式を除くすべての TCP フロー）、`raw`（不使用 — hybrid 無効時とバイト同一）、`auto`（SYN 時点でアクティブパスが 2 本以上なら TCP レーン。判定はフローの生存期間中固定） | client | `auto` |
-| `TcpMaxFlows` | 同時 TCP レーンフロー数の上限。**client と server で実装も失敗時の挙動も異なる** — 詳細はこの表の直下の **`TcpMaxFlows`の注意点** を参照 | client + server | `256` |
+| `Tcp` | フロー単位の TCP レーンポリシー: `stream`（トンネルのサブネット宛、接続先のサーバアドレス宛、[既知の制限](./hybrid-mode#既知の制限)に挙げた一部の IPv6 形式を除くすべての TCP フロー）、`raw`（不使用。hybrid 無効時とバイト同一）、`auto`（SYN 時点でアクティブパスが 2 本以上なら TCP レーン。判定はフローの生存期間中固定） | client | `auto` |
+| `TcpMaxFlows` | 同時 TCP レーンフロー数の上限。**client と server で実装も失敗時の挙動も異なる**。詳細はこの表の直下の **`TcpMaxFlows`の注意点** を参照 | client + server | `256` |
 | `TcpIdleTimeoutSec` | TCP レーンフローのアイドル破棄タイムアウト。`0` で無効化 | client + server | `300` |
 | `TcpConnectTimeoutSec` | サーバの egress `connect()` タイムアウト。超過時クライアントは HTTP `504` を受け取ります | server | `10` |
 | `TcpMaxGlobalFlows` | 全セッション合計の egress TCP フロー数のサーバ全体上限 | server | `4096` |
@@ -418,9 +419,9 @@ reorder は**デフォルトで無効**であり、有効な範囲の中での�
 | 数える場所 | レーン自身のフローテーブル | クライアントセッション単位 |
 | 判定タイミング | **lwIP が SYN を見る前** | CONNECT-TCP 要求の到着時 |
 | 内側 TCP の終端 | lwIP (レーン内) | しない (通常のカーネルソケットで中継) |
-| **上限超過時** | **RAW レーンに降格** — 接続は成立する (失敗ではない) | **HTTP `503`** → client はその内側コネクションを **RST**。この時点で RAW 降格はない |
+| **上限超過時** | **RAW レーンに降格**。接続は成立する (失敗ではない) | **HTTP `503`** → client はその内側コネクションを **RST**。この時点で RAW 降格はない |
 | per-flow メモリ | **~0.75 MiB** (uplink キューの上限) | **~32 KiB** (遅延確保の 16 KiB 中継バッファ × 2) + fd 1 本 |
-| 先に尽きる資源 | RAM — worst case は `TcpMaxFlows` × 0.75 MiB (既定 256 で約 192 MiB、4096 で約 3.0 GiB) | **fd 予算** — 全体上限の `TcpMaxGlobalFlows` が先に判定される。ただし RAM も見積もっておくこと: worst case は `TcpMaxGlobalFlows` × 32 KiB (4096 で約 128 MiB、全フローが両方向で一度ずつ pause した場合) |
+| 先に尽きる資源 | RAM — worst case は `TcpMaxFlows` × 0.75 MiB (既定 256 で約 192 MiB、4096 で約 3.0 GiB) | **fd 予算**。全体上限の `TcpMaxGlobalFlows` が先に判定される。ただし RAM も見積もっておくこと: worst case は `TcpMaxGlobalFlows` × 32 KiB (4096 で約 128 MiB、全フローが両方向で一度ずつ pause した場合) |
 | 実効値の clamp | lwIP TCP pcb プールの**半分**まで (下記) | なし (lwIP を使わないため) |
 
 **受信側が読まなくなった場合:** クライアント側のアプリ、またはサーバ側の宛先が TCP 接続を読まなくなると、mqvpn は送信側を止めます。
@@ -433,8 +434,8 @@ reorder は**デフォルトで無効**であり、有効な範囲の中での�
 [iOS lwIP プロファイル](./hybrid-mode#ios-ビルド)で `64`になります。
 
 **これは設定値を半分にするものではありません。** 実効値ぶんのフローは同時に張れます。プールの
-残り半分は、フローテーブルが数えなくなった pcb (TIME_WAIT / LAST_ACK / CLOSING はフローより
-長生きする) が居座るための余白として確保してあります。
+残り半分は、フローテーブルが数えなくなった pcb (TIME_WAIT / LAST_ACK / CLOSING の pcb はフローより
+長く残る) のための余白として確保してあります。
 
 JSON では `"hybrid"` オブジェクトに snake_case キーで指定します（`enabled`, `tcp`, `tcp_max_flows`, `tcp_idle_timeout_sec`, `tcp_connect_timeout_sec`, `tcp_max_global_flows`, `egress_allow`, `egress_deny`）。
 
@@ -449,13 +450,26 @@ JSON では `"hybrid"` オブジェクトに snake_case キーで指定します
 | キー | 説明 | デフォルト |
 |------|------|-----------|
 | `RecvRateLimit` | クライアントがメモリに保持する受信データの量を抑える設定で、レート（バイト/秒）で指定します。メモリに制約のある端末向けです（モバイルクライアントは内部で設定します）。それ以外では `0` のままにしてください。影響を受けるのは [hybrid モード](./hybrid-mode) で運ばれる TCP 接続だけで、ほかのトンネル内の通信は遅くなりません。その TCP 接続は 1 本あたり、このレートのおよそ 1/4 までになります。そのため 1 本のダウンロードはこのレートより遅くなりますが、複数の接続を合わせればレートいっぱいまで使えます。代わりに、アプリが読まなくなった接続が 3 本までなら、ほかの接続は止まりません。それより多いと、止まった接続が閉じられるかタイムアウト（`TcpIdleTimeoutSec`）するまで、hybrid モードの TCP 接続がすべて止まることがあります。クライアント側のみ有効 — サーバは無視します（サーバ側で制限するとクライアントのアップロードを絞ってしまうため）。最大値は `10000000000`（10 GB/s）で、それを超える値は警告とともに拒否され `0` にフォールバックします | `0`（無効） |
-| `UdpGso` | 高スループット時に UDP 送信をカーネル GSO でバッチ化し、CPU 使用率を下げます。非対応カーネル（4.18 未満）では通常のバッチ送信に自動的にフォールバックします。Linux / Android のみ有効 — それ以外のプラットフォームでは効果がありません。`false` にすると以前のパケット単位の送信経路に戻ります | `true` |
-| `UdpGro` | 高スループット時に受信 UDP パケットをカーネル GRO でまとめて受け取り、CPU 使用率を下げます。非対応カーネル（5.0 未満）では 1 パケットずつの受信に自動的にフォールバックします。Linux のみ有効 — それ以外のプラットフォームでは効果がありません。`false` にすると以前の受信経路に戻ります | `true` |
-| `TunOffload` | カーネルがトンネルインターフェースへの通信をまとめて 1 回で渡し、mqvpn 側で分割します。高スループット時の CPU 使用率を下げます。非対応カーネルでは 1 パケットずつの読み取りに自動的にフォールバックします。Linux のみ有効 — それ以外のプラットフォームでは効果がありません。`false` にすると以前のトンネルインターフェースに戻ります | `true` |
-| `TunGro` | トンネルインターフェースへ書き込む連続した TCP パケットと、同じサイズの連続した UDP データグラムを 1 回の書き込みにまとめ、高スループット時の CPU 使用率を下げます。UDP データグラムをまとめるのはカーネル 6.2 以降のみで、それより古いカーネルでは従来どおり 1 つずつ書き込みます。`TunOffload` が `false` のときは効果がありません。Linux のみ有効 — それ以外のプラットフォームでは効果がありません。`false` にすると以前のように 1 パケットずつ書き込みます | `true` |
+| `UdpGso` | 高スループット時に UDP 送信をカーネル GSO でバッチ化し、CPU 使用率を下げます。非対応カーネル（4.18 未満）では通常のバッチ送信に自動的にフォールバックします。Linux / Android でのみ有効で、それ以外のプラットフォームでは効果がありません。`false` にすると以前のパケット単位の送信経路に戻ります | `true` |
+| `UdpGro` | 高スループット時に受信 UDP パケットをカーネル GRO でまとめて受け取り、CPU 使用率を下げます。非対応カーネル（5.0 未満）では 1 パケットずつの受信に自動的にフォールバックします。Linux でのみ有効で、それ以外のプラットフォームでは効果がありません。`false` にすると以前の受信経路に戻ります | `true` |
+| `TunOffload` | カーネルがトンネルインターフェースへの通信をまとめて 1 回で渡し、mqvpn 側で分割します。高スループット時の CPU 使用率を下げます。非対応カーネルでは 1 パケットずつの読み取りに自動的にフォールバックします。Linux でのみ有効で、それ以外のプラットフォームでは効果がありません。`false` にすると以前のトンネルインターフェースに戻ります | `true` |
+| `TunGro` | トンネルインターフェースへ書き込む連続した TCP パケットと、同じサイズの連続した UDP データグラムを 1 回の書き込みにまとめ、高スループット時の CPU 使用率を下げます。UDP データグラムをまとめるのはカーネル 6.2 以降のみで、それより古いカーネルでは従来どおり 1 つずつ書き込みます。`TunOffload` が `false` のときは効果がありません。Linux でのみ有効で、それ以外のプラットフォームでは効果がありません。`false` にすると以前のように 1 パケットずつ書き込みます | `true` |
 
 JSON では `"advanced"` オブジェクトに snake_case キーで指定します（`recv_rate_limit`, `udp_gso`, `udp_gro`, `tun_offload`, `tun_gro`）。
 
+### `[ClientManagement]`（クライアントのみ） {#clientmanagement-client-only}
+
+実行中のクライアントに、ローカルのソケット経由で `mqvpnctl` ツールから接続できるようにします。既定では無効なので、使う環境ごとに有効にしてください。Windows では、`SocketGroup` を設定しない限りソケットに接続できるのは SYSTEM と Administrators だけなので、`mqvpn` と `mqvpnctl` の両方を管理者として実行したプロンプトから使います。一般ユーザーが操作できるサービスとしてクライアントを動かす方法は、[デスクトップ用サービス](./desktop-service)を参照してください。使えるコマンドは `version`、`status`、`paths`、`stats`、`events` で、`Persistent` を有効にすると `connect`、`disconnect`、`reconnect` も使えます。詳しくは [mqvpnctl](./mqvpnctl) を参照してください。
+
+| キー | 説明 | 既定値 |
+|---|---|---|
+| `Enabled` | 管理用ソケットを開始します（JSON では `client_mgmt_enabled`） | `false` |
+| `Persistent` | 接続が終わってもクライアントを終了せず、`mqvpnctl connect` で接続を始めるようにします（`client_mgmt_persistent`）。このとき `[Server] Address` は省略できます。`Enabled` が必要です。ソケットに接続できる人は、接続先のサーバー、DNS サーバー、ルートを含む任意の設定で接続を始められるので、`SocketGroup` は慎重に選んでください | `false` |
+| `Endpoint` | ソケットのパス（`client_mgmt_endpoint`）。空の場合はシステムの既定パスを使います。Linux は `/run/mqvpn/client.sock`、macOS は `/var/run/mqvpn/client.sock`、Windows は `%ProgramData%\mqvpn\client.sock` です。ディレクトリの所有者は root（または mqvpn の実行ユーザー）で、グループと他ユーザーに書き込み権がないことが必要です。そうでない場合、ソケットは作られません | 空 |
+| `SocketMode` | ソケットファイルのアクセス権を 8 進数で指定します（`client_mgmt_socket_mode`）。Windows では無視されます | `0660` |
+| `SocketGroup` | ソケットに接続できるグループです（`client_mgmt_socket_group`）。Linux と macOS ではソケットの所有グループになり、既定のアクセス権ではこのグループのメンバーが接続できます。空の場合はクライアントを実行しているグループ（systemd なら `root`、launchd なら `wheel`）になります。Windows では、このコンピューターのローカルグループを指定します。ドメインのグループや `Users` のような組み込みグループは使えず、その場合ソケットに接続できるのは SYSTEM と Administrators だけになり、クライアントは警告をログに書きます。Windows で空の場合も SYSTEM と Administrators だけです | 空 |
+
+ソケットを作れなかった場合、クライアントは理由をログに書き、管理用ソケットなしで動作を続けます。`Persistent = true` の場合は、接続の指示を受け取れないため、`persistent mode needs the management endpoint` とログに書いて終了します。
 ### JSON のキー名
 
 JSON の設定は（上記の `reorder`、`hybrid`、`advanced` オブジェクトを除き）フラットな構造です。INI との対応は次のとおりです:
@@ -469,6 +483,7 @@ JSON の設定は（上記の `reorder`、`hybrid`、`advanced` オブジェク�
 | `[TLS]` `Cert`, `Key`, `Cipher` / `Ciphers` | `cert_file`, `key_file`, `cipher` / `ciphers` / `tls_ciphers` |
 | `[Auth]` `Key`, `Username`, `MaxClients`, `MaxSessionsPerUser`, `User` | `auth_key`, `auth_username`, `max_clients`, `max_sessions_per_user`, `users`（配列） |
 | `[Control]` `Listen`, `Port`, `Addr` | `control_listen`, `control_port`, `control_addr` |
+| `[ClientManagement]` `Enabled`, `Persistent`, `Endpoint`, `SocketMode`, `SocketGroup` | `client_mgmt_enabled`, `client_mgmt_persistent`, `client_mgmt_endpoint`, `client_mgmt_socket_mode`, `client_mgmt_socket_group` |
 | `[Multipath]` `Scheduler`, `CC` / `CongestionControl`, `Path`, `BackupPath` | `scheduler`, `cc` / `congestion_control`, `paths`（配列）, `backup_paths`（配列） |
 | `[Multipath]` `InitMaxPathId`, `Reinjection`, `ReinjectionSrttFactorPct`, `ReinjectionHardDeadlineMs`, `ReinjectionDeadlineLowerBoundMs` | `init_max_path_id`, `reinjection`, `reinjection_srtt_factor_pct`, `reinjection_hard_deadline_ms`, `reinjection_deadline_lower_bound_ms` |
 | `[Multipath]` `Fec` / `FecEnable`, `FecScheme`, `SyncPathLabels`, `PushPathLabels` | `fec` / `fec_enable`, `fec_scheme`, `sync_path_labels`, `push_path_labels` |
@@ -498,7 +513,7 @@ JSON の設定は（上記の `reorder`、`hybrid`、`advanced` オブジェク�
 
 ### TUN MTU の算出方法
 
-mqvpn は接続確立時に、QUIC DATAGRAM の Maximum Segment Size（MSS）をもとに TUN MTU を算出します。`max_pkt_out_size` がデフォルトの 1400 の場合、オーバーヘッドの内訳は以下のとおりです：
+mqvpn は接続確立時に、QUIC DATAGRAM の Maximum Segment Size（MSS）をもとに TUN MTU を算出します。`max_pkt_out_size` がデフォルトの 1400 の場合、オーバーヘッドの内訳は以下のとおりです。
 
 ```
 max_pkt_out_size           1400 bytes
@@ -513,7 +528,7 @@ max_pkt_out_size           1400 bytes
 
 ### より大きなトンネル MTU を使う {#using-a-larger-tunnel-mtu}
 
-デフォルトの 1400 バイトのパケットサイズは、設定なしで PPPoE やほとんどのモバイル回線に収まります。クライアントとサーバー間のネットワークがより大きなパケットを運べると分かっている場合は、両端で `PathMTU` にそのサイズを設定すると、mqvpn はそれに収まるようにパケットサイズを決めます：
+デフォルトの 1400 バイトのパケットサイズは、設定なしで PPPoE やほとんどのモバイル回線に収まります。クライアントとサーバー間のネットワークがより大きなパケットを運べると分かっている場合は、両端で `PathMTU` にそのサイズを設定すると、mqvpn はそれに収まるようにパケットサイズを決めます。
 
 ```
 PathMTU                    1500 bytes
@@ -532,20 +547,20 @@ PathMTU                    1500 bytes
 
 明示した `MTU` が内側で運べるサイズを超える場合、クライアントは警告して制限します。サーバーも警告しますが、TUN MTU は指定値を維持するため、大きすぎるトンネル内パケットは破棄される場合があります。
 
-トンネル内で IPv6 を使うには、1280 バイトのパケット全体を運べる容量が必要です。IPv6 有効時、0 以外の `PathMTU` は **1378 以上**、reorder 有効時は **1386 以上**が必要です。サーバーは不足する設定での起動を拒否します。クライアントも IPv6 アドレスの割り当て時に送信可能なサイズが不足していれば、エラーを通知して接続を閉じます。`MTU = 1280` を設定しても実際の容量は増えません。IPv4 のみのトンネルでは小さい値を引き続き使用できます。デフォルトの `PathMTU = 0` も引き続き使用できます。
+トンネル内で IPv6 を使うには、1280 バイトのパケット全体を運べる容量が必要です。IPv6 有効時、0 以外の `PathMTU` は **1378 以上**、reorder 有効時は **1385 以上**が必要です。サーバーは不足する設定での起動を拒否します。クライアントも IPv6 アドレスの割り当て時に送信可能なサイズが不足していれば、エラーを通知して接続を閉じます。`MTU = 1280` を設定しても実際の容量は増えません。IPv4 のみのトンネルでは小さい値を引き続き使用できます。デフォルトの `PathMTU = 0` も引き続き使用できます。
 
 ### 経路 MTU の探索 {#discovering-the-path-mtu}
 
-両端で `PMTUD = true` にすると、mqvpn は固定サイズに頼らず、経路が運べるパケットサイズを探索します：
+両端で `PMTUD = true` にすると、mqvpn は固定サイズに頼らず、経路が運べるパケットサイズを探索します。
 
-- パケットは、内側 MTU 1280 バイト（IPv6 の最小値）を確保できる最小のサイズから始まります。経路上では IPv4 で 1358 バイト、IPv6 で 1378 バイトで、`[Reorder]` を有効にするとそのヘッダー分の 8 バイトが加わります。
+- パケットは内側 MTU 1280 バイト（IPv6 の最小値）を確保できる最小のサイズから始まります。経路上では IPv4 で 1358 バイト、IPv6 で 1378 バイトで、`[Reorder]` を有効にするとそのヘッダー分の 7 バイトが加わります。`Redundant = true` で `RedundantDedup` が有効（`[Reorder]` は無効）の場合は、コピーに番号を付けるヘッダー分の 4 バイトが加わります。
 - 経路がそれより小さい場合、mqvpn は QUIC の最小パケットサイズ（1200 バイト）まで下げてそこから探索するので、IPv4 のみのトンネルは TUN MTU 1280 未満で動作し続けます。IPv6 を運ぶトンネルはそうはいかず、クライアントは IPv6 には内側 MTU 1280 が必要というエラーで接続を閉じます。
 - より大きなプローブパケットを段階的に送ります。届いたプローブはパケットサイズを引き上げ、失われたプローブは「収まらない」という意味にしかならず、接続を遅くしません。探索は試すサイズごとに数往復かかり、収まる最大サイズの 4 バイト以内で止まります。上限は `PathMTU` を設定していればそのサイズ、なければ 1436 バイト（TUN MTU 1418）です。
 - UDP ソケットは Don't Fragment ビットを立てて送信するので、途中でフラグメントされることはありません。探索に ICMP は不要で、ICMP をフィルタするネットワークでも動作します。
 - 接続中に経路が小さくなると、大きなパケットは届かなくなり、小さなパケットは届き続けます。mqvpn は現在のサイズで数個のプローブを送って確認し、それも失われた場合は数往復（100 ms の経路で約 1 秒）で開始サイズに戻り、探索をやり直します。古いサイズで送って失われたデータは、収まるパケットで再送されます。
 - 探索が上限より下で終わった場合、10 分後に経路が大きくなっていないか、上限から探索し直します。
 
-クライアントの TUN MTU は、探索したサイズに合わせて上下します。サーバーは TUN MTU を変えず、あるクライアントにとって大きすぎるパケットには、そのクライアントのサイズを載せた ICMP Packet Too Big を返します。
+クライアントの TUN MTU は探索したサイズに合わせて上下します。サーバーは TUN MTU を変えず、あるクライアントにとって大きすぎるパケットには、そのクライアントのサイズを載せた ICMP Packet Too Big を返します。
 
 マルチパスでは各パスを探索し、接続は最も小さいパスのサイズを使います。後から追加されたパスは開始サイズから始まるため、そのパスの探索が済むまで接続は開始サイズに戻ります。検証中のパスは数に入らないため、通らないパスがあっても接続のサイズは下がりません。
 
@@ -628,7 +643,7 @@ JSON 設定の場合：
 echo '{"cmd":"add_user","name":"carol","key":"carol-secret"}' | nc 127.0.0.1 9090
 ```
 
-ユーザーに固定の VPN アドレスを割り当てるには `"ip"` を追加します（サーバーの VPN サブネット内のアドレスにしてください）：
+ユーザーに固定の VPN アドレスを割り当てるには `"ip"` を追加します（サーバーの VPN サブネット内のアドレスにしてください）。
 
 ```bash
 echo '{"cmd":"add_user","name":"carol","key":"carol-secret","ip":"10.0.0.10"}' | nc 127.0.0.1 9090
@@ -662,7 +677,7 @@ echo '{"cmd":"get_stats"}' | nc 127.0.0.1 9090
 echo '{"cmd":"get_status"}' | nc 127.0.0.1 9090
 ```
 
-整形された出力には組み込みの status コマンドも使えます：
+整形された出力には組み込みの status コマンドも使えます。
 
 ```bash
 mqvpn --status --control-port 9090
@@ -672,7 +687,7 @@ mqvpn --status --control-port 9090
 
 ## systemd
 
-deb パッケージや install.sh でインストール済みの場合、systemd ユニットは自動的に配置されます。クライアントのユニットは `mqvpn` deb に、サーバーのユニットは `mqvpn-server` deb に含まれます。ソースからビルドした場合は手動でインストールします：
+deb パッケージや install.sh でインストール済みの場合、systemd ユニットは自動的に配置されます。クライアントのユニットは `mqvpn` deb に、サーバーのユニットは `mqvpn-server` deb に含まれます。ソースからビルドした場合は手動でインストールします。
 
 ```bash
 sudo cmake --install build --prefix /usr/local
@@ -682,7 +697,7 @@ sudo cmake --install build --prefix /usr/local
 
 `mqvpn-server` deb がセットアップの失敗を報告した場合、`server.conf` は作成されず、サーバーも起動していません。インストール時に表示されたエラーを修正してから、`sudo dpkg-reconfigure mqvpn-server` を実行してください。ポートなどインストール時の回答が使われますが、環境変数で指定した設定は保持されないため、`sudo env MQVPN_SUBNET=10.8.0.0/24 dpkg-reconfigure mqvpn-server` のように再度指定してください。エラーが報告されなければ `sudo systemctl enable --now mqvpn-server` を実行します。起動時に自動で開始しない場合は `sudo systemctl start mqvpn-server` を実行してください。
 
-`mqvpn-server` deb または install.sh でインストールした場合は `/etc/mqvpn/server.conf` が自動生成されており、クライアントが使う認証キーが含まれています。サンプルで置き換えずにこのファイルを編集し、変更を反映するためにサーバーを再起動します：
+`mqvpn-server` deb または install.sh でインストールした場合は `/etc/mqvpn/server.conf` が自動生成されており、クライアントが使う認証キーが含まれています。サンプルで置き換えずにこのファイルを編集し、変更を反映するためにサーバーを再起動します。
 
 ```bash
 sudo vi /etc/mqvpn/server.conf
@@ -691,7 +706,7 @@ sudo systemctl restart mqvpn-server
 
 サーバーが起動時に自動で開始されない場合（インストール時に自動起動をオフにした場合など）は、`sudo systemctl enable mqvpn-server` を実行してください。
 
-`server.conf` がない場合（ソースからビルドした場合など）は、サンプルをコピーします：
+`server.conf` がない場合（ソースからビルドした場合など）は、サンプルをコピーします。
 
 ```bash
 sudo cp /etc/mqvpn/server.conf.example /etc/mqvpn/server.conf
@@ -701,7 +716,7 @@ sudo systemctl enable --now mqvpn-server
 
 ### クライアント（テンプレートユニット）
 
-クライアントはテンプレートユニットを使用します。インスタンス名が設定ファイル名に対応します：
+クライアントはテンプレートユニットを使用します。インスタンス名が設定ファイル名に対応します。
 
 ```bash
 sudo cp /etc/mqvpn/client.conf.example /etc/mqvpn/client-home.conf

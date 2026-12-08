@@ -10,6 +10,7 @@ if [ "$1" = configure ] && [ -d /etc/mqvpn ] &&
 fi
 ldconfig
 systemctl daemon-reload 2>/dev/null || true
+systemd-sysusers mqvpn.conf 2>/dev/null || true
 
 # CMake replaces @MQVPN_DEB_SPLIT_VERSION@ (configure_file).
 if [ "$1" = configure ] && [ -n "$2" ] && dpkg --compare-versions "$2" lt "@MQVPN_DEB_SPLIT_VERSION@~"; then

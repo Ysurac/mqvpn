@@ -110,14 +110,18 @@ static char g_s_all_file[FAKE_CMD_PATH_MAX];
 static void
 setup_fixture(fake_cmd_env_t *e)
 {
-    const char *body = "case \"$3\" in\n"
-                       "  -D) exit 1 ;;\n"
-                       "  -S)\n"
-                       "    if [ -n \"$4\" ]; then f=\"$MQVPN_FAKE_IPT_S_CHAIN_FILE\";\n"
-                       "    else f=\"$MQVPN_FAKE_IPT_S_ALL_FILE\"; fi\n"
-                       "    [ -n \"$f\" ] && cat \"$f\"\n"
-                       "    ;;\n"
-                       "esac";
+    /* "-S MQVPN-KS-<pid>" asks whether the chain is still there. It exits
+     * with KS_FAKE_LIST_STATUS, by default 1: no such chain. */
+    const char *body =
+        "case \"$3\" in\n"
+        "  -D) exit 1 ;;\n"
+        "  -S)\n"
+        "    case \"$4\" in MQVPN-KS-*) exit ${KS_FAKE_LIST_STATUS:-1} ;; esac\n"
+        "    if [ -n \"$4\" ]; then f=\"$MQVPN_FAKE_IPT_S_CHAIN_FILE\";\n"
+        "    else f=\"$MQVPN_FAKE_IPT_S_ALL_FILE\"; fi\n"
+        "    [ -n \"$f\" ] && cat \"$f\"\n"
+        "    ;;\n"
+        "esac";
     fake_cmd_install(e, "iptables", body);
     fake_cmd_install(e, "ip6tables", body);
 }
@@ -520,6 +524,30 @@ test_gating_noops(fake_cmd_env_t *e)
     ASSERT_TRUE(log[0] == '\0', "inactive cleanup runs no commands");
 }
 
+/* ================================================================
+ * 6. rules that survive their removal are reported, not called removed
+ * ================================================================ */
+static void
+test_cleanup_reports_leftover(fake_cmd_env_t *e)
+{
+    fake_cmd_reset(e);
+    platform_ctx_t p;
+    init_ctx(&p, "203.0.113.9");
+    ASSERT_EQ_INT(setup_killswitch(&p), 0, "leftover: setup rc");
+
+    setenv("KS_FAKE_LIST_STATUS", "0", 1);
+    cleanup_killswitch(&p);
+    ASSERT_EQ_INT(p.killswitch_active, 1, "rules still in place keep killswitch_active");
+
+    setenv("KS_FAKE_LIST_STATUS", "4", 1); /* could not list, e.g. the lock */
+    cleanup_killswitch(&p);
+    ASSERT_EQ_INT(p.killswitch_active, 1, "a listing that failed does not mean gone");
+
+    unsetenv("KS_FAKE_LIST_STATUS");
+    cleanup_killswitch(&p);
+    ASSERT_EQ_INT(p.killswitch_active, 0, "a removal that worked clears it");
+}
+
 int
 main(void)
 {
@@ -542,6 +570,7 @@ main(void)
     test_drop_after_other_instances(&e);
     test_flush_stale(&e);
     test_gating_noops(&e);
+    test_cleanup_reports_leftover(&e);
 
     fake_cmd_env_cleanup(&e);
 

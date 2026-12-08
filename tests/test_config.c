@@ -1062,6 +1062,56 @@ test_dns_empty_entries(void)
     ASSERT_EQ_STR(cfg.dns_servers[1], "8.8.8.8", "dns[1] after empty");
 }
 
+/* The loaders keep DNS entries as written: a client checks them at startup
+ * (mqvpn_config_dns_server_ok), and a server never reads them. */
+static void
+test_dns_loads_as_written(void)
+{
+    char *path = write_tmp("[Interface]\nListen = 0.0.0.0:443\nDNS = dns.example\n"
+                           "[Auth]\nKey = k\n");
+    mqvpn_file_config_t cfg;
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(mqvpn_config_load(&cfg, path), 0, "server ini with a host name in DNS");
+    unlink(path);
+    ASSERT_EQ_INT(cfg.n_dns, 1, "ini dns count");
+    ASSERT_EQ_STR(cfg.dns_servers[0], "dns.example", "ini dns kept");
+
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(
+                      &cfg, "{\"listen\":\"0.0.0.0:443\",\"dns\":[\"dns.example\"]}"),
+                  0, "server json with a host name in dns");
+    ASSERT_EQ_STR(cfg.dns_servers[0], "dns.example", "json dns kept");
+}
+
+/* DNS servers reach root commands and files: only IP addresses pass. */
+static void
+test_dns_server_ok(void)
+{
+    static const char *const good[] = {"1.1.1.1", "2606:4700::1111", "::1"};
+    for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++)
+        ASSERT_TRUE(mqvpn_config_dns_server_ok(good[i]), good[i]);
+    static const char *const bad[] = {
+        "dns.example",
+        "1.1.1.1 8.8.8.8",
+        "-x",
+        "fe80::1%eth0",
+        "1.1.1.1\nnameserver 6.6.6.6",
+        "",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        ASSERT_TRUE(!mqvpn_config_dns_server_ok(bad[i]), bad[i]);
+}
+
+/* Windows passes the TUN name to netsh inside double quotes. */
+static void
+test_win_tun_name_ok(void)
+{
+    ASSERT_TRUE(mqvpn_config_win_tun_name_ok("mqvpn0"), "plain tun name");
+    ASSERT_TRUE(mqvpn_config_win_tun_name_ok("My VPN 1"), "tun name with spaces");
+    ASSERT_TRUE(!mqvpn_config_win_tun_name_ok("a\" static 6.6.6.6 primary"),
+                "tun name with a quote");
+}
+
 static void
 test_semicolon_comment(void)
 {
@@ -3365,6 +3415,66 @@ test_redundant_ini_bool(void)
 }
 
 static void
+test_client_mgmt_defaults(void)
+{
+    mqvpn_file_config_t c;
+    mqvpn_config_defaults(&c);
+    ASSERT_EQ_INT(c.client_mgmt_enabled, 0, "client_mgmt off by default");
+    ASSERT_EQ_INT(c.client_mgmt_persistent, 0, "client_mgmt_persistent off by default");
+    ASSERT_EQ_STR(c.client_mgmt_endpoint, "", "client_mgmt_endpoint default empty");
+    ASSERT_EQ_INT(c.client_mgmt_socket_mode, 0660, "client_mgmt_socket_mode default");
+    ASSERT_EQ_STR(c.client_mgmt_socket_group, "",
+                  "client_mgmt_socket_group default empty");
+}
+
+/* An invalid mode keeps the default instead of becoming some other mode. */
+static void
+test_client_mgmt_socket_mode(void)
+{
+    static const struct {
+        const char *v;
+        int want;
+    } cases[] = {{"0640", 0640}, {"640", 0640},   {"00000660", 0660}, {"7777", 07777},
+                 {"abc", 0660},  {"10000", 0660}, {"0660x", 0660},    {"689", 0660}};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char ini[64], json[96];
+        snprintf(ini, sizeof(ini), "[ClientManagement]\nSocketMode = %s\n", cases[i].v);
+        snprintf(json, sizeof(json), "{\"client_mgmt_socket_mode\":\"%s\"}", cases[i].v);
+        char *path = write_tmp(ini);
+        mqvpn_file_config_t c;
+        mqvpn_config_defaults(&c);
+        ASSERT_EQ_INT(mqvpn_config_load(&c, path), 0, "SocketMode: INI load ok");
+        unlink(path);
+        ASSERT_EQ_INT(c.client_mgmt_socket_mode, cases[i].want, cases[i].v);
+        mqvpn_config_defaults(&c);
+        ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(&c, json), 0,
+                      "SocketMode: JSON load ok");
+        ASSERT_EQ_INT(c.client_mgmt_socket_mode, cases[i].want, cases[i].v);
+    }
+}
+
+/* A truncated group name would be a different valid group. */
+static void
+test_client_mgmt_long_values_rejected(void)
+{
+    char *path = write_tmp("[ClientManagement]\n"
+                           "SocketGroup = abcdefghijklmnopqrstuvwxyz0123456\n");
+    mqvpn_file_config_t c;
+    mqvpn_config_defaults(&c);
+    ASSERT_EQ_INT(mqvpn_config_load(&c, path), 0, "long mgmt values: load ok");
+    unlink(path);
+    ASSERT_EQ_STR(c.client_mgmt_socket_group, "", "33-char SocketGroup is ignored");
+
+    path = write_tmp("[ClientManagement]\n"
+                     "SocketGroup = abcdefghijklmnopqrstuvwxyz012345\n");
+    mqvpn_config_defaults(&c);
+    ASSERT_EQ_INT(mqvpn_config_load(&c, path), 0, "max-length mgmt values: load ok");
+    unlink(path);
+    ASSERT_EQ_STR(c.client_mgmt_socket_group, "abcdefghijklmnopqrstuvwxyz012345",
+                  "32-char SocketGroup kept");
+}
+
+static void
 test_json_bool_strict(void)
 {
     /* A bool key must be a JSON true/false; a string such as "on" (or even
@@ -3388,6 +3498,24 @@ test_json_bool_strict(void)
 }
 
 #define PARITY_PIN "I7FvtHlDziB1xdZGyn_LS3mEDKTQoCGvgGp4_4HRzvM"
+
+static void
+test_redundant_dedup_default_true(void)
+{
+    mqvpn_file_config_t c;
+    mqvpn_config_defaults(&c);
+    ASSERT_EQ_INT(c.redundant_dedup, 1, "defaults redundant_dedup");
+
+    mqvpn_config_defaults(&c);
+    char *path = write_tmp("[Multipath]\n");
+    ASSERT_EQ_INT(mqvpn_config_load(&c, path), 0, "empty ini");
+    unlink(path);
+    ASSERT_EQ_INT(c.redundant_dedup, 1, "empty ini redundant_dedup");
+
+    mqvpn_config_defaults(&c);
+    ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(&c, "{}"), 0, "empty json");
+    ASSERT_EQ_INT(c.redundant_dedup, 1, "empty json redundant_dedup");
+}
 
 static void
 test_ini_json_scalar_parity(void)
@@ -3422,6 +3550,12 @@ test_ini_json_scalar_parity(void)
                       "MaxSessionsPerUser = 3\n"
                       "[Control]\n"
                       "Listen = 127.0.0.2:9091\n"
+                      "[ClientManagement]\n"
+                      "Enabled = true\n"
+                      "Persistent = true\n"
+                      "Endpoint = /run/mqvpn/parity.sock\n"
+                      "SocketMode = 0640\n"
+                      "SocketGroup = mqvpnparity\n"
                       "[Multipath]\n"
                       "Scheduler = min_srtt\n"
                       "AllowClientScheduler = true\n"
@@ -3435,6 +3569,7 @@ test_ini_json_scalar_parity(void)
                       "SyncPathLabels = false\n"
                       "PushPathLabels = true\n"
                       "Redundant = true\n"
+                      "RedundantDedup = false\n"
                       "Bbr2FastConvergence = false\n"
                       "Bbr2RttvarCompensation = false\n"
                       "[Reorder]\n"
@@ -3493,6 +3628,11 @@ test_ini_json_scalar_parity(void)
                        "\"max_clients\":120,"
                        "\"max_sessions_per_user\":3,"
                        "\"control_listen\":\"127.0.0.2:9091\","
+                       "\"client_mgmt_enabled\":true,"
+                       "\"client_mgmt_persistent\":true,"
+                       "\"client_mgmt_endpoint\":\"/run/mqvpn/parity.sock\","
+                       "\"client_mgmt_socket_mode\":\"0640\","
+                       "\"client_mgmt_socket_group\":\"mqvpnparity\","
                        "\"scheduler\":\"min_srtt\","
                        "\"allow_client_scheduler\":true,"
                        "\"request_server_scheduler\":true,"
@@ -3505,6 +3645,7 @@ test_ini_json_scalar_parity(void)
                        "\"sync_path_labels\":false,"
                        "\"push_path_labels\":true,"
                        "\"redundant\":true,"
+                       "\"redundant_dedup\":false,"
                        "\"bbr2_fast_convergence\":false,"
                        "\"bbr2_rttvar_compensation\":false,"
                        "\"reorder\":{"
@@ -3580,6 +3721,8 @@ test_ini_json_scalar_parity(void)
     ASSERT_EQ_INT(a.push_path_labels, b.push_path_labels, "parity push_path_labels");
     ASSERT_EQ_INT(a.redundant, 1, "parity ini redundant");
     ASSERT_EQ_INT(b.redundant, 1, "parity json redundant");
+    ASSERT_EQ_INT(a.redundant_dedup, 0, "parity ini redundant_dedup");
+    ASSERT_EQ_INT(b.redundant_dedup, 0, "parity json redundant_dedup");
     ASSERT_EQ_STR(a.auth_key, b.auth_key, "parity auth_key");
     ASSERT_EQ_STR(a.server_auth_key, b.server_auth_key, "parity server_auth_key");
     ASSERT_EQ_INT(a.reorder.mode, b.reorder.mode, "parity reorder mode");
@@ -3597,6 +3740,24 @@ test_ini_json_scalar_parity(void)
                   "parity allow_client_scheduler");
     ASSERT_EQ_INT(a.request_server_scheduler, b.request_server_scheduler,
                   "parity request_server_scheduler");
+    ASSERT_EQ_INT(a.client_mgmt_enabled, b.client_mgmt_enabled,
+                  "parity client_mgmt_enabled");
+    ASSERT_EQ_INT(a.client_mgmt_enabled, 1, "parity client_mgmt_enabled is non-default");
+    ASSERT_EQ_INT(a.client_mgmt_persistent, b.client_mgmt_persistent,
+                  "parity client_mgmt_persistent");
+    ASSERT_EQ_INT(a.client_mgmt_persistent, 1,
+                  "parity client_mgmt_persistent is non-default");
+    ASSERT_EQ_STR(a.client_mgmt_endpoint, b.client_mgmt_endpoint,
+                  "parity client_mgmt_endpoint");
+    ASSERT_EQ_STR(a.client_mgmt_endpoint, "/run/mqvpn/parity.sock",
+                  "parity client_mgmt_endpoint is non-default");
+    ASSERT_EQ_INT(a.client_mgmt_socket_mode, 0640, "INI client_mgmt_socket_mode");
+    ASSERT_EQ_INT(a.client_mgmt_socket_mode, b.client_mgmt_socket_mode,
+                  "parity client_mgmt_socket_mode");
+    ASSERT_EQ_STR(a.client_mgmt_socket_group, b.client_mgmt_socket_group,
+                  "parity client_mgmt_socket_group");
+    ASSERT_EQ_STR(a.client_mgmt_socket_group, "mqvpnparity",
+                  "parity client_mgmt_socket_group is non-default");
     ASSERT_EQ_INT(a.hybrid.enabled, b.hybrid.enabled, "parity hybrid enabled");
     ASSERT_EQ_INT(a.hybrid.tcp_mode, b.hybrid.tcp_mode, "parity hybrid tcp_mode");
     ASSERT_EQ_INT((int)a.hybrid.tcp_max_flows, (int)b.hybrid.tcp_max_flows,
@@ -4232,6 +4393,9 @@ main(void)
     test_case_insensitive_section();
     test_unknown_section();
     test_dns_empty_entries();
+    test_dns_loads_as_written();
+    test_dns_server_ok();
+    test_win_tun_name_ok();
     test_semicolon_comment();
 
     /* kill switch tests */
@@ -4357,7 +4521,11 @@ main(void)
     test_hybrid_egress_acl_json();
 
     /* INI/JSON scalar-key parity */
+    test_client_mgmt_defaults();
+    test_client_mgmt_socket_mode();
+    test_client_mgmt_long_values_rejected();
     test_ini_json_scalar_parity();
+    test_redundant_dedup_default_true();
     test_redundant_ports_ini_json();
     test_redundant_ini_bool();
     test_json_bool_strict();

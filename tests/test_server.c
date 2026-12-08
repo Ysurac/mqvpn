@@ -38,6 +38,7 @@
 #include "mqvpn_bind_posix.h"
 #include "mqvpn_internal.h"
 #include "mqvpn_server_internal.h"
+#include "dgram_ctx.h"
 #include <xquic/xquic.h>
 #include <time.h>
 
@@ -462,8 +463,8 @@ TEST(server_lifecycle_path_mtu_v6_minimum)
         {1280, 1, 1500, 0, MQVPN_ERR_INVALID_ARG},
         {1377, 1, 0, 0, MQVPN_ERR_INVALID_ARG},
         {1378, 1, 0, 0, MQVPN_OK},
-        {1385, 1, 0, 1, MQVPN_ERR_INVALID_ARG},
-        {1386, 1, 0, 1, MQVPN_OK},
+        {1378 + MQVPN_REORDER_HDR_LEN - 1, 1, 0, 1, MQVPN_ERR_INVALID_ARG},
+        {1378 + MQVPN_REORDER_HDR_LEN, 1, 0, 1, MQVPN_OK},
         {0, 1, 0, 0, MQVPN_OK},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -1958,8 +1959,12 @@ TEST(client_path_mtu_v6_minimum)
     static const struct {
         int path_mtu, reorder, v6, ok;
     } cases[] = {
-        {1280, 0, 0, 1}, {1280, 0, 1, 0}, {1377, 0, 1, 0},
-        {1378, 0, 1, 1}, {1385, 1, 1, 0}, {1386, 1, 1, 1},
+        {1280, 0, 0, 1},
+        {1280, 0, 1, 0},
+        {1377, 0, 1, 0},
+        {1378, 0, 1, 1},
+        {1378 + MQVPN_REORDER_HDR_LEN - 1, 1, 1, 0},
+        {1378 + MQVPN_REORDER_HDR_LEN, 1, 1, 1},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         loopback_t lb;
@@ -2170,11 +2175,11 @@ TEST(server_reorder_mtu_only_when_negotiated)
     ASSERT_EQ(cli, cli_off);
     ASSERT_EQ(svr, svr_off);
 
-    /* Both on: negotiated, so every stamped packet carries the 8-byte
-     * header (MQVPN_REORDER_HDR_LEN) and both ends make room for it. */
+    /* Both on: negotiated, so every stamped packet carries the
+     * reorder header (MQVPN_REORDER_HDR_LEN) and both ends make room for it. */
     reorder_mtu_run(MQVPN_REORDER_ON, MQVPN_REORDER_ON, &cli, &svr);
-    ASSERT_EQ(cli, cli_off - 8);
-    ASSERT_EQ(svr, svr_off - 8);
+    ASSERT_EQ(cli, cli_off - MQVPN_REORDER_HDR_LEN);
+    ASSERT_EQ(svr, svr_off - MQVPN_REORDER_HDR_LEN);
 }
 
 TEST(server_session_quic_loopback)
@@ -4126,6 +4131,279 @@ TEST(server_dgram_queue_drops_counted)
     loopback_teardown(&lb);
 }
 
+/* ── Datagram dispatch on the Context ID ── */
+
+/* One loopback tunnel; then one HTTP Datagram of the given Context ID goes to
+ * the server's receive callback. ip_off is where the inner IPv4 packet starts
+ * in payload (SIZE_MAX: none); its source is set to the client's tunnel
+ * address, known once the tunnel is up. Returns how many packets reached the
+ * TUN. */
+static int
+ctx_dgram_run(mqvpn_reorder_mode_t cli_mode, mqvpn_reorder_mode_t svr_mode,
+              uint64_t ctx_id, uint8_t *payload, size_t len, size_t ip_off,
+              mqvpn_reorder_stats_t *before, mqvpn_reorder_stats_t *after)
+{
+    loopback_t lb;
+    g_lb_server_reorder = svr_mode;
+    loopback_setup(&lb, cli_mode == MQVPN_REORDER_ON ? tweak_reorder_on : NULL);
+    loopback_pump_until(&lb, done_established, 10000);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 1);
+    uint32_t off = g_cli_tunnel_info.assigned_ip[3]; /* pool 10.0.0.0/24 */
+    if (ip_off != SIZE_MAX)
+        memcpy(payload + ip_off + 12, g_cli_tunnel_info.assigned_ip, 4);
+    ASSERT_EQ(mqvpn_server_get_reorder_stats(lb.svr, before), 0);
+    int calls = g_tun_output_called;
+    ASSERT_EQ(mqvpn_server_test_dgram_read(lb.svr, off, ctx_id, payload, len), 0);
+    int n = g_tun_output_called - calls;
+    ASSERT_EQ(mqvpn_server_get_reorder_stats(lb.svr, after), 0);
+    loopback_teardown(&lb);
+    g_lb_server_reorder = MQVPN_REORDER_OFF;
+    return n;
+}
+
+/* [flags][seq48][1000-byte IPv4/UDP packet] for Context ID 2 */
+static size_t
+ctx2_payload(uint8_t *buf, uint64_t seq)
+{
+    uint8_t pkt[1000];
+    uplink_pkt(pkt);
+    mqvpn_reorder_wire_encode(buf, 0, seq);
+    memcpy(buf + MQVPN_REORDER_HDR_LEN, pkt, sizeof(pkt));
+    return MQVPN_REORDER_HDR_LEN + sizeof(pkt);
+}
+
+TEST(server_ctx2_registered_delivered)
+{
+    mqvpn_reorder_stats_t b, a;
+    uint8_t buf[MQVPN_REORDER_HDR_LEN + 1000];
+    size_t n = ctx2_payload(buf, 0);
+    ASSERT_EQ(ctx_dgram_run(MQVPN_REORDER_ON, MQVPN_REORDER_ON, MQVPN_CTX_REORDER, buf, n,
+                            MQVPN_REORDER_HDR_LEN, &b, &a),
+              1);
+    ASSERT_EQ(a.delivered_count, b.delivered_count + 1);
+}
+
+TEST(server_ctx2_unregistered_dropped)
+{
+    /* server Reorder on, the client did not advertise it */
+    mqvpn_reorder_stats_t b, a;
+    uint8_t buf[MQVPN_REORDER_HDR_LEN + 1000];
+    size_t n = ctx2_payload(buf, 0);
+    ASSERT_EQ(ctx_dgram_run(MQVPN_REORDER_OFF, MQVPN_REORDER_ON, MQVPN_CTX_REORDER, buf,
+                            n, MQVPN_REORDER_HDR_LEN, &b, &a),
+              0);
+    ASSERT_EQ(memcmp(&a, &b, sizeof(a)), 0);
+}
+
+TEST(server_ctx0_non_ip_dropped)
+{
+    /* an old v1 frame: type 0x01, flags, seq48, then the packet */
+    mqvpn_reorder_stats_t b, a;
+    uint8_t buf[8 + 1000] = {0x01};
+    uint8_t pkt[1000];
+    uplink_pkt(pkt);
+    memcpy(buf + 8, pkt, sizeof(pkt));
+    ASSERT_EQ(ctx_dgram_run(MQVPN_REORDER_ON, MQVPN_REORDER_ON, MQVPN_CTX_IP, buf,
+                            sizeof(buf), 8, &b, &a),
+              0);
+    ASSERT_EQ(memcmp(&a, &b, sizeof(a)), 0);
+}
+
+TEST(server_ctx2_short_dropped)
+{
+    mqvpn_reorder_stats_t b, a;
+    uint8_t buf[MQVPN_REORDER_HDR_LEN - 1] = {0};
+    ASSERT_EQ(ctx_dgram_run(MQVPN_REORDER_ON, MQVPN_REORDER_ON, MQVPN_CTX_REORDER, buf,
+                            sizeof(buf), SIZE_MAX, &b, &a),
+              0);
+    ASSERT_EQ(memcmp(&a, &b, sizeof(a)), 0);
+}
+
+/* ── Context ID 4: redundant-copy dedup ── */
+
+static void
+tweak_redundant_dedup(mqvpn_config_t *cfg)
+{
+    ASSERT_EQ(mqvpn_config_set_redundant(cfg, 1, NULL, 0), MQVPN_OK);
+}
+
+static void
+tweak_redundant_dedup_reconnect(mqvpn_config_t *cfg)
+{
+    tweak_redundant_dedup(cfg);
+    mqvpn_config_set_reconnect(cfg, 1, 3600);
+}
+
+static void
+tweak_redundant_no_dedup(mqvpn_config_t *cfg)
+{
+    tweak_redundant_dedup(cfg);
+    ASSERT_EQ(mqvpn_config_set_redundant_dedup(cfg, 0), MQVPN_OK);
+}
+
+static void
+tweak_server_dedup_off(mqvpn_config_t *cfg)
+{
+    ASSERT_EQ(mqvpn_config_set_redundant_dedup(cfg, 0), MQVPN_OK);
+}
+
+/* [seq32][1000-byte IPv4/UDP packet from the client's tunnel address] */
+static size_t
+ctx4_payload(uint8_t *buf, uint32_t seq)
+{
+    uint8_t pkt[1000];
+    uplink_pkt(pkt);
+    buf[0] = (uint8_t)(seq >> 24);
+    buf[1] = (uint8_t)(seq >> 16);
+    buf[2] = (uint8_t)(seq >> 8);
+    buf[3] = (uint8_t)seq;
+    memcpy(buf + MQVPN_DEDUP_HDR_LEN, pkt, sizeof(pkt));
+    return MQVPN_DEDUP_HDR_LEN + sizeof(pkt);
+}
+
+/* The one client's dedup counters, as get_status reports them. */
+static void
+dedup_counters(loopback_t *lb, uint64_t *dropped, uint64_t *too_old)
+{
+    mqvpn_internal_client_dedup_t d[2];
+    int n = 0;
+    ASSERT_EQ(mqvpn_server_get_client_dedup(lb->svr, d, 2, &n), 0);
+    ASSERT_EQ(n, 1);
+    *dropped = d[0].dedup_dropped;
+    *too_old = d[0].dedup_too_old;
+}
+
+/* Feeds Context ID 4 payload `seq` to the server; returns what reached the TUN. */
+static int
+ctx4_feed(loopback_t *lb, uint32_t seq)
+{
+    uint8_t buf[MQVPN_DEDUP_HDR_LEN + 1000];
+    size_t n = ctx4_payload(buf, seq);
+    int calls = g_tun_output_called;
+    ASSERT_EQ(mqvpn_server_test_dgram_read(lb->svr, g_cli_tunnel_info.assigned_ip[3],
+                                           MQVPN_CTX_DEDUP, buf, n),
+              0);
+    return g_tun_output_called - calls;
+}
+
+TEST(server_ctx4_first_passes_copy_dropped)
+{
+    loopback_t lb;
+    loopback_setup(&lb, tweak_redundant_dedup);
+    loopback_pump_until(&lb, done_established, 10000);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 1);
+    ASSERT_EQ(mqvpn_client_test_conn_peer_dedup(lb.cli), 1);
+    uint64_t dr, old;
+    ASSERT_EQ(ctx4_feed(&lb, 7), 1);
+    ASSERT_EQ(ctx4_feed(&lb, 7), 0);
+    dedup_counters(&lb, &dr, &old);
+    ASSERT_EQ(dr, 1);
+    ASSERT_EQ(old, 0);
+    loopback_teardown(&lb);
+}
+
+TEST(server_ctx4_too_old_counted)
+{
+    loopback_t lb;
+    loopback_setup(&lb, tweak_redundant_dedup);
+    loopback_pump_until(&lb, done_established, 10000);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 1);
+    uint64_t dr, old;
+    ASSERT_EQ(ctx4_feed(&lb, 1000000), 1);
+    ASSERT_EQ(ctx4_feed(&lb, 0), 0);
+    dedup_counters(&lb, &dr, &old);
+    ASSERT_EQ(dr, 0);
+    ASSERT_EQ(old, 1);
+    loopback_teardown(&lb);
+}
+
+TEST(server_ctx4_unregistered_dropped)
+{
+    /* the client is not redundant, so it did not advertise */
+    loopback_t lb;
+    loopback_setup(&lb, NULL);
+    loopback_pump_until(&lb, done_established, 10000);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 1);
+    uint64_t dr, old;
+    ASSERT_EQ(ctx4_feed(&lb, 0), 0);
+    ASSERT_EQ(ctx4_feed(&lb, 0), 0);
+    dedup_counters(&lb, &dr, &old);
+    ASSERT_EQ(dr, 0);
+    ASSERT_EQ(old, 0);
+    loopback_teardown(&lb);
+}
+
+TEST(server_ctx4_short_dropped)
+{
+    loopback_t lb;
+    loopback_setup(&lb, tweak_redundant_dedup);
+    loopback_pump_until(&lb, done_established, 10000);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 1);
+    uint8_t buf[MQVPN_DEDUP_HDR_LEN] = {0};
+    int calls = g_tun_output_called;
+    ASSERT_EQ(mqvpn_server_test_dgram_read(lb.svr, g_cli_tunnel_info.assigned_ip[3],
+                                           MQVPN_CTX_DEDUP, buf, sizeof(buf)),
+              0);
+    ASSERT_EQ(g_tun_output_called - calls, 0);
+    uint64_t dr, old;
+    dedup_counters(&lb, &dr, &old);
+    ASSERT_EQ(dr, 0);
+    ASSERT_EQ(old, 0);
+    /* a short frame did not use up the window: seq 0 still passes */
+    ASSERT_EQ(ctx4_feed(&lb, 0), 1);
+    loopback_teardown(&lb);
+}
+
+TEST(server_dedup_off_no_echo)
+{
+    loopback_t lb;
+    g_lb_server_tweak = tweak_server_dedup_off;
+    loopback_setup(&lb, tweak_redundant_dedup);
+    g_lb_server_tweak = NULL;
+    loopback_pump_until(&lb, done_established, 10000);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 1);
+    ASSERT_EQ(mqvpn_client_test_conn_peer_dedup(lb.cli), 0);
+    ASSERT_EQ(ctx4_feed(&lb, 0), 0);
+    loopback_teardown(&lb);
+}
+
+TEST(server_client_dedup_off_no_advertise)
+{
+    loopback_t lb;
+    loopback_setup(&lb, tweak_redundant_no_dedup);
+    loopback_pump_until(&lb, done_established, 10000);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 1);
+    ASSERT_EQ(mqvpn_client_test_conn_peer_dedup(lb.cli), 0);
+    ASSERT_EQ(ctx4_feed(&lb, 0), 0);
+    loopback_teardown(&lb);
+}
+
+TEST(server_new_connection_starts_empty_window)
+{
+    loopback_t lb;
+    loopback_setup(&lb, tweak_redundant_dedup_reconnect);
+    loopback_pump_until(&lb, done_established, 10000);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 1);
+    uint64_t dr, old;
+    ASSERT_EQ(ctx4_feed(&lb, 0), 1);
+    ASSERT_EQ(ctx4_feed(&lb, 0), 0);
+    dedup_counters(&lb, &dr, &old);
+    ASSERT_EQ(dr, 1);
+
+    ASSERT_EQ(mqvpn_client_test_kill_conn(lb.cli), 0);
+    loopback_pump_until(&lb, done_client_reconnecting, 5000);
+    ASSERT_EQ(mqvpn_client_connect(lb.cli), MQVPN_OK);
+    loopback_pump_until(&lb, done_second_tunnel, 10000);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 2);
+    ASSERT_EQ(mqvpn_client_test_conn_peer_dedup(lb.cli), 1);
+
+    dedup_counters(&lb, &dr, &old);
+    ASSERT_EQ(dr, 0);
+    ASSERT_EQ(old, 0);
+    ASSERT_EQ(ctx4_feed(&lb, 0), 1);
+    loopback_teardown(&lb);
+}
+
 /* UDP 5000 -> 443 from outside to the client's tunnel address. */
 static void
 downlink_udp_pkt(uint8_t pkt[1000])
@@ -4196,6 +4474,7 @@ TEST(server_queue_drops_leave_no_reorder_gap)
     loopback_pump_until(&lb, done_established, 10000);
     ASSERT_EQ(g_cli_tunnel_ready_called, 1);
     uint32_t off = g_cli_tunnel_info.assigned_ip[3]; /* pool 10.0.0.0/24 */
+    ASSERT_EQ(mqvpn_client_set_tun_active(lb.cli, 1, -1), MQVPN_OK);
 
     uint8_t pkt[1000];
     downlink_udp_pkt(pkt);
@@ -4214,6 +4493,11 @@ TEST(server_queue_drops_leave_no_reorder_gap)
     ASSERT_EQ((int64_t)st.dgram_sent, 2000 - dropped);
     ASSERT_EQ(mqvpn_server_test_reorder_next_seq(lb.svr, off, pkt, sizeof(pkt)),
               (int64_t)st.dgram_sent);
+    /* the stamped packets travelled on Context ID 2 and the client's engine
+     * took them */
+    mqvpn_reorder_stats_t rs;
+    ASSERT_EQ(mqvpn_client_get_reorder_stats(lb.cli, &rs), 0);
+    ASSERT_EQ(rs.delivered_count > 0, 1);
     loopback_teardown(&lb);
 }
 
@@ -5043,6 +5327,17 @@ main(void)
     run_client_reconnect_drops_dgram_queue();
     run_loopback_key_exchange_is_post_quantum();
     run_server_dgram_queue_drops_counted();
+    run_server_ctx2_registered_delivered();
+    run_server_ctx2_unregistered_dropped();
+    run_server_ctx0_non_ip_dropped();
+    run_server_ctx2_short_dropped();
+    run_server_ctx4_first_passes_copy_dropped();
+    run_server_ctx4_too_old_counted();
+    run_server_ctx4_unregistered_dropped();
+    run_server_ctx4_short_dropped();
+    run_server_dedup_off_no_echo();
+    run_server_client_dedup_off_no_advertise();
+    run_server_new_connection_starts_empty_window();
     run_server_tunnel_stream_closed_while_queued();
     run_server_queue_drops_leave_no_reorder_gap();
 

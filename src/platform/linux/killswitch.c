@@ -346,6 +346,27 @@ killswitch_tun_down(platform_ctx_t *p)
     p->ks_tun_v6 = 0;
 }
 
+/* Whether one family's chain survived its removal. Only iptables saying
+ * that there is no such chain (status 1) counts as gone: a listing that
+ * could not run says nothing about the rules. */
+static int
+family_left(const platform_ctx_t *p, int v6)
+{
+    const char *ipt = v6 ? "ip6tables" : "iptables";
+    const char *list[] = {ipt, "-w", KS_LOCK_WAIT_SEC, "-S", p->ks_chain, NULL};
+    pid_t pid = helper_spawn(list, (helper_opts_t){.stdout_fd = -1, .discard_output = 1});
+    int status = pid < 0 ? -1 : helper_wait_status(pid);
+    if (status == 1) return 0;
+    LOG_ERR("kill switch rules %s; remove them with: %s -D OUTPUT -j %s -m comment "
+            "--comment %s; %s -D OUTPUT -j DROP -m comment --comment %s; %s -F %s; "
+            "%s -X %s",
+            status == 0 ? "could not be removed and still block traffic"
+                        : "could not be checked and may still block traffic",
+            ipt, p->ks_chain, p->ks_comment, ipt, p->ks_comment, ipt, p->ks_chain, ipt,
+            p->ks_chain);
+    return 1;
+}
+
 void
 cleanup_killswitch(platform_ctx_t *p)
 {
@@ -355,6 +376,12 @@ cleanup_killswitch(platform_ctx_t *p)
      * and a partial ip6tables install is covered without bookkeeping. */
     remove_family(p, 0);
     remove_family(p, 1);
+    /* The removal commands also fail when a firewall reload already took the
+     * rules, so what counts is whether the chain is still there. While it
+     * is, killswitch_active stays set: the caller reads it as the failure. */
+    int left = family_left(p, 0);
+    if (p->ks_v6_active && family_left(p, 1)) left = 1;
+    if (left) return;
     p->ks_server_rule[0] = '\0';
     p->ks_tun_name[0] = '\0';
     p->ks_tun_v6 = 0;
@@ -445,9 +472,15 @@ flush_stale_family(int v6)
         char *end = NULL;
         long pid = strtol(chain + strlen(KS_CHAIN_PREFIX), &end, 10);
         if (!end || (*end != '\0' && *end != ' ')) continue;
-        if (!pid_is_stale(pid)) continue;
         if (*end == ' ') *end = '\0';
-        LOG_WRN("kill switch: removing stale %s chain %s", bin, chain);
+        if (!pid_is_stale(pid)) {
+            LOG_WRN("%s: kill switch %s is kept, pid %ld is running; it blocks what "
+                    "leaves outside that client's tunnel",
+                    bin, chain, pid);
+            continue;
+        }
+        LOG_WRN("%s: kill switch %s was left by a client that is gone, removing it", bin,
+                chain);
         const char *flush[] = {"-F", chain, NULL};
         (void)run_iptables(v6, 1, flush);
         const char *del[] = {"-X", chain, NULL};

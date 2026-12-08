@@ -1,6 +1,6 @@
 # はじめに
 
-mqvpn は MASQUE CONNECT-IP (RFC 9484) と、Multipath QUIC をベースとしたL3 マルチパス VPN です。
+mqvpn は MASQUE CONNECT-IP (RFC 9484) と Multipath QUIC をベースとしたL3 マルチパス VPN です。
 
 ## インストール
 
@@ -24,7 +24,7 @@ sudo apt install ./mqvpn_${V}_$A.deb ./mqvpn-server_${V}_$A.deb
 
 インストール時に認証キーと、QR コード付きの接続リンクが表示されます（[クイックスタート](#クイックスタート)を参照）。あとから `sudo mqvpn-server-info` で再表示できます。
 
-インストール中には、クライアント用サブネットは、デフォルトの `10.0.0.0/24` がサーバーのネットワークと重なる場合のみ、ポートは UDP 443 がすでに使用中の場合のみ尋ねます。自動化などで事前に値を指定するには、次のようにします。
+インストール中に尋ねるのは、デフォルトの `10.0.0.0/24` がサーバーのネットワークと重なる場合のクライアント用サブネットと、UDP 443 がすでに使用中の場合のポートだけです。自動化などで事前に値を指定するには、次のようにします。
 
 ```bash
 echo 'mqvpn-server mqvpn-server/subnet string 10.8.0.0/24' | sudo debconf-set-selections
@@ -115,7 +115,7 @@ docker exec -it mqvpn mqvpn-server-info
 | `MQVPN_SUBNET` | クライアント用の IPv4 サブネット | `10.0.0.0/24` |
 | `MQVPN_SUBNET6` | クライアント用の IPv6 サブネット | 自動生成 |
 
-`MQVPN_HOST` 以外の 3 つは、最初の起動で設定を作るときだけ使われます。
+`MQVPN_HOST` 以外の 3 つは最初の起動で設定を作るときだけ使われます。
 それ以降に変えるときは、ボリュームの `server.conf` を編集します。
 値が正しくないと（数字でないポートなど）、設定を作ったあとでもコンテナは起動しません。
 
@@ -259,7 +259,7 @@ sudo mqvpn --connect 'mqvpn://203.0.113.5:443?key=YOUR_KEY&pin=YOUR_PIN' \
 - Let's Encrypt などの認証局の証明書を使っている場合、リンクに `pin` は入りません。ホストは証明書の最初の DNS 名（または `--host` で指定した名前）になり、クライアントは通常どおり証明書を検証します。
 - リンクのアドレスはサーバー自身のアドレスです。それがプライベートアドレスの場合（AWS・GCP などのクラウドや、家庭用ルーターの内側）、`mqvpn-server-info` は外部サービス（`ifconfig.me`）にサーバーの公開アドレスを 1 回だけ問い合わせます。サーバーのインターフェースが公開アドレスを持つ場合（多くの VPS）は、何も問い合わせません。アドレスを自分で指定して問い合わせを避けるには `sudo mqvpn-server-info --host ADDR[:PORT]` を使います。問い合わせに失敗すると、この方法を案内するヒントが表示されます。
 - リンクに入るのは、サーバー共通の認証キー（`[Auth] Key`）です。ユーザーごとに鍵を分けている場合（`User = NAME:KEY`）は、`sudo mqvpn-server-info --user NAME` でユーザーごとのリンクを作れます。ピンはどのユーザーでも同じです。対象は設定ファイルに書かれたユーザーで、コントロール API だけで追加したユーザーは対象外です。
-- QR コードは、リンクを持ち運ぶための手段です。QR リーダーで読み取ると `mqvpn://…` の文字列が表示されます。Android アプリと iOS アプリはこのリンクに対応しています。スマートフォンのカメラで QR コードを読み取って `mqvpn://` のリンクを開くか、リンクをコピーして **Paste connection link**（セットアップ画面、または Settings › Server にあります）をタップしてください。サーバーを変更する前に、アプリが確認します。カメラアプリでリンクが開かない場合は、文字列をコピーして貼り付けてください。
+- QR コードはリンクを持ち運ぶための手段です。QR リーダーで読み取ると `mqvpn://…` の文字列が表示されます。Android アプリと iOS アプリはこのリンクに対応しています。スマートフォンのカメラで QR コードを読み取って `mqvpn://` のリンクを開くか、リンクをコピーして **Paste connection link**（セットアップ画面、または Settings › Server にあります）をタップしてください。サーバーを変更する前に、アプリが確認します。カメラアプリでリンクが開かない場合は、文字列をコピーして貼り付けてください。
 
 ### リンクを使わない場合
 
@@ -304,7 +304,7 @@ mqvpn --mode client|server [options]
   --backup-path IFACE    バックアップインターフェース（どの --path も使えないときだけ通信）
   --auth-key KEY         PSK 認証
   --user NAME:KEY[:IP]   ユーザー個別の PSK。IP でそのユーザーの VPN アドレスを固定（複数指定可、サーバー）
-  --dns ADDR             DNS サーバー（複数指定可）
+  --dns ADDR             DNS サーバーの IP アドレス（複数指定可）
   --tls-server-name NAME TLS SNI / 証明書検証名（クライアント）
   --insecure             信頼されていない証明書を受け入れる（テスト用）
   --pinned-pubkey PINS   この公開鍵を持つサーバーのみ受け入れる（クライアント）
@@ -327,6 +327,8 @@ mqvpn --mode client|server [options]
   --control-addr ADDR    Control API のバインドアドレス（デフォルト: 127.0.0.1）
   --status               サーバーの稼働状況を Control API 経由で表示して終了
   --log-level LVL        ログレベル（debug|info|warn|error）
+  --log-file PATH        ログを端末ではなく PATH に書く
+  --service              Windows のサービスとして動く（Windows、--config と併用）
   --no-reconnect         自動再接続を無効化（クライアント）
   --kill-switch          VPN 外への通信を遮断（クライアント）
   --no-manage-routes     ホストのルーティングテーブルを変更しない（クライアント）
@@ -337,8 +339,10 @@ mqvpn --mode client|server [options]
 
 `--config` を指定した場合、`--mode` は設定ファイル内容から自動判定されます。CLI 引数は設定ファイルの値を上書きします。
 
+`--log-file PATH` を指定すると、mqvpn はログをそのファイルに書きます。ファイルが 1 MiB に達すると `PATH.1` に名前を変え（古い `PATH.1` は置き換えられます）、新しいファイルに書き始めます。Linux と macOS では、新しく作るログファイルを読めるのは所有者とそのグループだけです。ファイルを開けない場合、mqvpn は起動しません。`--service` は Windows の[デスクトップ用サービス](./desktop-service)で使います。`--log-file` を指定しなければ、ログは `C:\ProgramData\mqvpn\logs\client.log` に書かれます。
+
 ## 次のステップ
 
-- [ビルド](./building) — Linux、Windows、Android でのソースからのビルド
-- [設定](./configuration) — 設定ファイルリファレンス
-- [マルチパス](./multipath) — マルチパスのセットアップとスケジューラオプション
+- [ビルド](./building): Linux、Windows、Android でのソースからのビルド
+- [設定](./configuration): 設定ファイルリファレンス
+- [マルチパス](./multipath): マルチパスのセットアップとスケジューラオプション

@@ -5,7 +5,7 @@
  * libmqvpn — Multipath QUIC VPN library
  *
  * Public API header (single file).
- * Version: 0.21.0 (callback ABI version 3)
+ * Version: 0.22.0 (callback ABI version 3)
  *
  * Thread safety: All functions must be called from a single thread
  * (the "tick thread"). Debug builds assert this (ASSERT_TICK_THREAD inside the library).
@@ -38,7 +38,7 @@ extern "C" {
 /* ─── Version ─── */
 
 #define MQVPN_VERSION_MAJOR 0
-#define MQVPN_VERSION_MINOR 21
+#define MQVPN_VERSION_MINOR 22
 #define MQVPN_VERSION_PATCH 0
 
 /* ─── ABI ─── */
@@ -687,6 +687,14 @@ typedef struct {
     /* Reconnect control — appended under ABI 2 (additive struct_size
      * growth; older callers with a shorter struct leave this NULL). */
     void (*reconnect_scheduled)(int delay_sec, void *user_ctx);
+
+    /* Redundant mode — appended under ABI 3 (additive struct_size growth;
+     * OPTIONAL). paused = 1 when no path can carry the stream alone and
+     * copies stop; 0 when copies resume. Called on the tick thread. No call
+     * with 0 is made when a connection ends while paused; each new
+     * connection starts unpaused, so a consumer clears its own paused state
+     * when the connection ends. */
+    void (*redundant_copies)(int paused, void *user_ctx);
 } mqvpn_client_callbacks_t;
 
 #define MQVPN_CLIENT_CALLBACKS_INIT                      \
@@ -848,6 +856,11 @@ MQVPN_API int mqvpn_config_set_reinjection_deadline_params(mqvpn_config_t *cfg,
 #define MQVPN_REDUNDANT_MAX_PORTS 16
 MQVPN_API int mqvpn_config_set_redundant(mqvpn_config_t *cfg, int enabled,
                                          const uint16_t *ports, size_t n_ports);
+
+/* Duplicate removal for redundant mode (client and server; default on): the
+ * server forwards only the first copy of each packet. Returns
+ * MQVPN_ERR_INVALID_ARG for a NULL cfg. */
+MQVPN_API int mqvpn_config_set_redundant_dedup(mqvpn_config_t *cfg, int enabled);
 MQVPN_API int mqvpn_config_set_log_level(mqvpn_config_t *cfg, mqvpn_log_level_t level);
 MQVPN_API int mqvpn_config_set_multipath(mqvpn_config_t *cfg, int enable);
 MQVPN_API int mqvpn_config_set_reconnect(mqvpn_config_t *cfg, int enable,
@@ -1372,6 +1385,24 @@ MQVPN_API int mqvpn_client_get_stats(const mqvpn_client_t *client, mqvpn_stats_t
  * old handle is simply absent from the list. */
 MQVPN_API int mqvpn_client_get_paths(const mqvpn_client_t *client, mqvpn_path_info_t *out,
                                      int max_paths, int *n_paths);
+
+typedef struct {
+    uint32_t struct_size;
+    mqvpn_path_handle_t handle; /* equals the handle mqvpn_client_get_paths() reports */
+    /* stats stays the last member (it grows by appending): new per-path fields go
+     * into mqvpn_path_stats_t, not here. */
+    mqvpn_path_stats_t
+        stats; /* all zero (struct_size aside) while xquic has no live path */
+} mqvpn_client_path_stats_t;
+
+/* Per-path xquic metrics for the slots mqvpn_client_get_paths() lists, in the
+ * same order and count. stride is the caller's element size, normally
+ * sizeof(mqvpn_client_path_stats_t): each element gets min(stride, library
+ * sizeof) bytes and the next starts stride bytes on. A stride too small to
+ * hold the handle is MQVPN_ERR_INVALID_ARG. */
+MQVPN_API int mqvpn_client_get_path_stats(const mqvpn_client_t *client,
+                                          mqvpn_client_path_stats_t *out, size_t stride,
+                                          int max_paths, int *n_paths);
 
 MQVPN_API int mqvpn_client_get_interest(const mqvpn_client_t *client,
                                         mqvpn_interest_t *out);

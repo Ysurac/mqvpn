@@ -364,13 +364,23 @@ mqvpn_dns_apply(mqvpn_dns_t *dns)
                 dns->resolv_path);
     }
 
-    /* Backup original resolv.conf */
+    /* Backup original resolv.conf. resolv.conf is only overwritten once the
+     * original is in the backup: without it a stop could not put the user's
+     * file back. A host with no resolv.conf gets an empty backup, which the
+     * stop restores as an empty file. */
     char *orig = NULL;
     size_t orig_len = 0;
-    if (read_whole_file(dns->resolv_path, &orig, &orig_len) < 0 ||
-        write_file_atomic(dns->backup_path, orig, orig_len) < 0) {
-        LOG_WRN("dns: could not backup %s (file may not exist)", dns->resolv_path);
-        /* Continue anyway — new installation may not have resolv.conf */
+    if (read_whole_file(dns->resolv_path, &orig, &orig_len) < 0 && errno != ENOENT) {
+        LOG_ERR("dns: cannot read %s: %m, leaving it untouched", dns->resolv_path);
+        release_lock(dns, 0);
+        return -1;
+    }
+    if (write_file_atomic(dns->backup_path, orig ? orig : "", orig_len) < 0) {
+        LOG_ERR("dns: cannot back up %s to %s: %m, leaving it untouched",
+                dns->resolv_path, dns->backup_path);
+        free(orig);
+        release_lock(dns, 0);
+        return -1;
     }
     free(orig);
 
@@ -406,7 +416,9 @@ mqvpn_dns_restore(mqvpn_dns_t *dns)
         return;
     }
 
-    if (restore_backup(dns) < 0) {
+    /* A failure leaves the backup for the next start to restore from. */
+    dns->restore_failed = restore_backup(dns) < 0;
+    if (dns->restore_failed) {
         LOG_ERR("dns: failed to restore %s from %s", dns->resolv_path, dns->backup_path);
     } else {
         LOG_INF("dns: restored %s", dns->resolv_path);

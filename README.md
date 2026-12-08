@@ -113,7 +113,7 @@ https://github.com/user-attachments/assets/9862b717-a00f-4faf-a098-0e10d912b8a5
 ## Features
 
 - **Multipath** — Bind multiple interfaces (WiFi + LTE, dual ISP). Seamless failover and bandwidth aggregation via WLB or WRTT scheduler.
-- **Standards-based** — the tunnel is MASQUE CONNECT-IP (RFC 9484) over Multipath QUIC. Optional extensions (hybrid TCP lane, reorder) are negotiated in-band; the wire stays standard when they are off.
+- **Standards-based** — the tunnel is MASQUE CONNECT-IP (RFC 9484) over Multipath QUIC. Optional extensions (hybrid TCP lane, reorder, redundant-mode dedup) are negotiated in-band, and the per-packet ones use RFC 9484 Context IDs.
 - **Dual-stack** — IPv4 + IPv6 inside the tunnel.
 - **Multi-Platform** — Available on Linux (server/client), Windows (client only), macOS (client only) and Android (client only) support.
 - **PSK auth** — Pre-shared key over TLS 1.3.
@@ -1292,7 +1292,7 @@ mqvpn [--config PATH] --mode client|server [options]
   --backup-path IFACE    Standby interface, no traffic while a --path interface works (repeatable)
   --auth-key KEY         PSK authentication
   --user NAME:KEY[:IP]   Add server user credential; IP fixes the user's VPN address (repeatable)
-  --dns ADDR             DNS server (repeatable)
+  --dns ADDR             DNS server IP address (repeatable)
   --insecure             Accept untrusted certs (testing only)
   --pinned-pubkey PINS   Accept only a server with this public key (see "Pinning the server key")
     --cipher LIST          TLS cipher suites list (colon-separated)

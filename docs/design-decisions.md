@@ -256,6 +256,8 @@ Out of scope:
 
 FEC is a separate, sender-side mechanism in another layer.
 
+Datagram extensions are told apart by the RFC 9484 Context ID; see §17.
+
 ## §9 Spec compliance, draft-21 and xquic naming (2026-05)
 
 IETF RFC/draft compliance is the top priority. Never make a library change
@@ -405,3 +407,202 @@ names byte for byte). The first duplicate key in one object wins; for
 same-named entries in the `users` array the last wins, which is a separate
 rule. Replies keep the key order and types of the original string literals
 (DD §14); a reply over 1 MiB becomes the `response too large` envelope.
+
+## §16 Client management IPC: JSON-RPC over AF_UNIX, layered (2026-10)
+
+The client's management endpoint speaks JSON-RPC 2.0, one request per line,
+over an AF_UNIX socket. The
+protocol core (`src/mgmt/`, `src/common/ipc/`) knows neither libevent nor any
+platform; the connection layer (`mgmt_conn.c`) never touches the socket file;
+the listener owns it; `mqvpnctl` links neither libmqvpn, xquic nor libevent.
+Each layer is testable alone, and `scripts/lint/check_mgmt_layering.sh`
+enforces the directions. The listener reaches the socket by name after
+`bind()` (`chmod`, `chown`, `unlink`), so it refuses a parent directory that
+anyone but root or its own user owns, or that group or others can write
+(the directory it creates itself is `0755`); on Windows the DACL rule below
+is the same check. Inside that directory the listener still removes only what
+is provably its own: a stale socket goes only when the lock file's record
+names it and, on POSIX, nothing answers on it (an inode number can be reused;
+a Windows file id is not), and a
+lock file that holds anything but a record is left alone. The socket's group is set explicitly (`SocketGroup`, else the
+client's effective group), because BSD gives a new file the directory's group.
+On Windows the listener creates `%ProgramData%\mqvpn` with a DACL that allows only
+SYSTEM and Administrators, refuses an existing directory whose owner or ACL differs,
+and stamps the same DACL on the socket, plus connect access for the local group
+named by `SocketGroup` (DD §19); `SocketMode` is ignored there.
+Permission is the listener's role, stamped on the connection,
+not a per-call check. There is no fixed buffer: one response is in flight per
+connection, and a per-loop request budget keeps the data plane running while
+clients flood the socket.
+
+## §17 Datagram Context IDs and redundant-mode dedup (2026-12)
+
+Datagram extensions are told apart by the RFC 9484 Context ID, never by
+looking at the payload. The IDs in use are listed in `src/dgram_ctx.h`:
+
+- 0: an IP packet (RFC 9484 §6). A Context ID 0 payload that does not start
+  with an IP version nibble is dropped.
+- 2: a sequenced packet for Reorder, with a 7-byte header, `[flags][seq48]`,
+  before the IP packet. Unknown flag bits are sent as 0 and ignored on
+  receipt.
+- 4: a redundant-mode copy, with a 4-byte header, `[seq32]`, before the IP
+  packet.
+
+A new ID is even (client-allocated, RFC 9484 §5) and at most 63, so it is a
+single varint byte and the datagram queue can rewrite it in place when a
+queued frame loses its header; a static assert in `src/dgram_ctx.h`
+holds each ID to this. A context is registered by a request header: the
+server accepts Context ID 2 only from a client that sent `mqvpn-reorder: v2`
+and Context ID 4 only from one that sent `mqvpn-dedup: v1`. The client
+accepts Context ID 2 only when it sent `mqvpn-reorder: v2` (it drops Context
+ID 4: the server never sends it), and sends Context ID 2 or 4 only when the
+server's answer echoed the header. A peer that does not answer gets a tunnel
+without that extension.
+
+Redundant mode sends each selected uplink packet on every path, so the
+server sees several copies. With dedup the client numbers each packet with a
+32-bit sequence number and the server forwards the first copy of each number
+and drops later ones, so the application behind the server sees each packet
+once. It covers the client-to-server direction only; the server never sends
+Context ID 4. `RedundantDedup = false` on either end, or an older peer,
+leaves the copies to reach the application.
+
+The server keeps a sliding window of the last 262144 sequence numbers per
+tunnel. A packet whose number is behind the window cannot be told from a copy
+of an older one, so it is dropped and counted as `dedup_too_old` (dropped
+copies are `dedup_dropped`); forwarding it could deliver a duplicate. The
+window sets a capacity rule: redundant packets per second times the delay
+difference between the paths must stay below 262144.
+
+The client takes the sequence number when a send is accepted, not when the
+frame is built. A frame the datagram queue drops therefore leaves no gap in
+the numbering, and no older number leaves after a newer one.
+
+The header costs 4 bytes of the datagram. The client's tunnel MTU is smaller
+by the larger of the enabled extension headers, so with Reorder (7 bytes)
+also negotiated dedup takes nothing more; redundant packets do not go through
+Reorder. On a tunnel with an inner IPv6 address the inner packet must still
+fit the IPv6 minimum MTU of 1280. When the datagram capacity is below 1284,
+the 4 bytes do not fit, and the client turns dedup off for that connection
+instead of failing the tunnel. Without dedup the tunnel still works and the
+only cost is that copies reach the application, whereas an IPv6 tunnel below
+1280 cannot work at all. The client logs one line when it turns dedup off. It
+stays off for the rest of the connection, because a frame already made plain
+at the queue exit never gets its header back. While the capacity is not known
+yet, dedup is not used and nothing is decided. The server's tunnel MTU is not
+reduced, because it never sends Context ID 4.
+
+## §18 Client session control: answer at once, read the result from status (2026-12)
+
+With `[ClientManagement] Persistent`, the client process outlives its
+sessions and the management endpoint starts and stops them
+(`session.connect`, `session.disconnect`, `session.reconnect`). Each of these
+methods validates the request, schedules the work and answers at once; the
+reply never carries the outcome. The scheduled stop or start runs before the
+next request on any connection is dispatched (`session_ctl_flush()`), so a
+request never observes half of an operation. The reply is queued on the
+caller's connection before the work runs, and on that connection it precedes
+every event the request causes, because a notification is written only when
+the connection's output is empty. Nothing more is promised: the reply can
+reach the caller after the start, and nothing orders it against another
+connection. A program that needs to know which start a status or an event is
+about reads the session generation instead (below). A program learns
+the result the same way it learns every other change: `status.get` reads
+`connected`, or a state other than `connected` with a `last_error`, and the
+`session.*` events tell the same story. A deferred reply would need a
+per-request state that survives the session it waits for, and a second path
+for the result that status and events already carry; one path keeps the
+protocol core free of session lifetimes. `mqvpnctl connect` and `reconnect`
+build their wait on this: they poll `status.get` until the session settles.
+
+Persistent mode is opt-in. The default mode keeps its behaviour, exit codes
+and log lines, and offers no `session` capability: the session methods
+answer `unsupported`. Both modes still run every session through the same
+controller (`src/platform/common/session_ctl.c`), which owns the scheduled
+work, the session's config, the exit request and the management side of the
+client callbacks; the modes differ only in what a closed session leads to
+(the process exits, or it waits for the next `session.connect`). The three
+desktop platforms keep their own start and stop, which differ in what they
+set up on the host; the controller only calls them, and the destroy contract
+(DD §2) holds for every stop.
+
+A session's settings come from the startup configuration or from a client
+config object passed with `session.connect`. The object goes through the same
+loader and checks as a JSON config file at startup and stands alone: defaults
+plus the object, nothing from the startup file or the command line except the
+`client_mgmt_*` keys and `log_level`, which belong to the process. Values
+that are reset per session (last error, reconnect count, connection times,
+the applied scheduler) live in one per-session block that each start
+clears; the process uptime and the event log continue across sessions.
+
+Each run of the client process has an `instance_id`, and each session start
+has a number, the session generation; together they name a session.
+`session.connect` and `session.reconnect` return the number, `status.get`
+reports it, and every event record carries it. Only the client knows when a
+session starts, so the client numbers the starts; inferring them from event
+names would leave every program to repeat the same guesswork. The controller
+reserves the number when it accepts the request, because the reply is built
+before the start runs, and publishes it in `begin()`, just before the start:
+a reconnect emits the old session's teardown events before `begin()`, and
+publishing at accept would stamp them with the new number. The number is
+never decremented, so a reserved number that is never published leaves a
+gap; programs may rely on numbers that strictly increase, not on steps of 1.
+The members are plain CMP 1.0 members with no capability: a capability names
+a group of methods, and these members are part of 1.0, so there is nothing to
+announce.
+
+An event record is stored as JSON text, which `events.list` and
+`events.notify` both reuse, so the event log stamps the generation into the
+record in `mgmt_events_emit()`, from the value `mgmt_events_set_generation()`
+holds; no emit call site knows about it. `instance_id` is 16 bytes from
+libevent's secure random generator, written as hex digits. It is made in
+`mgmt_runtime_start()`, which already carries the failure policy of the
+endpoint (persistent mode exits, the default mode carries on without the
+endpoint); `mgmt_runtime_init()` cannot fail and its callers do not check it.
+
+The dispatch batch ends after a request that left work scheduled
+(`mgmt_control_t.pending`), and the next loop turn runs I/O before the timer
+that runs the work, so the reply is normally written before a blocking start
+(name resolution, helper processes) holds the loop. This is not promised:
+under load, or when the peer's buffer is full, the start can go first, which
+is why programs correlate by generation and not by arrival order. Holding the
+work until the reply drains would need a second mechanism, with a fallback
+for a stalled peer, for a guarantee no program needs.
+
+## §19 One management socket, role `user` (2026-12)
+
+A desktop app runs as an ordinary user, and the client it controls runs as
+a system service: `mqvpn-desktop.service` on Linux, the LaunchDaemon
+`dev.mp0rta.mqvpn.client` on macOS, the service `mqvpn` on Windows. The app
+reaches the client through the one management socket. Its connections have
+the role `user`, and every CMP 1.0 method needs only `user`, so the socket's
+permissions alone decide who may use the API: root or Administrators, and
+the members of `SocketGroup`. A member is trusted like the owner of the
+machine: `session.connect` lets them choose the server, the DNS servers and
+the routes. That fits a personal computer, which is the case this design
+serves.
+
+The role `admin` stays in the dispatcher. A method that needs it waits for a
+second socket that only administrators can open. Stamping `admin` on the one
+socket, or lowering such a method to `user`, would give it to every group
+member. For the same reason, config values that reach root's commands and
+files (`resolv.conf`, `netsh`) are checked before a session starts: `dns`
+takes only IP address literals, and on Windows `tun_name` takes no `"`. A
+group member can send a config through `session.connect`.
+
+On Windows the group must be a local group of this computer (an alias SID
+whose domain is the computer name). A domain group or a `BUILTIN` alias such
+as `Users` would hand the socket to accounts whose membership is not managed
+on this machine, so the listener logs one warning and keeps the socket
+administrators-only. The group's ACE grants `FILE_WRITE_DATA`, which a
+connect needs, on the socket only; the directory keeps its SYSTEM and
+Administrators DACL, and a member passes it with the "Bypass traverse
+checking" right that Windows gives every user by default. Where a policy
+removes that right, members cannot connect; the directory ACL is not widened
+for it.
+
+A service has no terminal, so the client writes its own log file
+(`--log-file`, and by default under `--service`) and moves it to `.1` at
+1 MiB. A rotator that renames the file cannot be used: macOS `newsyslog`
+cannot make the client reopen it, and the client would keep writing to the
+renamed file.

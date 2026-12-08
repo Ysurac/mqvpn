@@ -78,6 +78,8 @@ static mqvpn_internal_client_reinject_t g_reinject_tmpl; /* configured per test 
 static int g_reinject_n = 1;           /* copies the reinject getter returns */
 static int g_sched_n = 1;              /* entries the sched getter returns */
 static char g_sched_label[16] = "wlb"; /* scheduler name each entry carries */
+static uint64_t g_dedup_dropped = 0;   /* dedup counters every entry carries */
+static uint64_t g_dedup_too_old = 0;
 static char g_sched_vpn_ip[16] = "10.0.0.7";
 static char g_sched_vpn_ip6[46] = "";
 
@@ -301,6 +303,20 @@ mqvpn_server_set_path_weight_by_iface(mqvpn_server_t *s, const char *user,
              iface ? iface : "");
     g_srv_set_weight_iface_weight = weight;
     return g_srv_set_weight_iface_rc;
+}
+
+int
+mqvpn_server_get_client_dedup(const mqvpn_server_t *s, mqvpn_internal_client_dedup_t *out,
+                              int max, int *n)
+{
+    (void)s;
+    int k = g_client_info_n < max ? g_client_info_n : max;
+    for (int i = 0; i < k; i++) {
+        out[i].dedup_dropped = g_dedup_dropped;
+        out[i].dedup_too_old = g_dedup_too_old;
+    }
+    *n = k;
+    return 0;
 }
 
 int
@@ -939,6 +955,21 @@ TEST(get_status_one_client_with_path)
     ASSERT_CONTAINS(resp, "\"endpoint\":\"1.2.3.4:443\",\"vpn_ip\":\"10.0.0.7\","
                           "\"vpn_ip6\":\"\",\"scheduler\":\"wlb\"");
     g_client_info_n = 0;
+}
+
+TEST(get_status_dedup_counters)
+{
+    memset(&g_client_info_tmpl, 0, sizeof(g_client_info_tmpl));
+    strcpy(g_client_info_tmpl.username, "alice");
+    g_client_info_n = 1;
+    g_dedup_dropped = 12;
+    g_dedup_too_old = 3;
+    char resp[8192];
+    call_dispatch("{\"cmd\":\"get_status\"}", resp, sizeof(resp));
+    g_dedup_dropped = g_dedup_too_old = 0;
+    g_client_info_n = 0;
+    ASSERT_CONTAINS(resp, "\"dedup_dropped\":12");
+    ASSERT_CONTAINS(resp, "\"dedup_too_old\":3");
 }
 
 /* Sched getter shorter than the client list (or failing): unknown. */
@@ -2065,6 +2096,7 @@ seed_worst_case(void)
     g_client_info_n = MQVPN_ADDR_POOL_MAX;
     g_reinject_n = MQVPN_ADDR_POOL_MAX;
     g_sched_n = MQVPN_ADDR_POOL_MAX;
+    g_dedup_dropped = g_dedup_too_old = UINT64_MAX;
     memset(g_sched_label, 's', 15);
     g_sched_label[15] = '\0';
     memset(g_sched_vpn_ip, '4', 15);
@@ -2458,6 +2490,7 @@ main(void)
     run_get_status_empty();
     run_get_status_one_client_with_path();
     run_get_status_scheduler_missing();
+    run_get_status_dedup_counters();
     run_get_status_reinject_matched_path_id();
     run_get_status_reinject_mismatched_path_id();
     run_get_status_client_mode_not_connected();

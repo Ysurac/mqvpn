@@ -26,6 +26,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "dgram_ctx.h"  /* MQVPN_CTX_IP, MQVPN_CTX_REORDER */
 #include "icmp.h"       /* mqvpn_icmp_send_v4/_v6, mqvpn_ptb_bucket_t */
 #include "reorder_tx.h" /* mqvpn_reorder_tx_peek, MQVPN_REORDER_HDR_LEN */
 
@@ -81,7 +82,7 @@ mqvpn_rgate_decide(mqvpn_reorder_tx_t *reorder_tx, int peer_reorder_supported,
         if (act == MQVPN_REORDER_TX_STAMP) {
             return MQVPN_RGATE_STAMP;
         } else if (act == MQVPN_REORDER_TX_DROP_MTU) {
-            /* MQVPN_REORDER_HDR_LEN (8) + len exceeds the DATAGRAM payload:
+            /* MQVPN_REORDER_HDR_LEN + len exceeds the DATAGRAM payload:
              * advertise the reorder-reduced effective MTU. */
             *out_mtu =
                 udp_mss > MQVPN_REORDER_HDR_LEN ? udp_mss - MQVPN_REORDER_HDR_LEN : 0;
@@ -130,9 +131,7 @@ mqvpn_rgate_restamp(mqvpn_reorder_tx_t *reorder_tx, int peer_reorder_supported,
     if (rv == MQVPN_RGATE_STAMP) {
         memcpy(frame + off, peek->hdr, MQVPN_REORDER_HDR_LEN);
     } else if (rv == MQVPN_RGATE_RAW) {
-        memmove(frame + MQVPN_REORDER_HDR_LEN, frame, off);
-        *out = frame + MQVPN_REORDER_HDR_LEN;
-        *out_len = len - MQVPN_REORDER_HDR_LEN;
+        mqvpn_dgram_strip_ext(frame, len, off, MQVPN_REORDER_HDR_LEN, out, out_len);
     }
     return rv;
 }
@@ -140,7 +139,7 @@ mqvpn_rgate_restamp(mqvpn_reorder_tx_t *reorder_tx, int peer_reorder_supported,
 static inline void
 mqvpn_rgate_unmove(uint8_t *frame, size_t off)
 {
-    memmove(frame, frame + MQVPN_REORDER_HDR_LEN, off);
+    mqvpn_dgram_unstrip_ext(frame, off, MQVPN_REORDER_HDR_LEN, MQVPN_CTX_REORDER);
 }
 
 /*

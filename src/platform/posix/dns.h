@@ -25,6 +25,7 @@ typedef struct {
     const char *resolv_path; /* default: /etc/resolv.conf */
     const char *backup_path; /* default: /etc/resolv.conf.mqvpn.bak */
     const char *lock_path;   /* default: /run/mqvpn-dns.lock */
+    int restore_failed;      /* Linux: the last restore left resolv.conf overridden */
 } mqvpn_dns_t;
 
 /* Initialize with defaults */
