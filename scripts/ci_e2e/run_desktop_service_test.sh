@@ -4,9 +4,9 @@
 # run_desktop_service_test.sh — mqvpn-desktop.service with real systemd
 #
 # The packaged desktop unit runs a persistent client whose management socket
-# is open to the mqvpn group. A drop-in replaces only ExecStart= to run the
-# shipped command inside a network namespace (the kill switch would otherwise
-# block this host); every other directive is the shipped one.
+# is open to the mqvpn group. A drop-in only adds NetworkNamespacePath= to run
+# the shipped command inside a network namespace (the kill switch would
+# otherwise block this host); every other directive is the shipped one.
 #
 # Cases:
 #   D1  start with no /etc/mqvpn and no DNS backup: active, the socket is
@@ -200,19 +200,11 @@ expect_denied() {
 
 sock_owner_mode() { stat -c '%U:%G %a' "$SOCK" 2>&1 || true; }
 
-# shipped_execstart <unit file>: the ExecStart= command as packaged
-shipped_execstart() {
-    local cmd
-    cmd=$(sed -n 's/^ExecStart=//p' "$1")
-    if [ -z "$cmd" ]; then fail "no ExecStart= in $1"; fi
-    echo "$cmd"
-}
-
-write_dropin() { # <unit> <shipped unit file>
-    local cmd
-    cmd=$(shipped_execstart "$2")
+# NetworkNamespacePath, not `ip netns exec`: setns() needs CAP_SYS_ADMIN,
+# which mqvpn-client@'s capability bounding set does not grant.
+write_dropin() { # <unit>
     mkdir -p "/run/systemd/system/$1.d"
-    printf '[Service]\nExecStart=\nExecStart=/usr/bin/ip netns exec %s %s\n' "$NS_C" "$cmd" \
+    printf '[Service]\nNetworkNamespacePath=/run/netns/%s\nReadWritePaths=/run/netns\n' "$NS_C" \
         >"/run/systemd/system/$1.d/$DROPIN_NAME"
 }
 
@@ -320,10 +312,10 @@ useradd --system --no-create-home --shell /usr/sbin/nologin "$USER_OUT"
 echo "OK: users $USER_IN (in mqvpn) and $USER_OUT"
 
 DROPINS_WRITTEN=1
-write_dropin "$DESKTOP" "$UNIT_DIR/$DESKTOP"
-write_dropin "$TEST1" "$UNIT_DIR/mqvpn-client@.service"
+write_dropin "$DESKTOP"
+write_dropin "$TEST1"
 systemctl daemon-reload
-echo "OK: drop-ins: $(sed -n 's/^ExecStart=\(..*\)/\1/p' "/run/systemd/system/$DESKTOP.d/$DROPIN_NAME")"
+echo "OK: drop-ins run both units in netns $NS_C"
 
 # ── D1: start without /etc/mqvpn and without the DNS backup ─────────────────
 
