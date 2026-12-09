@@ -190,7 +190,9 @@ int main(void) { puts(mqvpn_version_string()); return 0; }
 EOF
 check "18: gcc -lmqvpn links" gcc -o "$WORK/devtest" "$WORK/devtest.c" -lmqvpn
 check "18: libmqvpn.so.4 has no undefined symbol" no_undefined_symbols /usr/lib/libmqvpn.so.4
-check "18: the program prints $VERSION" test "$("$WORK/devtest")" = "$VERSION"
+# dev's deb version appends a date (0.22.0.20261208); the library reports X.Y.Z.
+LIB_VERSION=$(echo "$VERSION" | cut -d. -f1-3)
+check "18: the program prints $LIB_VERSION" test "$("$WORK/devtest")" = "$LIB_VERSION"
 apt_run remove mqvpn-dev || fail "apt-get remove mqvpn-dev"
 check "18: libmqvpn.so.4 stays after the removal of mqvpn-dev" test -e /usr/lib/libmqvpn.so.4
 check "18: the program still runs" "$WORK/devtest"
