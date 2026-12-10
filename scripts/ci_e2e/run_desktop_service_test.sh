@@ -7,6 +7,10 @@
 # is open to the mqvpn group. A drop-in replaces only ExecStart= to run the
 # shipped command inside a network namespace (the kill switch would otherwise
 # block this host); every other directive is the shipped one.
+# mqvpn-client@test1 joins the namespace with NetworkNamespacePath= instead,
+# as in run_systemd_test.sh: its unit bounds the capabilities to
+# CAP_NET_ADMIN and CAP_NET_RAW, and setns() in `ip netns exec` needs
+# CAP_SYS_ADMIN.
 #
 # Cases:
 #   D1  start with no /etc/mqvpn and no DNS backup: active, the socket is
@@ -216,6 +220,12 @@ write_dropin() { # <unit> <shipped unit file>
         >"/run/systemd/system/$1.d/$DROPIN_NAME"
 }
 
+write_netns_dropin() { # <unit>
+    mkdir -p "/run/systemd/system/$1.d"
+    printf '[Service]\nNetworkNamespacePath=/run/netns/%s\nReadWritePaths=/run/netns\n' "$NS_C" \
+        >"/run/systemd/system/$1.d/$DROPIN_NAME"
+}
+
 # ── Prerequisites ────────────────────────────────────────────────────────────
 
 echo "=== Prerequisites ==="
@@ -321,7 +331,7 @@ echo "OK: users $USER_IN (in mqvpn) and $USER_OUT"
 
 DROPINS_WRITTEN=1
 write_dropin "$DESKTOP" "$UNIT_DIR/$DESKTOP"
-write_dropin "$TEST1" "$UNIT_DIR/mqvpn-client@.service"
+write_netns_dropin "$TEST1"
 systemctl daemon-reload
 echo "OK: drop-ins: $(sed -n 's/^ExecStart=\(..*\)/\1/p' "/run/systemd/system/$DESKTOP.d/$DROPIN_NAME")"
 
