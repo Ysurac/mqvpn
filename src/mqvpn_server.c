@@ -66,6 +66,7 @@ _Static_assert(MQVPN_MAX_USERS >= MQVPN_ADDR_POOL_MAX - 1,
 #include "reorder_gate.h"
 #include "reorder_rx.h"
 #include "reorder_tx.h"
+#include "dgram_dedup.h"
 #ifdef MQVPN_HYBRID_TCP_EGRESS_ENABLED
 #  include "hybrid/tcp_egress.h"
 #endif
@@ -221,6 +222,11 @@ struct svr_conn_s {
     mqvpn_reorder_tx_t *reorder_tx;
     mqvpn_reorder_rx_t *reorder_rx;
     int peer_reorder_supported;
+
+    /* Redundant scheduler only: drops the extra copies of a datagram that
+     * arrive over the other paths. Created on the first datagram, freed
+     * with the session. */
+    mqvpn_dgram_dedup_t *dgram_dedup;
 
     /* Per-iface downlink weight/dscp_mask persistence — see
      * svr_path_label_t above / mqvpn_path_label.h. */
@@ -1052,6 +1058,8 @@ svr_conn_free(svr_conn_t *conn)
         mqvpn_reorder_rx_free(conn->reorder_rx);
         conn->reorder_rx = NULL;
     }
+    mqvpn_dgram_dedup_free(conn->dgram_dedup);
+    conn->dgram_dedup = NULL;
     mqvpn_dedup_rx_free(conn->dedup_rx);
     conn->dedup_rx = NULL;
     /* Release the transport scope exactly once. Clear before calling out
@@ -1161,10 +1169,10 @@ svr_lease_slot(const mqvpn_server_t *s, const char *username)
 
 /* Deregister `conn`'s session and release its pool address(es), then zero the
  * conn-scoped tunnel fields so the conn can host a fresh CONNECT-IP
- * establishment. The dedup window is always freed; the address and session
- * part is a no-op when the conn never completed an ADDRESS_ASSIGN
- * (assigned_ip zero — including after fail_release_ip). Shared by
- * cb_h3_conn_close (conn teardown) and svr_connect_ip_on_request
+ * establishment. The dedup window and the copy filter are always freed; the
+ * address and session part is a no-op when the conn never completed an
+ * ADDRESS_ASSIGN (assigned_ip zero — including after fail_release_ip). Shared
+ * by cb_h3_conn_close (conn teardown) and svr_connect_ip_on_request
  * (re-establishment after the previous tunnel stream closed) so the two
  * release paths cannot drift. */
 static void
@@ -1173,6 +1181,8 @@ svr_session_release(mqvpn_server_t *s, svr_conn_t *conn)
     /* released whether or not an address was assigned */
     mqvpn_dedup_rx_free(conn->dedup_rx);
     conn->dedup_rx = NULL;
+    mqvpn_dgram_dedup_free(conn->dgram_dedup);
+    conn->dgram_dedup = NULL;
     conn->dedup_dropped_cnt = 0;
     conn->dedup_too_old_cnt = 0;
 
@@ -3163,6 +3173,20 @@ svr_reorder_deliver(const uint8_t *pkt, size_t len, void *ctx)
     forward_inner_ip((svr_conn_t *)ctx, pkt, len);
 }
 
+/* The redundant scheduler sends every packet on every usable path, and a
+ * DATAGRAM frame carries no identifier (RFC 9221 §4), so each copy arrives
+ * here: let the first one through. `dgram` is the whole HTTP Datagram, so
+ * the Context ID is part of what makes two of them copies. */
+static int
+svr_dgram_is_copy(svr_conn_t *conn, const uint8_t *dgram, size_t len)
+{
+    if (!conn->dgram_dedup) {
+        conn->dgram_dedup = mqvpn_dgram_dedup_new(now_us() ^ (uint64_t)(uintptr_t)conn);
+        if (!conn->dgram_dedup) return 0;
+    }
+    return mqvpn_dgram_dedup_seen(conn->dgram_dedup, dgram, len, now_us());
+}
+
 static void
 cb_dgram_read(xqc_h3_conn_t *h3_conn, const void *data, size_t data_len, void *user_data,
               uint64_t ts)
@@ -3191,6 +3215,11 @@ cb_dgram_read(xqc_h3_conn_t *h3_conn, const void *data, size_t data_len, void *u
         LOG_D(s, "dgram: qsid %" PRIu64 " is not the tunnel stream; dropping", qsid);
         return;
     }
+    /* Context ID 4 carries its own sequence number: mqvpn_dedup_rx drops
+     * those copies below. */
+    if (conn->eff_sched == MQVPN_SCHED_REDUNDANT && ctx_id != MQVPN_CTX_DEDUP &&
+        svr_dgram_is_copy(conn, (const uint8_t *)data, data_len))
+        return;
     switch (ctx_id) {
     case MQVPN_CTX_IP: {
         uint8_t ver = payload_len ? (uint8_t)(payload[0] >> 4) : 0;
@@ -4279,6 +4308,7 @@ mqvpn_path_state_label(int state)
     }
 }
 
+#ifdef XQC_ENABLE_FEC
 /* Derive an operator-readable mp_state label by walking the per-path metrics
  * xquic populated. The raw xqc_conn_stats_t.mp_state field only distinguishes
  * "no multipath / not validated / validated" (values 0/2/1, see
@@ -4331,6 +4361,7 @@ derive_mp_state_label(const xqc_conn_stats_t *st)
     if (standby > 0) return "standby_only"; /* available == 0 */
     return "active_only";                   /* standby == 0 */
 }
+#endif
 
 int
 mqvpn_server_get_client_fec_stats(const mqvpn_server_t *s, const char *user,

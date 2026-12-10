@@ -67,6 +67,7 @@
 #include "reorder_rx.h"
 #include "reorder_tx.h"
 #include "redundant_tx.h"
+#include "dgram_dedup.h"
 #include "dgram_fq.h"
 
 /* ─── Constants ─── */
@@ -207,6 +208,11 @@ struct cli_conn_s {
     /* Test seam: NULL in production (the real xquic sends). */
     mqvpn_test_send_fn test_send;
     void *test_send_ud;
+
+    /* Redundant scheduler only: drops the extra copies of a datagram that
+     * arrive over the other paths. Created on the first datagram, freed on
+     * conn teardown. */
+    mqvpn_dgram_dedup_t *dgram_dedup;
 
 #ifdef MQVPN_HYBRID_TCP_LANE_ENABLED
     /* H2: lwIP TCP-lane stack. Created at tunnel-ready (needs the resolved
@@ -3114,6 +3120,22 @@ cli_reorder_deliver(const uint8_t *pkt, size_t len, void *ctx)
     forward_inner_ip((cli_conn_t *)ctx, pkt, len);
 }
 
+/* The redundant scheduler sends every packet on every usable path, and a
+ * DATAGRAM frame carries no identifier (RFC 9221 §4), so each copy arrives
+ * here: let the first one through. `dgram` is the whole HTTP Datagram, so
+ * the Context ID is part of what makes two of them copies. */
+static int
+cli_dgram_is_copy(cli_conn_t *conn, const uint8_t *dgram, size_t len)
+{
+    mqvpn_client_t *c = conn->client;
+    if (!conn->dgram_dedup) {
+        conn->dgram_dedup =
+            mqvpn_dgram_dedup_new(client_now_us(c) ^ ((uint64_t)c->conn_id << 32));
+        if (!conn->dgram_dedup) return 0;
+    }
+    return mqvpn_dgram_dedup_seen(conn->dgram_dedup, dgram, len, client_now_us(c));
+}
+
 static void
 cb_dgram_read(xqc_h3_conn_t *h3_conn, const void *data, size_t data_len, void *user_data,
               uint64_t ts)
@@ -3141,6 +3163,9 @@ cb_dgram_read(xqc_h3_conn_t *h3_conn, const void *data, size_t data_len, void *u
         LOG_D(c, "dgram: qsid %" PRIu64 " is not the tunnel stream; dropping", qsid);
         return;
     }
+    if (c->config.scheduler == MQVPN_SCHED_REDUNDANT &&
+        cli_dgram_is_copy(conn, (const uint8_t *)data, data_len))
+        return;
     switch (ctx_id) {
     case MQVPN_CTX_IP: {
         uint8_t ver = payload_len ? (uint8_t)(payload[0] >> 4) : 0;
@@ -3777,6 +3802,8 @@ cli_conn_destroy(mqvpn_client_t *c)
     }
     mqvpn_redundant_tx_free(conn->redundant_tx);
     conn->redundant_tx = NULL;
+    mqvpn_dgram_dedup_free(conn->dgram_dedup);
+    conn->dgram_dedup = NULL;
     mqvpn_dgram_fq_free(conn->dgram_fq);
     conn->dgram_fq = NULL;
 

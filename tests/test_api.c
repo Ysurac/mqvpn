@@ -6649,6 +6649,72 @@ TEST(client_ctx4_dropped)
         0);
 }
 
+/* ── Copies from the redundant scheduler (Scheduler = redundant) ── */
+
+/* How long after a datagram its copies are dropped (README, the redundant
+ * scheduler). */
+#define COPY_WINDOW_US (200 * 1000)
+
+/* The client's clock in the copy tests below. */
+static uint64_t g_copy_now_us;
+static uint64_t
+copy_clock(void *ctx)
+{
+    (void)ctx;
+    return g_copy_now_us;
+}
+
+/* The same Context ID 0 datagram twice, the second `gap_us` after the first on
+ * the client's clock, to a client with Scheduler = `sched`; returns how many
+ * times tun_output ran. */
+static int
+dgram_twice_to_client(mqvpn_scheduler_t sched, uint64_t gap_us)
+{
+    mqvpn_config_t *cfg = mqvpn_config_new();
+    mqvpn_config_set_server(cfg, "1.2.3.4", 443);
+    mqvpn_config_set_clock(cfg, copy_clock, NULL);
+    ASSERT_EQ(mqvpn_config_set_scheduler(cfg, sched), MQVPN_OK);
+    mqvpn_client_callbacks_t cbs = MQVPN_CLIENT_CALLBACKS_INIT;
+    cbs.tun_output = count_tun_output;
+    cbs.tunnel_config_ready = dummy_config_ready;
+    mqvpn_client_t *c = mqvpn_client_new(cfg, &cbs, NULL);
+    mqvpn_config_free(cfg);
+    ASSERT_NOT_NULL(c);
+    uint8_t pkt[40], frame[128];
+    size_t fw = 0;
+    rt_udp_pkt(pkt, sizeof(pkt), 5000);
+    ASSERT_EQ(xqc_h3_ext_masque_frame_udp(frame, sizeof(frame), &fw, RT_STREAM_ID,
+                                          MQVPN_CTX_IP, pkt, sizeof(pkt)),
+              XQC_OK);
+    g_dgram_tun_calls = 0;
+    g_copy_now_us = 10000000;
+    ASSERT_EQ(mqvpn_client_test_conn_alloc(c), 0);
+    ASSERT_EQ(mqvpn_client_test_set_addr(c, 4), 0);
+    ASSERT_EQ(mqvpn_client_test_dgram_read(c, frame, fw, 1), 0);
+    g_copy_now_us += gap_us;
+    ASSERT_EQ(mqvpn_client_test_dgram_read(c, frame, fw, 1), 0);
+    int n = g_dgram_tun_calls;
+    mqvpn_client_test_conn_free(c);
+    mqvpn_client_destroy(c);
+    return n;
+}
+
+TEST(client_redundant_sched_drops_copy)
+{
+    ASSERT_EQ(dgram_twice_to_client(MQVPN_SCHED_REDUNDANT, 0), 1);
+}
+
+TEST(client_redundant_sched_passes_repeat_after_window)
+{
+    /* the application's own repeat, not a copy */
+    ASSERT_EQ(dgram_twice_to_client(MQVPN_SCHED_REDUNDANT, COPY_WINDOW_US), 2);
+}
+
+TEST(client_other_sched_passes_copy)
+{
+    ASSERT_EQ(dgram_twice_to_client(MQVPN_SCHED_WLB, 0), 2);
+}
+
 /* ── Main ── */
 
 int
@@ -6968,6 +7034,9 @@ main(void)
     run_client_ctx0_non_ip_dropped();
     run_client_ctx2_short_dropped();
     run_client_ctx4_dropped();
+    run_client_redundant_sched_drops_copy();
+    run_client_redundant_sched_passes_repeat_after_window();
+    run_client_other_sched_passes_copy();
     run_set_server_addr_learns_dialed_address();
     run_set_server_addr_reads_only_what_it_is_given();
 

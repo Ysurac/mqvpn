@@ -4404,6 +4404,90 @@ TEST(server_new_connection_starts_empty_window)
     loopback_teardown(&lb);
 }
 
+/* ── Copies from the redundant scheduler (Scheduler = redundant) ── */
+
+static void
+tweak_redundant_sched(mqvpn_config_t *cfg)
+{
+    ASSERT_EQ(mqvpn_config_set_scheduler(cfg, MQVPN_SCHED_REDUNDANT), MQVPN_OK);
+}
+
+static void
+tweak_allow_client_sched(mqvpn_config_t *cfg)
+{
+    ASSERT_EQ(mqvpn_config_set_allow_client_scheduler(cfg, 1), MQVPN_OK);
+}
+
+static void
+tweak_request_redundant_sched(mqvpn_config_t *cfg)
+{
+    tweak_redundant_sched(cfg);
+    ASSERT_EQ(mqvpn_config_set_request_server_scheduler(cfg, 1), MQVPN_OK);
+}
+
+/* One loopback tunnel; then the same Context ID 0 datagram three times, as
+ * the redundant scheduler sends one per path, to the server's receive
+ * callback. Returns how many packets reached the TUN. */
+static int
+ctx0_copies_run(void (*svr_tweak)(mqvpn_config_t *cfg),
+                void (*cli_tweak)(mqvpn_config_t *cfg))
+{
+    loopback_t lb;
+    g_lb_server_tweak = svr_tweak;
+    loopback_setup(&lb, cli_tweak);
+    g_lb_server_tweak = NULL;
+    loopback_pump_until(&lb, done_established, 10000);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 1);
+    uint8_t pkt[1000];
+    uplink_pkt(pkt);
+    int calls = g_tun_output_called;
+    for (int k = 0; k < 3; k++)
+        ASSERT_EQ(mqvpn_server_test_dgram_read(lb.svr, g_cli_tunnel_info.assigned_ip[3],
+                                               MQVPN_CTX_IP, pkt, sizeof(pkt)),
+                  0);
+    int n = g_tun_output_called - calls;
+    loopback_teardown(&lb);
+    return n;
+}
+
+TEST(server_redundant_sched_drops_copies)
+{
+    ASSERT_EQ(ctx0_copies_run(tweak_redundant_sched, NULL), 1);
+}
+
+TEST(server_client_requested_redundant_sched_drops_copies)
+{
+    /* the server's own Scheduler is the default; the connection's is the one
+     * the client asked for */
+    ASSERT_EQ(ctx0_copies_run(tweak_allow_client_sched, tweak_request_redundant_sched),
+              1);
+}
+
+TEST(server_other_sched_passes_copies)
+{
+    ASSERT_EQ(ctx0_copies_run(NULL, NULL), 3);
+}
+
+TEST(server_redundant_sched_leaves_ctx4_copies_to_window)
+{
+    /* Context ID 4 copies are dropped and counted by the sequence-number
+     * window, under the redundant scheduler as under any other */
+    loopback_t lb;
+    g_lb_server_tweak = tweak_redundant_sched;
+    loopback_setup(&lb, tweak_redundant_dedup);
+    g_lb_server_tweak = NULL;
+    loopback_pump_until(&lb, done_established, 10000);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 1);
+    ASSERT_EQ(mqvpn_client_test_conn_peer_dedup(lb.cli), 1);
+    uint64_t dr, old;
+    ASSERT_EQ(ctx4_feed(&lb, 7), 1);
+    ASSERT_EQ(ctx4_feed(&lb, 7), 0);
+    dedup_counters(&lb, &dr, &old);
+    ASSERT_EQ(dr, 1);
+    ASSERT_EQ(old, 0);
+    loopback_teardown(&lb);
+}
+
 /* UDP 5000 -> 443 from outside to the client's tunnel address. */
 static void
 downlink_udp_pkt(uint8_t pkt[1000])
@@ -5338,6 +5422,10 @@ main(void)
     run_server_dedup_off_no_echo();
     run_server_client_dedup_off_no_advertise();
     run_server_new_connection_starts_empty_window();
+    run_server_redundant_sched_drops_copies();
+    run_server_client_requested_redundant_sched_drops_copies();
+    run_server_other_sched_passes_copies();
+    run_server_redundant_sched_leaves_ctx4_copies_to_window();
     run_server_tunnel_stream_closed_while_queued();
     run_server_queue_drops_leave_no_reorder_gap();
 
