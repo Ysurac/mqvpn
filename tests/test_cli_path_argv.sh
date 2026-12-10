@@ -19,7 +19,7 @@ if [ ! -x "$MQVPN" ]; then
 fi
 
 # Discover the configured cap by asking for one too many. We mirror the
-# expected message format from src/main.c:248. The cap value is the only
+# expected message format from parse_args() in src/main.c. The cap value is the only
 # number the binary will quote in this message. 17 is above the cap of
 # every build: 16 on Linux x86_64, 8 elsewhere (libmqvpn.h). CMake passes
 # the target's cap as $2; the host fallback is wrong for a cross build run

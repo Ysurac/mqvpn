@@ -126,6 +126,9 @@ cleanup() {
     rm -rf /run/systemd/system/mqvpn-client@test1.service.d
     systemctl daemon-reload 2>/dev/null || true
     rm -rf /etc/mqvpn
+    # The unit's ExecStartPre= leaves an empty DNS backup; a non-empty one may
+    # hold this host's real resolv.conf.
+    [ -s /etc/resolv.conf.mqvpn.bak ] || rm -f /etc/resolv.conf.mqvpn.bak
     ip netns del sd-server 2>/dev/null || true
     ip netns del sd-client 2>/dev/null || true
     ip netns del sd-external 2>/dev/null || true
@@ -274,6 +277,14 @@ pass "Phase 3 (server start)"
 echo ""
 echo "=== Phase 4: Client start ==="
 
+# A fresh install has no DNS backup yet; the unit must create it before its
+# ReadWritePaths= sandbox needs it. A non-empty one may hold this host's real
+# resolv.conf, so leave it alone.
+if [ -s /etc/resolv.conf.mqvpn.bak ]; then
+    echo "FAIL: /etc/resolv.conf.mqvpn.bak is not empty; restore or remove it first"
+    exit 1
+fi
+rm -f /etc/resolv.conf.mqvpn.bak
 systemctl start mqvpn-client@test1
 sleep 3
 

@@ -50,19 +50,26 @@ func runPureCases() -> Int {
         check(!pr.killSwitch && pr.autoReconnect, "protection defaults")
         let pp = PathPolicy(providerConfiguration: legacy)
         check(pp.wifi && pp.cellular && pp.anyEnabled, "path defaults")
+        check(pp.backup == [.cellular], "backup defaults to cellular")
         var kp = PathPolicy()
         kp[.wifi] = false
         check(kp == PathPolicy(wifi: false, cellular: true) && kp.enabledKinds == [.cellular] && kp[.cellular], "policy subscript")
         check(PathPolicy().enabledKinds == TransportKind.allCases, "enabledKinds in primary order")
-        for raw in [2, 3, -1, Int(Int32.max) + 1] {
+        for raw in [3, 4, 5, -1, Int(Int32.max) + 1] { // this fork: 2 = failover (backup)
             check(SplitSettings(providerConfiguration: ["scheduler": NSNumber(value: raw)]).scheduler == nil, "scheduler \(raw) rejected")
         }
         check(SplitSettings(providerConfiguration: ["scheduler": NSNumber(value: 0)]).scheduler == .minrtt, "scheduler minrtt read")
+        check(SplitSettings(providerConfiguration: ["scheduler": NSNumber(value: 2)]).scheduler == .failover, "scheduler failover read")
+        check(SplitSettings(providerConfiguration: ["scheduler": NSNumber(value: 2)]).usesBackupPaths, "failover uses backup paths")
+        for raw in [0, 1] {
+            check(!SplitSettings(providerConfiguration: ["scheduler": NSNumber(value: raw)]).usesBackupPaths, "scheduler \(raw) has no backup paths")
+        }
+        check(!ls.usesBackupPaths, "legacy has no backup paths")
         var merged: [String: Any] = [:]
         for section: ProviderConfigSection in [ProtectionSettings(killSwitch: true), PathPolicy(wifi: false, cellular: true)] {
             section.merged(into: &merged)
         }
-        check(merged.count == 4 && ProtectionSettings(providerConfiguration: merged).killSwitch, "sections merge into one dict")
+        check(merged.count == 5 && ProtectionSettings(providerConfiguration: merged).killSwitch, "sections merge into one dict")
         for (w, c, any) in [(true, true, true), (true, false, true), (false, true, true), (false, false, false)] {
             check(PathPolicy(wifi: w, cellular: c).anyEnabled == any, "anyEnabled \(w) \(c)")
         }
@@ -74,15 +81,18 @@ func runPureCases() -> Int {
         check(ch(.minrtt, false) == .lowLatency, "choice minrtt")
         check(ch(nil, false) == .throughput, "choice nil")
         check(ch(.wlb, true) == .redundant && ch(.minrtt, true) == .redundant && ch(nil, true) == .redundant, "choice redundant")
+        check(ch(.failover, false) == .backup, "choice failover")
         // write matrix; ports kept
         let base = SplitSettings(scheduler: nil, redundantEnabled: false, redundantPorts: [4200], redundantPortsMalformed: false)
         let t1 = base.tapped(.throughput), t2 = base.tapped(.lowLatency), t3 = base.tapped(.redundant)
+        let t4 = base.tapped(.backup)
+        check(t4.scheduler == .failover && !t4.redundantEnabled, "tap backup")
         check(t1.scheduler == .wlb && !t1.redundantEnabled, "tap throughput")
         check(t2.scheduler == .minrtt && !t2.redundantEnabled, "tap lowLatency")
         check(t3.scheduler == .minrtt && t3.redundantEnabled, "tap redundant")
         check(t1.redundantPorts == [4200] && t2.redundantPorts == [4200] && t3.redundantPorts == [4200], "tap keeps ports")
         // round trip
-        for s in [base, t1, t2, t3] {
+        for s in [base, t1, t2, t3, t4] {
             var m: [String: Any] = [:]
             s.merged(into: &m)
             check(SplitSettings(providerConfiguration: m) == s, "split round-trip")
@@ -95,7 +105,20 @@ func runPureCases() -> Int {
         PathPolicy(wifi: false, cellular: true).merged(into: &mk)
         check(ProtectionSettings(providerConfiguration: mk) == ProtectionSettings(killSwitch: true, autoReconnect: false), "protection round-trip")
         check(PathPolicy(providerConfiguration: mk) == PathPolicy(wifi: false, cellular: true), "path round-trip")
-        check(mk["pathWifi"] != nil && mk["pathCellular"] != nil && mk["killSwitch"] != nil && mk["autoReconnect"] != nil, "policy keys")
+        check(!PacketSizeSettings(providerConfiguration: legacy).pmtud, "pmtud defaults off")
+        check(PacketSizeSettings(providerConfiguration: PacketSizeSettings(pmtud: true).toProviderConfiguration()).pmtud, "pmtud round-trip")
+        check(!PacketSizeSettings(providerConfiguration: ["pmtud": NSNumber(value: 1)]).pmtud, "pmtud must be a bool")
+        check(mk["pathWifi"] != nil && mk["pathCellular"] != nil && mk["pathBackup"] != nil && mk["killSwitch"] != nil && mk["autoReconnect"] != nil, "policy keys")
+        for b: Set<TransportKind> in [[.wifi], [], [.wifi, .cellular]] {
+            var bk: [String: Any] = [:]
+            PathPolicy(backup: b).merged(into: &bk)
+            check(PathPolicy(providerConfiguration: bk).backup == b, "backup round-trip \(b.count)")
+        }
+        var bo: [String: Any] = [:]
+        PathPolicy(backup: [.wifi, .cellular]).merged(into: &bo)
+        check(bo["pathBackup"] as? [String] == ["cellular", "wifi"], "backup written sorted")
+        check(PathPolicy(providerConfiguration: ["pathBackup": ["wifi", "nope"]]).backup == [.wifi], "unknown backup kind dropped")
+        check(PathPolicy(providerConfiguration: ["pathBackup": 3]).backup == [.cellular], "malformed backup reads default")
         // malformed ports
         let bad: [[Any]] = [[NSNumber(value: true)], [NSNumber(value: 0)], [NSNumber(value: 65536)],
                             [NSNumber(value: 80), "x"], [NSNumber(value: 1.5)],
@@ -456,6 +479,7 @@ func runPureCases() -> Int {
         let cards = pathCards(paths: [p("en0", 1, .wifi), p("pdp_ip0", 3, .cellular), p("utun9")], available: [.wifi, .cellular], sample: smp)
         check(cards.map { $0.kind } == [.wifi, .cellular] && cards.map { $0.name } == ["Wi-Fi", "Cellular"], "pc order/names")
         check(cards.map { $0.available } == [true, true] && cards.map { $0.active } == [true, false], "pc avail/active")
+        check(cards.map { $0.connected } == [true, true], "pc standby backup is connected")
         check(cards[0].rateBps == 40_000_000 && cards[0].barFraction == 1 && cards[1].barFraction == 0.25, "pc rate/bar")
         check(cards[0].sub == "en0" && cards[1].sub == "May use mobile data", "pc subs")
         let un = pathCards(paths: [], available: [.wifi], sample: nil)
@@ -463,11 +487,40 @@ func runPureCases() -> Int {
         check(un.allSatisfy { $0.rateBps == 0 && $0.barFraction == 0 }, "pc no sample")
         check(pathCards(paths: [], available: [.wifi], sample: nil)[0].sub == "Ready", "pc ready")
         let uc = usingCounts(cards: cards)
-        check(uc.n == 1 && uc.m == 1, "using counts \(uc)")
+        check(uc.n == 2 && uc.m == 2, "using counts \(uc)")
+        // Wi-Fi failed (degraded): the standby cellular backup carries the traffic and stays listed.
+        let failed = pathCards(paths: [p("en0", 2, .wifi), p("pdp_ip0", 3, .cellular)], available: [.wifi, .cellular], sample: smp)
+        let fc = usingCounts(cards: failed)
+        check(failed.map { $0.connected } == [false, true] && fc.n == 1 && fc.m == 1, "using counts after failover \(fc)")
+        // failoverBanner (Android DeriveTest)
+        let wifiUp = [p("en0", 1, .wifi), p("pdp_ip0", 3, .cellular)]
+        let wifiGone = [p("en0", 4, .wifi), p("pdp_ip0", 3, .cellular)]   // a removed path lingers as closed
+        let lostB = failoverBanner(prev: wifiUp, next: wifiGone, wasActive: [.wifi], backup: true, current: nil)
+        check(lostB == BannerView(text: "Wi-Fi lost — traffic continues on Cellular.", tone: .warn), "banner lost primary")
+        check(failoverBanner(prev: wifiGone, next: wifiGone, wasActive: [.wifi], backup: true, current: lostB) == lostB, "banner kept")
+        check(failoverBanner(prev: wifiGone, next: wifiUp, wasActive: [.wifi], backup: true, current: lostB) == nil, "banner cleared on return")
+        check(failoverBanner(prev: wifiGone, next: [p("en0", 4, .wifi), p("pdp_ip0", 4, .cellular)], wasActive: [.wifi], backup: true, current: lostB) == nil, "banner cleared when the backup goes too")
+        check(failoverBanner(prev: wifiUp, next: [p("en0", 1, .wifi)], wasActive: [.wifi], backup: true, current: nil) == nil, "banner backup lost")
+        let share = [p("en0", 1, .wifi), p("pdp_ip0", 1, .cellular)]
+        let shareDown = [p("en0", 2, .wifi), p("pdp_ip0", 1, .cellular)]
+        check(failoverBanner(prev: share, next: shareDown, wasActive: [.wifi, .cellular], backup: false, current: nil)?.tone == .warn, "banner lost sharing")
+        check(failoverBanner(prev: shareDown, next: share, wasActive: [.wifi, .cellular], backup: false, current: nil)
+            == BannerView(text: "Wi-Fi is back — sharing traffic across both connections again.", tone: .ok), "banner back")
+        check(failoverBanner(prev: [], next: share, wasActive: [.wifi, .cellular], backup: false, current: nil)?.text
+            == "Wi-Fi and Cellular are back — sharing traffic across both connections again.", "banner plural back")
+        check(failoverBanner(prev: share, next: [], wasActive: [.wifi, .cellular], backup: false, current: lostB) == nil, "banner none remaining")
+        check(failoverBanner(prev: [p("en0", 0, .wifi)], next: share, wasActive: [], backup: false, current: nil) == nil, "banner fresh connect")
         let both = PathPolicy(wifi: true, cellular: true)
         check(both.setting(.wifi, on: false) == PathPolicy(wifi: false, cellular: true), "policy wifi off")
         check(PathPolicy(wifi: false, cellular: true).setting(.cellular, on: false) == nil, "policy refuses last off")
         check(PathPolicy(wifi: false, cellular: true).setting(.wifi, on: true) == both, "policy wifi back on")
+        check(both.role(.cellular) == .backup && both.role(.wifi) == .use, "role by backup membership")
+        check(PathPolicy(wifi: false, cellular: true, backup: [.wifi]).role(.wifi) == .off, "role off wins")
+        check(both.setting(.cellular, role: .use) == PathPolicy(wifi: true, cellular: true, backup: []), "role use leaves the backups")
+        check(both.setting(.wifi, role: .backup) == PathPolicy(wifi: true, cellular: true, backup: [.wifi, .cellular]), "role backup joins the backups")
+        check(both.setting(.cellular, role: .off) == PathPolicy(wifi: true, cellular: false, backup: [.cellular]), "role off keeps the backups")
+        check(PathPolicy(wifi: true, cellular: false).setting(.wifi, role: .off) == nil, "role refuses last off")
+        check(PathPolicy(wifi: false, cellular: true).setting(.wifi, role: .backup) == PathPolicy(wifi: true, cellular: true, backup: [.wifi, .cellular]), "role backup turns it on")
 
         check(fmtMbps(46_300_000) == "46.3" && fmtMbps(123_400_000) == "123", "dv fmtMbps")
         check(fmtDownloadRate(46_300_000) == "↓ 46.3 Mbps" && fmtDownloadRate(0) == "↓ 0.0 Mbps", "dv download rate label")
@@ -542,6 +595,33 @@ func runPureCases() -> Int {
               && ProtectionSettings(killSwitch: false, autoReconnect: true).reconnects, "reconnects = auto || kill switch")
     }
 
+    // TunBacklog: a refused packet holds back the rest of its batch and the next read
+    do {
+        let b = TunBacklog()
+        var sent: [UInt8] = []
+        var refuse: UInt8? = nil   // the fake core refuses this packet
+        var rearms = 0
+        let send = { (p: Data) -> Bool in sent.append(p[0]); return p[0] != refuse }
+        let batch = (0..<4).map { Data([UInt8($0)]) }
+        b.feed(batch, send: send) { rearms += 1 }
+        check(sent == [0, 1, 2, 3] && rearms == 1 && !b.waiting, "backlog: all fed, then rearm")
+        sent = []; refuse = 1
+        b.feed(batch, send: send) { rearms += 1 }
+        check(sent == [0, 1] && rearms == 1 && b.waiting, "backlog: refused mid-batch holds rest and rearm")
+        refuse = 2
+        b.resume(send: send)
+        check(sent == [0, 1, 2] && rearms == 1 && b.waiting, "backlog: refused again on resume, still held")
+        refuse = nil
+        b.resume(send: send)
+        check(sent == [0, 1, 2, 3] && rearms == 2 && !b.waiting, "backlog: resume feeds the rest in order, then rearm")
+        sent = []; refuse = 3
+        b.feed(batch, send: send) { rearms += 1 }
+        check(sent == [0, 1, 2, 3] && rearms == 2 && b.waiting, "backlog: refused last packet still holds rearm")
+        refuse = nil
+        b.resume(send: send)
+        check(sent == [0, 1, 2, 3] && rearms == 3 && !b.waiting, "backlog: resume with nothing left rearms")
+    }
+
     // SnapshotIngestState: boot change ordering
     do {
         func smp(_ seq: UInt64) -> TunnelSample {
@@ -579,6 +659,42 @@ func runPureCases() -> Int {
         check(st.accept(replyEpoch: eb, isUp: true, snapshot: snap(boot: 2, seq: 4, ts: 22, samples: [])) == .drop, "ingest: pre-session reply dropped")
     }
 
+    func runServerPinCases() {
+        let PIN = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        let srv = ServerSettings(host: "203.0.113.5", port: 8443, serverName: "", authKey: "k", insecure: false, pin: PIN)
+        let dict = srv.toProviderConfiguration()
+        check(dict["serverPin"] as? String == PIN, "pin written")
+        check(dict.values.allSatisfy { ($0 as? String) != "k" }, "key not in providerConfiguration")
+        check(ServerSettings(providerConfiguration: dict, authKey: "k") == srv, "pin read back")
+        var old = dict; old.removeValue(forKey: "serverPin")            // saved before the pin existed
+        check(ServerSettings(providerConfiguration: old, authKey: "k")?.pin == "", "absent key = no pin")
+        var wrong = dict; wrong["serverPin"] = NSNumber(value: 1)
+        check(ServerSettings(providerConfiguration: wrong, authKey: "k") == nil, "wrong-typed pin is corrupt")
+        for damaged in [" ", " " + PIN, PIN + "\n"] {                    // never trimmed into "no pin" or a clean pin
+            var d = dict; d["serverPin"] = damaged
+            check(ServerSettings(providerConfiguration: d, authKey: "k")?.pin == damaged, "pin kept as stored")
+            check(ServerSettings(providerConfiguration: d, authKey: "k")?.pinUse == .use(damaged), "damaged pin goes to the setter, which rejects it")
+        }
+        check(srv.pinUse == .use(PIN), "pin alone is used")
+        check(ServerSettings(host: "h", port: 443, serverName: "", authKey: "k", insecure: false).pinUse == .none, "no pin")
+        check(ServerSettings(host: "h", port: 443, serverName: "", authKey: "k", insecure: true, pin: PIN).pinUse == .refuse, "pin + insecure refused")
+        check(ServerSettings(host: "h", port: 443, serverName: "", authKey: "k", insecure: false, pin: "\u{0}" + PIN).pinUse == .refuse, "NUL-led pin refused, not read as empty")
+    }
+    func runDraftServerCases() {
+        let PIN = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        let srv = ServerSettings(host: "203.0.113.5", port: 8443, serverName: "", authKey: "k", insecure: false, pin: PIN)
+        var d = AppDraft(); d.setServer(srv)
+        check(d.serverPin == PIN && d.authKey == "k" && d.insecure == false && d.tlsServerName == "", "setServer copies the server part")
+        check(d.serverSettings() == srv, "draft -> server keeps the pin")
+        var back = AppDraft()        // draft -> ServerSettings -> providerConfiguration -> ServerSettings -> draft
+        back.setServer(ServerSettings(providerConfiguration: d.serverSettings()!.toProviderConfiguration(), authKey: d.authKey)!)
+        check(back.serverPin == PIN, "pin survives the stored form")
+        var e = AppDraft(); e.addressText = "not a host!!"
+        check(e.serverSettings() == nil, "unparsable address")
+    }
+    runServerPinCases()
+    runDraftServerCases()
+
     return failures
 }
 
@@ -587,11 +703,13 @@ func runPureCases() -> Int {
 private final class FakeDraftStore: DraftStore {
     var persisted: [AppDraft] = []
     var failNext = false
+    var failAll = false
     var onPersist: ((AppDraft) async -> Void)?
     struct Boom: Error {}
     func persist(_ draft: AppDraft) async throws {
         await onPersist?(draft)
         await Task.yield()
+        if failAll { throw Boom() }
         if failNext { failNext = false; throw Boom() }
         persisted.append(draft)
     }
@@ -780,6 +898,265 @@ func runSettingsCoreCases() async -> Int {
         let (c, st) = make(AppDraft(), persisted: false)
         c.update { $0.addressText = "example.net" }
         check(await c.flush() && st.persisted.count == 1, "post-skip valid edit autosaves")
+    }
+    failures += await runLinkPromptCases()
+    return failures
+}
+
+// MARK: - SettingsCore link prompt
+
+@MainActor
+private func runLinkPromptCases() async -> Int {
+    var failures = 0
+    func check(_ cond: Bool, _ msg: String) { if !cond { failures += 1; print("FAIL: \(msg)") } }
+    let PIN = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let link = ConnectLink(host: "203.0.113.5", port: 8443, authKey: "newkey", pin: PIN)
+    let OK = LinkParse.ok(link)
+    let confirmUnbusy = LinkPrompt.confirm(server: "203.0.113.5:8443", pinned: true, busy: false, error: nil)
+    func base() -> AppDraft { var d = AppDraft(); d.addressText = "example.net:443"; d.authKey = "oldkey"; return d }
+    func make(_ parsed: LinkParse = OK, persisted: Bool = true) -> (SettingsCore, FakeDraftStore) {
+        let st = FakeDraftStore()
+        let c = SettingsCore(store: st)
+        c.load(initial: base(), persisted: persisted)
+        c.parseLink = { _ in parsed }
+        return (c, st)
+    }
+
+    // 1: pinned link prompts, confirm applies and saves once
+    do {
+        let (c, st) = make()
+        var calls = 0; c.onChange = { calls += 1 }
+        c.offerLink("mqvpn://x")
+        check(c.linkPrompt == confirmUnbusy && c.draft == base() && c.inputEpoch == 0 && calls > 0, "1: offer prompts, draft untouched")
+        await c.confirmLink()
+        check(c.draft == base().withLink(link) && st.persisted == [c.draft], "1: applied and saved once")
+        check(c.linkPrompt == nil && c.inputEpoch == 1 && c.lastPersisted == c.draft, "1: prompt cleared, epoch 0 -> 1")
+    }
+    // 2: no pin -> pinned false, clears stored pin
+    do {
+        var d = base(); d.serverPin = PIN
+        let st = FakeDraftStore(); let c = SettingsCore(store: st); c.load(initial: d, persisted: true)
+        c.parseLink = { _ in .ok(ConnectLink(host: "203.0.113.5", port: 8443, authKey: "k2", pin: "")) }
+        c.offerLink("l")
+        check(c.linkPrompt == .confirm(server: "203.0.113.5:8443", pinned: false, busy: false, error: nil), "2: pinned false")
+        await c.confirmLink()
+        check(c.draft.serverPin == "" && c.draft.authKey == "k2", "2: stored pin cleared")
+        check(st.persisted.last?.serverPin == "" && st.persisted.count == 1, "2: saved draft has no pin")
+    }
+    // 3, 4: rejections touch nothing and echo nothing
+    do {
+        let (c, st) = make(.invalid)
+        c.offerLink("mqvpn://secret-text-123")
+        check(c.linkPrompt == .rejected("This is not a valid mqvpn link"), "3: invalid message")
+        if case .rejected(let m)? = c.linkPrompt { check(!m.contains("secret-text-123"), "3: no offered text") }
+        check(c.draft == base() && st.persisted.isEmpty && c.inputEpoch == 0, "3: untouched")
+        let (c2, _) = make(.unusableKey)
+        c2.offerLink("l")
+        check(c2.linkPrompt == .rejected("This link's access key can't be used in the app"), "4: unusable key message")
+    }
+    // 5: trimmed before parsing
+    do {
+        let (c, _) = make()
+        var seen: String?
+        c.parseLink = { seen = $0; return OK }
+        c.offerLink("  \n mqvpn://x \t\n")
+        check(seen == "mqvpn://x", "5: trimmed")
+    }
+    // 6: dismiss changes nothing
+    do {
+        let (c, st) = make()
+        c.offerLink("l"); c.dismissLink()
+        check(c.linkPrompt == nil && c.draft == base() && st.persisted.isEmpty && c.inputEpoch == 0, "6: dismiss")
+        await c.confirmLink()
+        check(c.draft == base() && st.persisted.isEmpty, "6: nothing pending after dismiss")
+    }
+    // 7: second offer while confirm shows is ignored
+    do {
+        let (c, _) = make()
+        c.offerLink("a")
+        c.parseLink = { _ in .ok(ConnectLink(host: "198.51.100.1", port: 1, authKey: "other", pin: "")) }
+        c.offerLink("b")
+        check(c.linkPrompt == confirmUnbusy, "7: prompt unchanged")
+        await c.confirmLink()
+        check(c.draft.authKey == "newkey" && c.draft.serverPin == PIN, "7: first link applied")
+    }
+    // 8: offer while a rejection shows is ignored
+    do {
+        let (c, _) = make(.invalid)
+        c.offerLink("a"); c.parseLink = { _ in OK }; c.offerLink("b")
+        check(c.linkPrompt == .rejected("This is not a valid mqvpn link"), "8: rejection kept")
+    }
+    // 9: locked -> Disconnect first; pre-connect flush still saves
+    do {
+        let (c, st) = make()
+        c.offerLink("l")
+        c.editable = { false }
+        await c.confirmLink()
+        check(c.linkPrompt == .confirm(server: "203.0.113.5:8443", pinned: true, busy: false, error: "Disconnect first"), "9: disconnect first")
+        check(c.draft == base() && st.persisted.isEmpty && c.inputEpoch == 0, "9: untouched")
+        let (c2, st2) = make()
+        c2.update { $0.insecure = true }
+        c2.editable = { false }
+        check(await c2.flush() && st2.persisted.last?.insecure == true, "9: flush saves while locked")
+    }
+    // 10: another invalid field
+    do {
+        var d = base(); d.reorder.enabled = true
+        let st = FakeDraftStore(); let c = SettingsCore(store: st); c.load(initial: d, persisted: true)
+        c.parseLink = { _ in OK }
+        c.offerLink("l"); await c.confirmLink()
+        check(c.linkPrompt == .confirm(server: "203.0.113.5:8443", pinned: true, busy: false,
+                                       error: "Fix this in Settings first: " + AppDraft.errReorderPorts), "10: names the field")
+        check(c.draft == d && st.persisted.isEmpty && c.inputEpoch == 0, "10: untouched")
+    }
+    // 11: first-run setup, autosave off
+    do {
+        let (c, st) = make(OK, persisted: false)
+        c.autosave = false
+        c.offerLink("l"); await c.confirmLink()
+        check(c.draft.serverPin == PIN && st.persisted.isEmpty && c.linkPrompt == nil && c.inputEpoch == 1, "11: applied, not saved")
+        check(await c.commitFirst() && st.persisted.last?.serverPin == PIN, "11: commitFirst saves the pin")
+    }
+    // 12: failing store
+    do {
+        let (c, st) = make()
+        var seen: [String] = []
+        c.onChange = {
+            if let e = c.saveError { seen.append(e) }
+            if case .confirm(_, _, _, let e)? = c.linkPrompt, let e { seen.append(e) }
+        }
+        c.offerLink("l")
+        st.failNext = true
+        await c.confirmLink()
+        let msg = "Couldn't save the server. Try again."
+        check(c.draft == base() && c.saveError == nil && c.inputEpoch == 2, "12: rolled back, epoch twice")
+        check(c.linkPrompt == .confirm(server: "203.0.113.5:8443", pinned: true, busy: false, error: msg), "12: retry prompt")
+        check(seen.allSatisfy { $0 == msg || $0 == "Disconnect first" } && !seen.contains { $0.contains("Save failed") || $0.contains("Boom") }, "12: no store error published")
+        check(c.lastPersisted == base() && st.persisted.isEmpty && c.fieldErrors.isEmpty, "12: lastPersisted untouched, no save queued")
+        await c.confirmLink()
+        check(c.draft == base().withLink(link) && c.linkPrompt == nil && c.inputEpoch == 3, "12: retry applies")
+        check(st.persisted == [c.draft], "12: link saved exactly once")
+        let (c2, st2) = make()
+        c2.offerLink("l"); st2.failNext = true; await c2.confirmLink(); c2.dismissLink()
+        check(c2.draft == base() && c2.linkPrompt == nil, "12: dismiss after failure keeps pre-apply draft")
+    }
+    // 12b: an earlier unsaved edit keeps its save error across a failed link save
+    do {
+        let (c, st) = make()
+        c.update { $0.insecure = true }
+        st.failNext = true
+        _ = await c.flush()
+        let prior = c.saveError
+        check(prior != nil && c.draft != c.lastPersisted, "12b: earlier save error set")
+        let pre = c.draft
+        c.offerLink("l"); st.failNext = true
+        await c.confirmLink()
+        check(c.draft == pre && c.saveError == prior, "12b: pre-import draft and saveError restored")
+        let (c2, st2) = make()
+        c2.offerLink("l"); st2.failNext = true; await c2.confirmLink()
+        check(c2.saveError == nil, "12b: clean draft -> no save error")
+    }
+    // 12c: an edit whose save was still running when a link save failed does not lose its save error
+    do {
+        let (c, st) = make()
+        var gate: CheckedContinuation<Void, Never>?
+        st.onPersist = { _ in await withCheckedContinuation { gate = $0 } }
+        c.update { $0.authKey = "typed" }
+        while gate == nil { await Task.yield() }
+        c.offerLink("l")
+        let confirm = Task { await c.confirmLink() }
+        await Task.yield()
+        st.onPersist = nil; st.failAll = true   // the typed edit's save and the link's both fail
+        gate?.resume()
+        await confirm.value
+        for _ in 0..<1000 where c.saveError == nil { await Task.yield() }
+        check(c.draft.authKey == "typed" && c.lastPersisted?.authKey == "oldkey" && c.saveError != nil,
+              "12c: the earlier edit shows its save error after a failed link save")
+        st.failAll = false
+        check(await c.flush() && c.lastPersisted?.authKey == "typed", "12c: and is saved once the store works")
+    }
+    // 12d: a key that differs from the stored one only by Unicode normalization is still saved
+    do {
+        let nfc = ConnectLink(host: link.host, port: link.port, authKey: "caf\u{E9}", pin: link.pin)
+        let nfd = ConnectLink(host: link.host, port: link.port, authKey: "cafe\u{301}", pin: link.pin)
+        let (c, st) = make(.ok(nfc))
+        c.offerLink("l"); await c.confirmLink()
+        let n = st.persisted.count
+        c.parseLink = { _ in .ok(nfd) }
+        c.offerLink("l"); await c.confirmLink()
+        check(st.persisted.count == n + 1 && c.linkPrompt == nil
+              && st.persisted.last.map { Array($0.authKey.utf8) } == Array("cafe\u{301}".utf8),
+              "12d: normalization-only key change is persisted")
+    }
+    // 12e: a reload during the link save is not reported as an applied link
+    do {
+        let (c, st) = make()
+        st.onPersist = { _ in c.load(initial: base(), persisted: true) }
+        c.offerLink("l"); await c.confirmLink()
+        check(c.linkPrompt == .confirm(server: ServerAddressField.format(host: link.host, port: link.port), pinned: !link.pin.isEmpty,
+                                       busy: false, error: "Couldn't save the server. Try again."),
+              "12e: reload mid-save leaves the prompt with an error")
+    }
+    // 10b: unlisted-field safety net is covered by errors.isEmpty; see confirmLink
+    // 13: offer before load
+    do {
+        let st = FakeDraftStore(); let c = SettingsCore(store: st)
+        c.parseLink = { _ in OK }
+        c.offerLink("l")
+        check(c.linkPrompt == confirmUnbusy, "13: offer kept before load")
+        await c.confirmLink()
+        check(c.linkPrompt == confirmUnbusy && st.persisted.isEmpty && c.inputEpoch == 0 && c.draft == AppDraft(), "13: confirm no-op before load")
+        c.load(initial: base(), persisted: true)
+        await c.confirmLink()
+        check(c.draft == base().withLink(link) && c.linkPrompt == nil, "13: applies after load")
+    }
+    // 14: pin survives ordinary updates
+    do {
+        let (c, _) = make()
+        c.offerLink("l"); await c.confirmLink()
+        c.update { $0.addressText = "other.net:9" }
+        c.update { $0.authKey = "k9" }
+        let paths0 = c.draft.paths
+        c.update { $0.paths = PathPolicy(wifi: true, cellular: false) }
+        check(c.draft.paths != paths0 && c.draft.serverPin == PIN, "14: pin survives")
+        let beforeClear = c.draft
+        c.update { $0.serverPin = "" }
+        var expect = beforeClear; expect.serverPin = ""
+        check(c.draft == expect && c.draft.serverPin == "", "14: only the pin cleared")
+    }
+    // 15: update(inputAt:)
+    do {
+        let (c, st) = make()
+        c.update(inputAt: 0) { $0.addressText = "a.net:1" }
+        check(c.draft.addressText == "a.net:1", "15: current epoch edits")
+        c.offerLink("l"); await c.confirmLink()
+        let applied = c.draft; let n = st.persisted.count
+        c.update(inputAt: 0) { $0.addressText = "stale.net:1" }
+        check(c.draft == applied && st.persisted.count == n, "15: stale after apply ignored")
+        c.update(inputAt: 1) { $0.addressText = "fresh.net:1" }
+        check(c.draft.addressText == "fresh.net:1", "15: fresh epoch after apply applied")
+        let (r, rs) = make()
+        r.offerLink("l"); rs.failNext = true; await r.confirmLink()
+        check(r.inputEpoch == 2, "15: epoch 2 after rollback")
+        r.update(inputAt: 1) { $0.addressText = "stale.net:1" }
+        check(r.draft == base() && rs.persisted.isEmpty, "15: between-epoch ignored")
+        r.update(inputAt: 2) { $0.addressText = "fresh.net:1" }
+        check(r.draft.addressText == "fresh.net:1", "15: fresh epoch applied")
+        r.editable = { false }
+        r.update(inputAt: 2) { $0.addressText = "locked.net:1" }
+        check(r.draft.addressText == "fresh.net:1", "15: editable still honoured")
+    }
+    // 16: withLink replaces only the server part
+    do {
+        var d = base()
+        d.insecure = true; d.tlsServerName = "sni.example"
+        d.reorder.enabled = true; d.reorder.portsText = "443"
+        d.paths = PathPolicy(wifi: true, cellular: false)
+        let n = d.withLink(link)
+        var expect = d
+        expect.addressText = "203.0.113.5:8443"; expect.authKey = "newkey"; expect.serverPin = PIN
+        expect.insecure = false; expect.tlsServerName = ""
+        check(n == expect, "16: only server fields differ")
     }
     return failures
 }

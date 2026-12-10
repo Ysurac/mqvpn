@@ -123,9 +123,9 @@ connection immediately after writing the response.
   `true`, unless noted otherwise.
 
 **Overflow guard:** if an internal response would exceed
-`CTRL_MAX_RESP_BYTES` (512 bytes per client per path: about 1 MB, 2 MB on
-Linux x86_64; worst-case `get_status` with many clients), the
-server instead returns:
+`CTRL_MAX_RESP_BYTES` (512 bytes per client per path for the 254 clients a
+server holds: about 1 MiB, 2 MiB on Linux x86_64; worst-case `get_status`),
+the server instead returns:
 
 ```json
 {"ok":false,"error":"response too large"}
@@ -143,7 +143,7 @@ name already exists, the key is updated in place.
 **Request**
 
 ```json
-{"cmd":"add_user","name":"alice","key":"alice-secret"}
+{"cmd":"add_user","name":"alice","key":"alice-secret","ip":"10.0.0.10"}
 ```
 
 | Field      | Type   | Required | Description                                          |
@@ -151,11 +151,13 @@ name already exists, the key is updated in place.
 | `name`     | string | yes      | Username (1–63 UTF-8 bytes, no `"`, `\` or control characters) |
 | `key`      | string | yes      | Pre-shared key (max 255 bytes)                       |
 | `fixed_ip` | string | no       | IPv4 address reserved for this user (see §5.10)      |
+| `ip`       | string | no       | Same as `fixed_ip` (upstream mqvpn's name); ignored when `fixed_ip` is present. Must be a string of at most 15 bytes |
 
-With `fixed_ip` the command is atomic: nothing changes unless the address is
-accepted. For an existing user the address is applied first and the key is
-left unchanged if it is refused; a new user is not kept if the address is
-refused.
+With `fixed_ip` (or `ip`) the command is atomic: nothing changes unless the
+address is accepted. For an existing user the address is applied first and
+the key is left unchanged if it is refused; a new user is not kept if the
+address is refused. Without either field an existing user keeps its fixed
+address and only the key changes.
 
 **Response — success**
 
@@ -168,6 +170,7 @@ refused.
 ```json
 {"ok":false,"error":"name and key required"}
 {"ok":false,"error":"name exceeds 63 bytes"}
+{"ok":false,"error":"ip must be an IPv4 address string"}
 {"ok":false,"error":"add_user failed (-N)"}
 {"ok":false,"error":"fixed_ip invalid or unavailable"}
 ```
@@ -177,11 +180,15 @@ refused.
 - `"name exceeds 63 bytes"` — the decoded username exceeds 63 UTF-8 bytes.
   Overlong names are rejected rather than truncated; existing users and their
   keys are unchanged.
+- `"ip must be an IPv4 address string"` — `ip` is present but is not a string,
+  or is too long to be an IPv4 address.
 - `"add_user failed (-N)"` — the underlying library call returned error code
   `-N` (for example an invalid name, or the user table is full); check server
   logs for details.
-- `"fixed_ip invalid or unavailable"` — the address is malformed, outside the
-  client pool, or already reserved.
+- `"fixed_ip invalid or unavailable"` — the address (`fixed_ip` or `ip`) is
+  malformed, outside the client pool, or already reserved.
+- `"ip must be an IPv4 address string"` — `ip` is not a string, or is 16
+  bytes or longer.
 
 ---
 
@@ -284,9 +291,9 @@ datagram counters and uptime.
 |--------------|---------|----------------------------------------------------------------|
 | `n_clients`  | integer | Number of currently connected clients. Client mode: `1` if the tunnel is established, `0` otherwise (this side only ever has one upstream connection). |
 | `bytes_tx`   | uint64  | Total bytes written to the TUN interface (server → clients)    |
-| `bytes_rx`   | uint64  | Total bytes read from the TUN interface (clients → server)     |
+| `bytes_rx`   | uint64  | Total bytes read from the TUN interface (clients → server). Like `dgram_recv`, excludes redundant copies dropped by dedup. |
 | `dgram_sent` | uint64  | QUIC datagrams the server successfully sent (xret == XQC_OK), all sessions |
-| `dgram_recv` | uint64  | QUIC datagrams the server forwarded to the TUN interface, all sessions. Excludes datagrams dropped before forwarding (TTL ≤ 1 → ICMP Time Exceeded, source-IP mismatch, malformed frame). |
+| `dgram_recv` | uint64  | QUIC datagrams the server forwarded to the TUN interface, all sessions. Excludes datagrams dropped before forwarding (TTL ≤ 1, source-IP mismatch, malformed frame, a redundant copy dropped by dedup). |
 | `dgram_lost` | uint64  | Total QUIC datagrams declared lost, all sessions               |
 | `dgram_acked`| uint64  | Total QUIC datagrams acknowledged, all sessions                |
 | `pkts_lane_tcp`   | uint64 | Hybrid mode: packets actually handed to the TCP lane (lwIP). Server-side: always 0 (the server does not classify TUN-ingress packets). |
@@ -368,9 +375,11 @@ Return per-client and per-path detail for all currently connected clients.
   "n_clients":1,
   "clients":[
     {
-      "user":"alice","endpoint":"1.2.3.4:443","scheduler":"wlb",
+      "user":"alice","endpoint":"1.2.3.4:443",
+      "vpn_ip":"10.0.0.2","vpn_ip6":"fd00::2","scheduler":"wlb",
       "connected_sec":42,
       "bytes_tx":1000,"bytes_rx":2000,
+      "dedup_dropped":0,"dedup_too_old":0,
       "n_paths":1,"paths":[
         {
           "path_id":0,"srtt_ms":31,"min_rtt_ms":18,
@@ -399,10 +408,14 @@ Return per-client and per-path detail for all currently connected clients.
 |-----------------|--------|----------------------------------------------------|
 | `user`          | string | Username                                           |
 | `endpoint`      | string | Client's remote address and port (`ip:port`)       |
+| `vpn_ip`        | string | Client's IPv4 address inside the VPN. Added in v0.21.0. |
+| `vpn_ip6`       | string | Client's IPv6 address inside the VPN, empty when the server has no IPv6 subnet. Added in v0.21.0. |
 | `scheduler`     | string | Scheduler this client's connection uses for the server-to-client direction. Equals the server default unless the client asked for another one, `AllowClientScheduler` is on, and none of the exceptions in the configuration guide applied. Added in v0.18.0. |
 | `connected_sec` | uint64 | Seconds since the session was established          |
 | `bytes_tx`      | uint64 | TUN bytes sent to this client                      |
 | `bytes_rx`      | uint64 | TUN bytes received from this client                |
+| `dedup_dropped` | uint64 | Redundant-mode packets the server dropped this session because it had already received a packet with the same sequence number. Added in v0.22.0. |
+| `dedup_too_old` | uint64 | Redundant-mode packets the server dropped this session because they arrived after the dedup window had moved past them. It cannot tell these from copies, so some may have been first copies. Added in v0.22.0. |
 | `n_paths`       | int    | Number of entries in `paths`                       |
 | `paths`         | array  | Per-path objects (see below), at most 8, in xquic's order: the paths that are not closed first, in the order they were created, then the closed ones, in the order they closed. A closed path stays in the connection until it ends, so a client can have more than 8: then every path that is not closed is listed (the first 8 if there are more), and the first closed ones fill the entries left. |
 
@@ -571,9 +584,9 @@ Requires that the server was built with `XQC_ENABLE_FEC`.
 
 - `"fec not built"` — same semantics as `get_fec_stats`. Consumers should
   stop probing FEC for the rest of this scrape.
-- `"response too large"` — only possible if the user count grows beyond what
-  fits in the response limit (`CTRL_MAX_RESP_BYTES`, which scales with
-  `MQVPN_MAX_USERS=253`, so it stays within budget).
+- `"response too large"` — only possible if the client count grows beyond
+  what fits in the response limit (`CTRL_MAX_RESP_BYTES`, which scales with
+  the 254 clients a server holds, so it stays within budget).
 
 ---
 
@@ -603,7 +616,7 @@ mode.
     "too_late_drop_count":0,"too_far_ahead_drop_count":0,
     "duplicate_drop_count":0,"pool_drop_count":0,
     "per_flow_limit_drop_count":0,"reset_discard_count":0,
-    "delivered_count":10234,
+    "delivered_count":10234,"window_slide_count":0,
     "added_latency_p99_ms":4.230,"added_latency_max_ms":18.500,
     "added_latency_buffered_p99_ms":2.100
   }
@@ -625,6 +638,7 @@ mode.
 | `pool_drop_count`              | uint64  | Packets dropped: reorder buffer pool exhausted                |
 | `per_flow_limit_drop_count`    | uint64  | Packets dropped: per-flow buffering cap reached                |
 | `reset_discard_count`          | uint64  | Buffered packets discarded on a flow/connection reset            |
+| `window_slide_count`           | uint64  | Packets that arrived at or beyond the end of a flow's reorder window and moved the window |
 | `delivered_count`              | uint64  | Packets successfully delivered through the reorder shim (in-order or after a filled gap) |
 | `added_latency_p99_ms`         | double  | P99 latency added by buffering (milliseconds)                    |
 | `added_latency_max_ms`         | double  | Max latency added by buffering (milliseconds)                    |
@@ -728,6 +742,7 @@ Additional errors: `"user required"`, `"iface or path_id required"`,
 | `"response too large"`   | any command (internal buffer overflow guard)   |
 | `"name and key required"`| `add_user`                                     |
 | `"name exceeds 63 bytes"`| `add_user`, `set_user_fixed_ip`, `remove_user`, `get_fec_stats` |
+| `"ip must be an IPv4 address string"` | `add_user`                        |
 | `"add_user failed (-N)"` | `add_user` (N = underlying error code)         |
 | `"name required"`        | `remove_user`                                  |
 | `"user not found"`       | `remove_user`, `get_fec_stats`, server-mode `set_path_weight` / `set_path_dscp_mask` |
@@ -809,6 +824,23 @@ mqvpn follows semantic versioning for the control API:
   UDP GRO is configured and un-coalesced entirely in the platform layer, which
   the library never observes, so those two are read straight from the platform
   by the control socket (`ctrl_socket_create`) instead.
+- `add_user` gained the optional request field `ip` in v0.21.0. Additive;
+  requests without it behave as before.
+- `get_status` and `get_all_fec_stats` list every connected client from
+  v0.21.0. Earlier versions listed at most 64 and left the others out, so
+  `n_clients` there could be lower than `get_stats`' `n_clients`. The
+  response limit grew from 256 KiB to 1 MiB with it: a `get_status` reply
+  can now reach about 835 KiB, so a client that reads into a fixed buffer
+  needs one that large.
+- `get_status` client objects gained `vpn_ip` and `vpn_ip6` in v0.21.0 (JSON
+  only; the C struct `mqvpn_client_info_t` is unchanged). Additive; existing
+  JSON consumers remain unaffected.
+- `get_status` client objects gained `dedup_dropped` and `dedup_too_old` in
+  v0.22.0 (JSON only; the C struct `mqvpn_client_info_t` is unchanged).
+  Additive; existing JSON consumers remain unaffected, except that the
+  worst-case `get_status` reply grows from about 835 KiB to about 853 KiB.
+  With dedup negotiated, `get_stats`' `bytes_rx` and `dgram_recv` no longer
+  count the dropped copies.
 - `get_stats` gained `udp_rx_drops` in v0.19.1. Additive; existing JSON
   consumers remain unaffected. Like the other `udp_rx_*` fields it comes from
   the POSIX bind, not from `mqvpn_stats_t`: `mqvpn_bind_posix_stats_t` gained
@@ -856,6 +888,11 @@ mqvpn follows semantic versioning for the control API:
   `mqvpn_client_get_fec_stats`, `mqvpn_client_scheduler_label`,
   `mqvpn_client_uptime_seconds`) are `MQVPN_INTERNAL`, not part of the
   public `libmqvpn.h` ABI.
+- `get_reorder_stats` gained `window_slide_count` in v0.22.0: datagrams that
+  arrived at or beyond the end of a flow's reorder window and moved the
+  window. From the same release `too_far_ahead_drop_count` is always 0 (such
+  datagrams are no longer dropped; the field is kept for existing readers),
+  and `gap_overflow_count` also counts a wait that such an arrival ended.
 
 ---
 

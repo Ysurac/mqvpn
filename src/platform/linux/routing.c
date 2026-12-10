@@ -16,6 +16,7 @@
 
 #include "platform_internal.h"
 #include "log.h"
+#include "helper_proc.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,7 +24,6 @@
 #include <unistd.h>
 #include <errno.h>
 #include <time.h>
-#include <sys/wait.h>
 #include <net/if.h>
 
 /* Route discovery retries block the event loop (setup_routes runs from the
@@ -44,33 +44,17 @@
  * the server through that gateway and device, the host's own included. */
 #define SERVER_PIN_METRIC "4294967295"
 
-/* Search PATH for the 'ip' binary first, then fall back to known absolute
- * paths: on some distributions /usr/sbin is not in root's PATH under sudo.
- * PATH first so a PATH-stubbed `ip` (tests/test_routing_linux.c) is the one
- * that runs. Returns only if every exec failed. */
-static void
-exec_ip(char *const argv[])
-{
-    static const char *const paths[] = {"/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip",
-                                        "/bin/ip", NULL};
-    execvp("ip", argv);
-    for (int i = 0; paths[i]; i++)
-        execv(paths[i], argv);
-}
+/* On some distributions /usr/sbin is not in root's PATH under sudo: if `ip`
+ * is not found through PATH, these are tried in order. PATH first, so a
+ * PATH-stubbed `ip` (tests/test_routing_linux.c) is the one that runs. */
+static const char *const IP_FALLBACK_PATHS[] = {"/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip",
+                                                "/bin/ip", NULL};
 
 static int
 run_ip_cmd(const char *const argv[])
 {
-    pid_t pid = fork();
-    if (pid < 0) return -1;
-    if (pid == 0) {
-        exec_ip((char *const *)argv);
-        _exit(127);
-    }
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0)
-        if (errno != EINTR) return -1;
-    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+    return helper_run(
+        argv, (helper_opts_t){.stdout_fd = -1, .fallback_paths = IP_FALLBACK_PATHS});
 }
 
 /* `ip route get <server_ip> [oif <oif>]`: the kernel's own route lookup
@@ -83,35 +67,26 @@ discover_route(const char *server_ip, sa_family_t af, const char *oif, char *gat
     int fds[2];
     if (pipe(fds) < 0) return -1;
 
-    pid_t pid = fork();
+    const char *const argv[] = {"ip",      (af == AF_INET6) ? "-6" : "-4",
+                                "route",   "get",
+                                server_ip, oif ? "oif" : NULL,
+                                oif,       NULL};
+    pid_t pid = helper_spawn(
+        argv, (helper_opts_t){.stdout_fd = fds[1], .fallback_paths = IP_FALLBACK_PATHS});
+    close(fds[1]);
     if (pid < 0) {
         close(fds[0]);
-        close(fds[1]);
         return -1;
     }
-
-    if (pid == 0) {
-        const char *argv[] = {"ip",      (af == AF_INET6) ? "-6" : "-4",
-                              "route",   "get",
-                              server_ip, oif ? "oif" : NULL,
-                              oif,       NULL};
-        close(fds[0]);
-        if (dup2(fds[1], STDOUT_FILENO) < 0) _exit(127);
-        close(fds[1]);
-        exec_ip((char *const *)argv);
-        _exit(127);
-    }
-
-    close(fds[1]);
 
     /* Read until EOF, as the Darwin twin (route_get_and_parse) does. `ip -4
      * route get` prints two lines (the route, then "    cache"), and a
      * musl-linked iproute2 (Alpine, OpenWrt) writes them with two separate
      * write()s: musl's stdout is line-buffered until its first flush. A
      * single read() can therefore return only the first line; closing the
-     * pipe then kills `ip` with SIGPIPE on its second write (Linux clients
-     * keep the default disposition, which survives exec), and the
-     * WIFEXITED check below discards an answer that was already complete,
+     * pipe then fails `ip` on its second write (EPIPE, as `ip` inherits the
+     * client's ignored SIGPIPE; SIGPIPE under the default disposition), and
+     * the exit-status check below discards an answer that was already complete,
      * aborting the tunnel with "could not determine original iface".
      * Retry EINTR; treat buffer-full-before-EOF as a failed capture. */
     char out[1024];
@@ -142,9 +117,7 @@ discover_route(const char *server_ip, sa_family_t af, const char *oif, char *gat
     }
     close(fds[0]);
 
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0)
-        if (errno != EINTR) return -1;
+    int exit_failed = helper_wait(pid) < 0;
 
     if (read_failed || overflowed) {
         LOG_WRN("ip route get %s: output capture failed (%s)", server_ip,
@@ -153,9 +126,9 @@ discover_route(const char *server_ip, sa_family_t af, const char *oif, char *gat
     }
     out[used] = '\0';
 
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || used == 0) {
-        LOG_WRN("ip route get %s: exit=%d output='%s'", server_ip,
-                WIFEXITED(status) ? WEXITSTATUS(status) : -1, out);
+    if (exit_failed || used == 0) {
+        LOG_WRN("ip route get %s: %s output='%s'", server_ip,
+                exit_failed ? "failed," : "no", out);
         return -1;
     }
 
@@ -202,24 +175,16 @@ discover_route_from_show(const char *server_ip, sa_family_t af, char *gateway,
     int fds[2];
     if (pipe(fds) < 0) return 0;
 
-    pid_t pid = fork();
+    const char *const argv[] = {
+        "ip", (af == AF_INET6) ? "-6" : "-4", "route", "show", server_ip, NULL};
+    pid_t pid = helper_spawn(
+        argv, (helper_opts_t){.stdout_fd = fds[1], .fallback_paths = IP_FALLBACK_PATHS});
+    close(fds[1]);
     if (pid < 0) {
         close(fds[0]);
-        close(fds[1]);
         return 0;
     }
 
-    if (pid == 0) {
-        const char *v = (af == AF_INET6) ? "-6" : "-4";
-        const char *argv[] = {"ip", v, "route", "show", server_ip, NULL};
-        close(fds[0]);
-        if (dup2(fds[1], STDOUT_FILENO) < 0) _exit(127);
-        close(fds[1]);
-        exec_ip((char *const *)argv);
-        _exit(127);
-    }
-
-    close(fds[1]);
     char out[2048];
     size_t total = 0;
     ssize_t n;
@@ -228,12 +193,8 @@ discover_route_from_show(const char *server_ip, sa_family_t af, char *gateway,
         total += (size_t)n;
     close(fds[0]);
 
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0)
-        if (errno != EINTR) return 0;
-
     out[total] = '\0';
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || total == 0) return 0;
+    if (helper_wait(pid) < 0 || total == 0) return 0;
 
     LOG_DBG("ip route show %s: %s", server_ip, out);
 

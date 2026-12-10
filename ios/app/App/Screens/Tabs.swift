@@ -2,6 +2,7 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 import SwiftUI
+import UIKit
 
 // Tab containers: the only views that observe the app's objects. Each one
 // observes just what its screen shows and hands the screen plain values and
@@ -19,6 +20,24 @@ import SwiftUI
     return pathCards(paths: paths, available: available, sample: frame.bandwidth.last)
 }
 
+/// The failover notice, above every tab. Takes no room while there is none.
+struct BannerBar: View {
+    @Environment(\.mq) private var mq
+    @ObservedObject var controller: TunnelController
+    @ObservedObject var live: LiveSession
+
+    var body: some View {
+        // Not while reconnecting: the snapshot that would clear the notice may never arrive.
+        if controller.viewState == .connected, let b = live.banner {
+            Text(b.text).mqFont(12.5, .medium).foregroundColor(.white)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .background(RoundedRectangle(cornerRadius: 10).fill(b.tone == .ok ? mq.green : mq.orange))
+                .padding(.horizontal, 14).padding(.top, 10)
+        }
+    }
+}
+
 struct HomeTab: View {
     @ObservedObject var controller: TunnelController
     @ObservedObject var live: LiveSession
@@ -34,7 +53,8 @@ struct HomeTab: View {
             model: HomeModel(
                 viewState: vs, elapsed: elapsedText(vs, frame.snapshot), canConnect: controller.isConnectable,
                 errors: errors, serverAddress: controller.settings.draft.addressText,
-                cards: transportCards(frame, available: availability.kinds).filter { $0.available && $0.active },
+                // A backup path stays standby even while it carries the traffic after a failover, so list it too.
+                cards: transportCards(frame, available: availability.kinds).filter { $0.available && $0.connected },
                 dlBps: last?.dlBps ?? 0, ulBps: last?.ulBps ?? 0,
                 tunnel: controller.facts?.tunnel, srttMs: frame.snapshot?.stats?.srttMs,
                 split: controller.settings.draft.split.choice),
@@ -59,7 +79,8 @@ struct PathsTab: View {
     var body: some View {
         PathsScreen(live: controller.viewState == .connected,
                     cards: transportCards(live.frame, available: availability.kinds),
-                    policy: controller.settings.draft.paths, editable: controller.isEditable,
+                    policy: controller.settings.draft.paths,
+                    backupMode: controller.settings.draft.split.usesBackupPaths, editable: controller.canEditSettings,
                     setPolicy: { p in controller.settings.update { $0.paths = p } })
     }
 }
@@ -80,14 +101,16 @@ struct SettingsTab: View {
     @ObservedObject var controller: TunnelController
     @ObservedObject var eventLog: EventLog
     let onRunSetup: () -> Void
+    let onOpenPaths: () -> Void
     @State private var path: [SettingsRoute] = []
 
     var body: some View {
-        let form = SettingsForm(controller.settings, editable: controller.isEditable)
+        let form = SettingsForm(controller.settings, editable: controller.canEditSettings)
         NavigationStack(path: $path) {
             SettingsScreen(form: form, events: eventLog.events,
                            tunnel: controller.viewState == .connected ? controller.facts?.tunnel : nil,
-                           onNavigate: { path.append($0) }, onRunSetup: onRunSetup)
+                           onNavigate: { path.append($0) }, onRunSetup: onRunSetup, onOpenPaths: onOpenPaths,
+                           onPasteLink: { controller.settings.offerLink(UIPasteboard.general.string ?? UIPasteboard.general.url?.absoluteString ?? "") })
                 .toolbar(.hidden, for: .navigationBar)
                 .navigationDestination(for: SettingsRoute.self) { route in
                     SettingsDetail(controller: controller, route: route, back: pop)
@@ -107,7 +130,7 @@ private struct SettingsDetail: View {
     let back: () -> Void
 
     var body: some View {
-        let form = SettingsForm(controller.settings, editable: controller.isEditable)
+        let form = SettingsForm(controller.settings, editable: controller.canEditSettings)
         switch route {
         case .reorder: ReorderDetailScreen(form: form, back: back)
         case .hybrid: HybridDetailScreen(form: form, back: back)
@@ -123,12 +146,13 @@ struct SetupTab: View {
 
     var body: some View {
         let settings = controller.settings
-        SetupScreen(form: SettingsForm(settings, editable: true), available: availability.kinds,
+        SetupScreen(form: SettingsForm(settings, editable: controller.canEditSettings), available: availability.kinds,
                     finish: {
                         if await settings.commitFirst() { return nil }
                         return settings.saveError ?? settings.fieldErrors.values.sorted().first
                             ?? "Settings could not be saved"
                     },
-                    onDone: onDone)
+                    onDone: onDone,
+                    onPasteLink: { settings.offerLink(UIPasteboard.general.string ?? UIPasteboard.general.url?.absoluteString ?? "") })
     }
 }

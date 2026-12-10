@@ -21,20 +21,26 @@ This is a fork of official mqvpn with path weight support.
     <a href="https://x.com/m9vpn">Official X account</a>
   </p>
 
-  <p>
-    <a href="https://play.google.com/store/apps/details?id=org.mqvpn.app">
-      <img
-        src="https://play.google.com/intl/en_us/badges/static/images/badges/en_badge_web_generic.png"
-        alt="Get it on Google Play"
-        height="80">
-    </a>
-    <a href="https://f-droid.org/packages/org.mqvpn.app/">
-      <img
-        src="https://fdroid.gitlab.io/artwork/badge/get-it-on.png"
-        alt="Get it on F-Droid"
-        height="80">
-    </a>
-  </p>
+<p>
+  <a href="https://apps.apple.com/app/id6792797132">
+    <img
+      src="https://appure.io/badges/appstore/black/en.svg"
+      alt="Download on the App Store"
+      height="50">
+  </a>
+  <a href="https://play.google.com/store/apps/details?id=org.mqvpn.app">
+    <img
+      src="https://appure.io/badges/playstore/en.svg"
+      alt="Get it on Google Play"
+      height="40">
+  </a>
+<a href="https://f-droid.org/packages/org.mqvpn.app/">
+  <img
+    src="https://upload.wikimedia.org/wikipedia/commons/a/a3/Get_it_on_F-Droid_%28material_design%29.svg"
+    alt="Get it on F-Droid"
+    height="40">
+</a>
+</p>
 </div>
 
 mqvpn is an open-source VPN that combines multiple internet connections—such as Wi-Fi, cellular, Starlink, and multiple ISPs—for bandwidth aggregation and seamless failover.
@@ -51,7 +57,7 @@ https://github.com/user-attachments/assets/9862b717-a00f-4faf-a098-0e10d912b8a5
 - [Key Use Cases](#key-use-cases)
 - [Installation](#installation)
   - [Server](#server)
-  - [Client (deb package)](#client-deb-package)
+  - [Client (Debian and Ubuntu)](#client-debian-and-ubuntu)
   - [Windows client](#windows-client)
   - [macOS client](#macos-client)
   - [Verifying downloads](#verifying-downloads)
@@ -95,11 +101,11 @@ https://github.com/user-attachments/assets/9862b717-a00f-4faf-a098-0e10d912b8a5
 
 | Platform | Minimum version | CLI | GUI/App | Distribution |
 |---|---|---:|---:|---:|
-| [Ubuntu/Debian (amd64/arm64)](#client-deb-package) | Ubuntu 22.04 / Debian 12 | ✅ | 📋 | Release package |
+| [Ubuntu/Debian (amd64/arm64)](#client-debian-and-ubuntu) | Ubuntu 22.04 / Debian 12 | ✅ | 📋 | Release package |
 | [Arch Linux (amd64/arm64)](https://aur.archlinux.org/packages/mqvpn) | rolling | ✅ | 📋 | AUR |
 | [Windows (amd64/arm64)](#windows-client) | Windows 10 | ✅ | 📋 | Release archive |
 | [macOS arm64](https://github.com/mp0rta/homebrew-tap#install) | macOS 14 (Sonoma) | ✅ | 📋 | Homebrew / Release archive |
-| iOS | iOS 15 | — | 🚧 | App Store planned |
+| [iOS](https://apps.apple.com/app/id6792797132) | iOS 16 | — | 🧪 | App Store |
 | [Android](https://f-droid.org/packages/org.mqvpn.app/) | Android 8.0 (API 26) | — | 🧪 | F-Droid / APK / Play Store |
 
 > ✅ Supported · 🧪 Experimental · 🚧 In development · 📋 Planned
@@ -107,7 +113,7 @@ https://github.com/user-attachments/assets/9862b717-a00f-4faf-a098-0e10d912b8a5
 ## Features
 
 - **Multipath** — Bind multiple interfaces (WiFi + LTE, dual ISP). Seamless failover and bandwidth aggregation via WLB or WRTT scheduler.
-- **Standards-based** — the tunnel is MASQUE CONNECT-IP (RFC 9484) over Multipath QUIC. Optional extensions (hybrid TCP lane, reorder) are negotiated in-band; the wire stays standard when they are off.
+- **Standards-based** — the tunnel is MASQUE CONNECT-IP (RFC 9484) over Multipath QUIC. Optional extensions (hybrid TCP lane, reorder, redundant-mode dedup) are negotiated in-band, and the per-packet ones use RFC 9484 Context IDs.
 - **Dual-stack** — IPv4 + IPv6 inside the tunnel.
 - **Multi-Platform** — Available on Linux (server/client), Windows (client only), macOS (client only) and Android (client only) support.
 - **PSK auth** — Pre-shared key over TLS 1.3.
@@ -125,6 +131,48 @@ https://github.com/user-attachments/assets/9862b717-a00f-4faf-a098-0e10d912b8a5
 ## Installation
 
 ### Server
+
+#### Debian and Ubuntu (deb packages)
+
+The `mqvpn` deb contains the VPN program for both client and server; `mqvpn-server` adds the server service, NAT setup, and first-run configuration. Download the `mqvpn` and `mqvpn-server` debs of the same version from [Releases](https://github.com/mp0rta/mqvpn/releases/latest), then install both:
+
+```bash
+# Latest release version and the architecture of this machine
+V=$(curl -fsSL https://api.github.com/repos/mp0rta/mqvpn/releases/latest \
+  | grep -Po '"tag_name": "v\K[^"]+')
+A=$(dpkg --print-architecture)
+B=https://github.com/mp0rta/mqvpn/releases/download/v$V
+curl -fLO $B/mqvpn_${V}_$A.deb -fLO $B/mqvpn-server_${V}_$A.deb
+sudo apt install ./mqvpn_${V}_$A.deb ./mqvpn-server_${V}_$A.deb
+```
+
+The install generates a self-signed TLS certificate, an auth key, and the server config at `/etc/mqvpn/server.conf`, then starts the server and registers it for automatic startup on boot. It keeps a certificate or config that already exists. The generated config turns on hybrid mode and the reorder buffer on the server side; each takes effect only for clients that also turn it on. It also sets `AllowClientScheduler = true`, so a client can ask for its own download scheduler.
+
+The install prints the auth key and a connection link with a QR code. To show them again:
+
+```bash
+sudo mqvpn-server-info
+```
+
+The install asks for a client subnet only when the default `10.0.0.0/24` overlaps a network of the server, and for the port only when UDP 443 is already in use. To set values in advance, for example in automation:
+
+```bash
+echo 'mqvpn-server mqvpn-server/subnet string 10.8.0.0/24' | sudo debconf-set-selections
+sudo env MQVPN_PORT=10020 apt install ./mqvpn_${V}_$A.deb ./mqvpn-server_${V}_$A.deb
+```
+
+These values apply only to a new `/etc/mqvpn/server.conf`. To change a running server, edit `/etc/mqvpn/server.conf` and run `sudo systemctl restart mqvpn-server`.
+
+- `sudo apt remove mqvpn-server` stops the server and keeps `/etc/mqvpn`.
+- `sudo apt purge mqvpn-server` also deletes the generated config, auth key, and certificate. Every client then needs the new auth key. Files that you created yourself stay.
+
+More details, including all settings: `/usr/share/doc/mqvpn-server/README.Debian`.
+
+> **Upgrading from 0.19.2 or earlier:** the server files moved from the `mqvpn` deb to the new `mqvpn-server` deb. Install both debs together. Your `/etc/mqvpn` config stays as it is.
+>
+> **Switching from `install.sh`:** first run the install script with `--uninstall` (it keeps `/etc/mqvpn`), then install the debs. The debs use your existing config and certificate.
+
+#### Other Linux distributions (install script)
 
 ```bash
 git clone --recurse-submodules https://github.com/mp0rta/mqvpn.git
@@ -154,16 +202,12 @@ sudo ./build/mqvpn --mode client --server 203.0.113.1:443 \
 sudo scripts/start_server.sh --subnet 10.0.0.0/24 --subnet6 fd00:abcd::/112
 ```
 
-This downloads the latest release, installs the binary, and generates a self-signed TLS certificate, auth key, and server config at `/etc/mqvpn/server.conf`. The generated config turns on hybrid mode and the reorder buffer on the server side; each takes effect only for clients that also turn it on. It also sets `AllowClientScheduler = true`, so a client can ask for its own download scheduler. Add `--start` to start the server and register it for automatic startup on boot:
+This downloads the latest release, installs the binary to `/usr/local`, and generates the same certificate, auth key, and server config as the deb. It also installs `mqvpn-server-info` and runs it at the end, to print the connection link and QR code. Add `--start` to start the server and register it for automatic startup on boot:
 
 ```bash
 curl -fsSL https://github.com/mp0rta/mqvpn/releases/latest/download/install.sh \
     | sudo bash -s -- --start
 ```
-
-> **Note:** The self-signed certificate requires `--insecure` on the client, or better, pinning its key with `--pinned-pubkey`. For production, replace with a trusted certificate (e.g. Let's Encrypt) and omit `--insecure`. Point `--cert` (or `Cert` / `cert_file` in a config file) at the full chain file (for Let's Encrypt, `fullchain.pem`): clients do not fetch missing intermediates.
-
-> **Security:** `--insecure` verifies nothing: any server that completes the handshake receives the client's auth key, which an on-path attacker can then replay to the real server. To keep a self-signed certificate safely, pin the server's public key instead (see [Pinning the server key](#pinning-the-server-key)).
 
 Options can be combined:
 
@@ -178,14 +222,37 @@ curl -fsSL https://github.com/mp0rta/mqvpn/releases/latest/download/install.sh \
     | sudo bash -s -- --uninstall
 ```
 
-### Client (deb package)
+> **Note:** Connecting with the link is safe with the self-signed certificate the install generates, because the link carries the fingerprint of the server's public key (the "pin"). To run the server under a domain name, replace the certificate with one from a certificate authority such as Let's Encrypt; both are supported. You can also pin the key yourself with `--pinned-pubkey`. `--insecure` skips the server check and is for testing only; if a client config still has `Insecure = true`, remove that line when you use a pin or a link. Point `--cert` (or `Cert` / `cert_file` in a config file) at the full chain file (for Let's Encrypt, `fullchain.pem`): clients do not fetch missing intermediates.
 
-Download the latest `.deb` from [Releases](https://github.com/mp0rta/mqvpn/releases/latest):
+> **Security:** `--insecure` verifies nothing: any server that completes the handshake receives the client's auth key, which an on-path attacker can then replay to the real server. To keep a self-signed certificate safely, pin the server's public key instead (see [Pinning the server key](#pinning-the-server-key)).
+
+#### Docker
+
+From release 0.21.0 you can run the server in a container. The forwarding and NAT settings that mqvpn makes go inside the container; Docker itself manages the host rules that publishing the port needs.
 
 ```bash
-# Replace VERSION and ARCH as needed (e.g., 0.6.0, amd64)
-curl -LO https://github.com/mp0rta/mqvpn/releases/latest/download/mqvpn_VERSION_ARCH.deb
-sudo dpkg -i mqvpn_*.deb
+docker run -d --name mqvpn --restart unless-stopped \
+  --cap-drop all --cap-add NET_ADMIN --cap-add NET_BIND_SERVICE \
+  --device /dev/net/tun \
+  --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1 \
+  --sysctl net.ipv4.conf.all.accept_local=1 \
+  -p 443:443/udp -v mqvpn-data:/etc/mqvpn \
+  ghcr.io/mp0rta/mqvpn
+```
+
+Show the connection link and QR code with `docker exec -it mqvpn mqvpn-server-info`. Details: [getting started guide](website/guide/getting-started.md#docker).
+
+### Client (Debian and Ubuntu)
+
+Download the latest `mqvpn` deb from [Releases](https://github.com/mp0rta/mqvpn/releases/latest):
+
+```bash
+# Latest release version and the architecture of this machine
+V=$(curl -fsSL https://api.github.com/repos/mp0rta/mqvpn/releases/latest \
+  | grep -Po '"tag_name": "v\K[^"]+')
+A=$(dpkg --print-architecture)
+curl -fLO https://github.com/mp0rta/mqvpn/releases/download/v$V/mqvpn_${V}_$A.deb
+sudo apt install ./mqvpn_${V}_$A.deb
 ```
 
 ### Windows client
@@ -210,21 +277,28 @@ A `SHA256SUMS` file is also attached to each release.
 
 ## Quick Start
 
-After installing the server and client (see [Installation](#installation)):
+After installing the server and client (see [Installation](#installation)), show the connection link on the server:
+
+```bash
+sudo mqvpn-server-info
+```
+
+It prints the link and a QR code of it (the QR code is drawn only when the command runs in a terminal; when its output is piped or saved to a file, the QR code is left out) and, in a terminal, the command to run on the client. The link holds the server address, the auth key and the pin. Then connect on the client (keep the link in single quotes; in the Windows Command Prompt, use double quotes instead):
 
 ```bash
 # Client (single path)
-sudo mqvpn --mode client --server YOUR_SERVER:443 \
-    --auth-key YOUR_AUTH_KEY --insecure
+sudo mqvpn --connect 'mqvpn://203.0.113.5:443?key=YOUR_KEY&pin=YOUR_PIN'
 
 # Client (multipath)
-sudo mqvpn --mode client --server YOUR_SERVER:443 \
-    --auth-key YOUR_AUTH_KEY --path eth0 --path wlan0 --insecure
+sudo mqvpn --connect 'mqvpn://203.0.113.5:443?key=YOUR_KEY&pin=YOUR_PIN' \
+    --path eth0 --path wlan0
 
 # Client (with DNS override)
-sudo mqvpn --mode client --server YOUR_SERVER:443 \
-    --auth-key YOUR_AUTH_KEY --dns 1.1.1.1 --dns 8.8.8.8 --insecure
+sudo mqvpn --connect 'mqvpn://203.0.113.5:443?key=YOUR_KEY&pin=YOUR_PIN' \
+    --dns 1.1.1.1 --dns 8.8.8.8
 ```
+
+> **The link and QR code contain the auth key.** Treat them like a password. The Android and iOS apps take the link: scan the QR code with the phone's camera and open the `mqvpn://` link, or copy the link and tap **Paste connection link** (on the setup screen or in Settings › Server). The app asks before it changes the server. If your camera app does not open the link, copy the text and paste it. On a server with a private address (as on AWS or GCP), `mqvpn-server-info` asks `ifconfig.me` once for the public address; use `--host ADDR[:PORT]` to give it yourself and ask nothing. Without the link, use `--server`, `--auth-key` and `--pin`; see the [getting started guide](website/guide/getting-started.md).
 
 > **Notes:**
 > - On Linux, without `--path`, the client uses the default interface (single path); multipath requires two or more `--path` flags. On Windows, `--path` is always required (one or more); see `docs/windows_build.md`.
@@ -475,6 +549,7 @@ PinnedPubkey = sha256//R30mnbVpbENfQLjUKknDadhUtoKu+CFS/tGIsnHxsDU=
 | `minrtt`        | min RTT          | min RTT          | latency-first                                             |
 | `wlb` (default) | flow pin         | unpinned         | general use; UDP packets distributed per-packet           |
 | `wlb_udp_pin`   | flow pin         | flow pin         | each UDP connection kept on a single path                 |
+| `backup` (alias `failover`) | primary | primary | backup paths idle until the primary fails             |
 | `wrtt`          | weight × RTT     | weight × RTT     | weighted aggregation; RTT as tiebreaker when weights equal |
 | `wrr`           | weighted RR      | weighted RR      | smooth weighted round robin, interleaved across paths      |
 | `backup_fec`    | redundant        | redundant        | resilience-first (requires XQC_ENABLE_FEC)                |
@@ -707,6 +782,8 @@ for the full config key reference, and
 
 ## systemd
 
+The `mqvpn-server` deb and `install.sh` generate the server config for you. To set up the server by hand instead:
+
 ```bash
 # Server
 sudo cp /etc/mqvpn/server.conf.example /etc/mqvpn/server.conf
@@ -794,7 +871,7 @@ To add a user with a fixed (pinned) IP that is permanently reserved for that use
 echo '{"cmd":"add_user","name":"carol","key":"carol-secret","fixed_ip":"10.0.0.50"}' | nc 127.0.0.1 9090
 ```
 
-If the address is refused (`"fixed_ip invalid or unavailable"`), nothing is changed: a new user is not added and an existing user keeps its key.
+`"ip"` (upstream mqvpn's name) is accepted in place of `"fixed_ip"`. If the address is refused (`"fixed_ip invalid or unavailable"`), nothing is changed: a new user is not added and an existing user keeps its key.
 
 #### Set or clear a fixed IP for a user
 
@@ -1115,11 +1192,15 @@ Full report with all numbers: [`docs/report/2026-08-11-rtmp-direct-vs-mqvpn-bond
 
 ## Building
 
-Requirements: Linux, CMake 3.10+, GCC/Clang (C11), libevent 2.x
+Requirements: Linux, CMake 3.22+, GCC/Clang (C11), libevent 2.x
 
 ```bash
 git clone --recurse-submodules https://github.com/mp0rta/mqvpn.git
 cd mqvpn
+# Debian/Ubuntu: install the build dependencies (packaging/build-deps.control)
+sudo apt-get satisfy "$(sed -n 's/^Build-Depends: *//p' packaging/build-deps.control)"
+# or, with devscripts and equivs installed:
+#   sudo mk-build-deps --install --remove packaging/build-deps.control
 ./build.sh            # builds BoringSSL, xquic, and mqvpn
 ./build.sh --clean    # full rebuild
 ```
@@ -1158,6 +1239,17 @@ make -j$(nproc)
 
 </details>
 
+### Building against libmqvpn (Debian and Ubuntu)
+
+The `mqvpn-dev` deb has the headers and the `libmqvpn.so` link. Install it together with the `mqvpn` deb of the same version:
+
+```bash
+sudo apt install ./mqvpn_VERSION_ARCH.deb ./mqvpn-dev_VERSION_ARCH.deb
+cc -o app app.c -lmqvpn
+```
+
+No deb has the static `libmqvpn.a`. To link statically, build from source.
+
 ### Android SDK
 
 ```bash
@@ -1193,18 +1285,23 @@ cd android && ./gradlew test                # Android SDK unit tests
 mqvpn [--config PATH] --mode client|server [options]
 
   --server IP:PORT       Server address (client)
+  --connect LINK         Connect with an mqvpn:// link (client)
+  --pin PIN              Server public-key pin (client)
+  --show-link            Print a connection link and QR code, then exit (server)
+  --host ADDR[:PORT]     Address clients use to reach this server (with --show-link)
+  --link-user NAME       Put this user's key in the link (with --show-link)
   --path IFACE           Multipath interface (repeatable)
   --backup-path IFACE    Standby interface, no traffic while a --path interface works (repeatable)
   --auth-key KEY         PSK authentication
-  --user NAME:KEY        Add server user credential (repeatable)
-  --dns ADDR             DNS server (repeatable)
+  --user NAME:KEY[:IP]   Add server user credential; IP fixes the user's VPN address (repeatable)
+  --dns ADDR             DNS server IP address (repeatable)
   --insecure             Accept untrusted certs (testing only)
   --pinned-pubkey PINS   Accept only a server with this public key (see "Pinning the server key")
     --cipher LIST          TLS cipher suites list (colon-separated)
   --listen BIND:PORT     Listen address (server, default: 0.0.0.0:443)
   --subnet CIDR          Client IPv4 pool (server)
   --subnet6 CIDR         Client IPv6 pool (server)
-    --scheduler minrtt|wlb|backup|wlb_udp_pin|backup_fec|rap|wrtt|wrr|redundant|dscp Multipath scheduler (default: wlb)
+    --scheduler minrtt|wlb|backup|failover|wlb_udp_pin|backup_fec|rap|wrtt|wrr|redundant|dscp Multipath scheduler (default: wlb)
     --cc bbr2|bbr|cubic|new_reno|copa|unlimited|none Congestion control (default: bbr2)
     --fec-enable          Enable FEC
     --no-fec              Disable FEC
@@ -1230,9 +1327,16 @@ mqvpn [--config PATH] --mode client|server [options]
 - [x] resolvectl DNS support (with resolv.conf fallback)
 - [x] v0.4.0 — Experimental backup_fec scheduler, Windows client, server control API support
 - [x] WRTT scheduler with per-path weight control
-- [ ] netlink API for routing (replace fork+exec of `ip` command)
-- [ ] Performance: GSO/GRO, sendmmsg, native Android I/O
-- [ ] Interop testing (masque-go, QUICHE)
+- [x] Performance: GSO/GRO, sendmmsg, TUN offload
+- [ ] Android: read the TUN in native code, as the UDP sockets already are
+- [ ] Site router use (the client as the gateway for a whole LAN): fixes from a production deployment ([#434](https://github.com/mp0rta/mqvpn/issues/434)), LAN prefixes routed behind a client without NAT ([#327](https://github.com/mp0rta/mqvpn/issues/327))
+- [ ] Dropping duplicate packets at the tunnel ([#519](https://github.com/mp0rta/mqvpn/issues/519))
+- [ ] Hole punching for a server behind NAT ([#516](https://github.com/mp0rta/mqvpn/issues/516))
+- [ ] HTTP/2 over TCP fallback where UDP is blocked ([#374](https://github.com/mp0rta/mqvpn/issues/374))
+- [ ] Link-layer and L4S ECN hints to cut latency spikes ([#535](https://github.com/mp0rta/mqvpn/issues/535))
+- [ ] Evaluation: reorder buffer with TCP ([#481](https://github.com/mp0rta/mqvpn/issues/481))
+- [ ] Evaluation: no congestion control on a single path ([#99](https://github.com/mp0rta/mqvpn/issues/99))
+- [ ] Interop testing: mqvpn against other CONNECT-IP implementations (masque-go, Google QUICHE), and multipath against picoquic and noq
 
 ## Protocol Standards
 mqvpn is designed to comply with the following RFCs as much as possible.
@@ -1242,7 +1346,7 @@ mqvpn is designed to comply with the following RFCs as much as possible.
 | MASQUE CONNECT-IP | [RFC 9484](https://www.rfc-editor.org/rfc/rfc9484) |
 | HTTP Datagrams | [RFC 9297](https://www.rfc-editor.org/rfc/rfc9297) |
 | QUIC Datagrams | [RFC 9221](https://www.rfc-editor.org/rfc/rfc9221) |
-| Multipath QUIC | [draft-ietf-quic-multipath](https://datatracker.ietf.org/doc/draft-ietf-quic-multipath/) |
+| Multipath QUIC | [RFC 10069](https://datatracker.ietf.org/doc/rfc10069/) |
 | HTTP/3 | [RFC 9114](https://www.rfc-editor.org/rfc/rfc9114) |
 
 ## Community

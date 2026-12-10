@@ -70,6 +70,8 @@ final class MqvpnEngine: NSObject {
     /// Bind ctx per path handle (tick-thread confined). Library-owned once
     /// add_path succeeded; the pointer is read for stats and drains only.
     private var bindCtx: [mqvpn_path_handle_t: UnsafeMutableRawPointer] = [:]
+    /// The TUN batch the core is taking (tick-thread confined).
+    private let tunBacklog = TunBacklog()
 
     // Injected by PacketTunnelProvider:
     var onTunOutput: ((Data) -> Void)?          // -> packetFlow.writePackets
@@ -83,6 +85,7 @@ final class MqvpnEngine: NSObject {
                hybrid: HybridSettings = .disabled,
                split: SplitSettings = SplitSettings(providerConfiguration: nil),
                protection: ProtectionSettings = ProtectionSettings(),
+               packetSize: PacketSizeSettings = PacketSizeSettings(),
                serverAddr: ResolvedServerAddress) {
         self.serverAddr = serverAddr
         // Provenance-independent ABI guard: the linked libmqvpn.a and this
@@ -111,7 +114,7 @@ final class MqvpnEngine: NSObject {
         let ready = DispatchSemaphore(value: 0)
         perform {
             self.setupClient(server, reorder: reorder, hybrid: hybrid,
-                             split: split, protection: protection)
+                             split: split, protection: protection, packetSize: packetSize)
             ready.signal()
         }
         ready.wait()
@@ -187,7 +190,8 @@ final class MqvpnEngine: NSObject {
     }
 
     private func setupClient(_ server: ServerSettings, reorder: ReorderSettings, hybrid: HybridSettings,
-                             split: SplitSettings, protection: ProtectionSettings) {
+                             split: SplitSettings, protection: ProtectionSettings,
+                             packetSize: PacketSizeSettings) {
         let cfg = mqvpn_config_new()
         mqvpn_config_set_server(cfg, server.host, Int32(server.port))
         // "" = unset: the core then uses server.host for SNI / cert verify,
@@ -202,6 +206,21 @@ final class MqvpnEngine: NSObject {
         mqvpn_config_set_cert_verifier(cfg, mqvpnCertVerify, nil)
         if !server.authKey.isEmpty { mqvpn_config_set_auth_key(cfg, server.authKey) }
         if server.insecure { mqvpn_config_set_insecure(cfg, 1) }
+        // A pin the core rejects (or one that cannot be combined with insecure) must not
+        // silently become "no pin": fail the start. Never call the setter with "" (it clears).
+        var pinOK = true
+        switch server.pinUse {
+        case .none: break
+        case .refuse: pinOK = false
+        case .use(let pin): pinOK = mqvpn_config_set_server_pin(cfg, pin) == Int32(MQVPN_OK.rawValue)
+        }
+        if !pinOK {
+            log.error("[engine] server pin refused")
+            mqvpn_config_free(cfg)
+            startFailed = true
+            onStartFailed?(Int32(MQVPN_ERR_INVALID_ARG.rawValue))
+            return
+        }
         // Add rules FIRST, enable ONLY if >=1 landed. Never hand the core
         // mode-ON-with-zero-rules (it reorders ALL UDP under a global default,
         // ignoring the profile).
@@ -228,7 +247,7 @@ final class MqvpnEngine: NSObject {
         if hybrid.enabled {
             let iosTcpMaxFlows: UInt32 = 64      // couples with iOS-profile MEMP_NUM_TCP_PCB=128
             let iosIdleTimeoutSec: UInt32 = 300  // library default, stated explicitly
-            let iosRecvRateLimit: UInt64 = 125_000_000  // 1 Gbps ceiling; QUIC window = rate x srtt
+            let iosRecvRateLimit: UInt64 = 125_000_000  // 1 Gbps for the connection, about 250 Mbit/s per hybrid TCP flow
             let rcs = [
                 mqvpn_config_set_hybrid_tcp_mode(cfg, Int32(hybrid.tcpMode)),
                 mqvpn_config_set_hybrid_limits(cfg, iosTcpMaxFlows, iosIdleTimeoutSec),
@@ -270,6 +289,7 @@ final class MqvpnEngine: NSObject {
         // Paired with the coordinator's reconnectEnabled: the core must never
         // arm a reconnect the coordinator would cancel.
         mqvpn_config_set_reconnect(cfg, protection.reconnects ? 1 : 0, 5)
+        mqvpn_config_set_pmtud(cfg, packetSize.pmtud ? 1 : 0)
         log.notice("[split] applied scheduler=\(split.scheduler.map { String($0.rawValue) } ?? "legacy", privacy: .public) redundant=\(redundantActive) reconnect=\(protection.reconnects)")
         var cbs = mqvpn_client_callbacks_t()
         cbs.abi_version = UInt32(MQVPN_CALLBACKS_ABI_VERSION)
@@ -386,19 +406,32 @@ final class MqvpnEngine: NSObject {
             interest.struct_size = UInt32(MemoryLayout<mqvpn_interest_t>.size)
             mqvpn_client_get_interest(c, &interest)
             self.scheduleTick(afterMs: interest.next_timer_ms)
+            // backpressure over: the held batch goes in, then the next read
+            if interest.tun_readable != 0 && self.tunBacklog.waiting {
+                self.tunBacklog.resume { Self.sendTun(c, $0) }
+                self.scheduleTick(afterMs: 0)
+            }
         }
         runLoop.add(t, forMode: .default)
         tickTimer = t
     }
 
     // All methods below assume the caller already hopped to the tick thread.
-    func feedTunPacket(_ data: Data) {
+    /// Feeds one readPackets batch and calls `rearm` once it is in: after a
+    /// packet refused with MQVPN_ERR_AGAIN, only when the tick sees
+    /// tun_readable again (TunBacklog). Never once the client is gone.
+    func feedTunPackets(_ packets: [Data], rearm: @escaping () -> Void) {
         guard let c = client else { return }
-        _ = data.withUnsafeBytes { buf in
-            mqvpn_client_on_tun_packet(c, buf.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                                       data.count)
-        }
+        tunBacklog.feed(packets, send: { Self.sendTun(c, $0) }, then: rearm)
         scheduleTick(afterMs: 0)   // input may arm new engine work; tick soon
+    }
+
+    /// False = MQVPN_ERR_AGAIN (backpressure); any other result goes on.
+    private static func sendTun(_ c: OpaquePointer, _ p: Data) -> Bool {
+        let rc = p.withUnsafeBytes { buf in
+            mqvpn_client_on_tun_packet(c, buf.baseAddress?.assumingMemoryBound(to: UInt8.self), p.count)
+        }
+        return rc != Int32(MQVPN_ERR_AGAIN.rawValue)
     }
     /// Registers a path: wraps the (borrowed) fd in the bundled POSIX bind
     /// and hands ops + ctx to the library. Returns the handle and the
@@ -415,6 +448,8 @@ final class MqvpnEngine: NSObject {
         // 7 MiB request, as the core used to make (same as the macOS
         // platform); ENOBUFS keeps PathBinder's pre-set
         opts.socket_buf_bytes = 0
+        // The core's config is the one source, as in the Android reactor.
+        opts.dont_fragment = mqvpn_client_pmtud_enabled(c)
         withUnsafeMutableBytes(of: &opts.tag) { dst in
             withUnsafeBytes(of: &desc.iface) { src in dst.copyBytes(from: src.prefix(dst.count - 1)) }
         }

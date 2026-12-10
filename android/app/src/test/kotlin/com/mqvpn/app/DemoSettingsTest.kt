@@ -4,10 +4,16 @@
 package com.mqvpn.app
 
 import com.mqvpn.app.data.DemoSettings
+import com.mqvpn.app.data.PathRole
 import com.mqvpn.app.data.SplitChoice
 import com.mqvpn.app.data.applySplitChoice
+import com.mqvpn.app.data.roleOf
 import com.mqvpn.app.data.splitChoice
+import com.mqvpn.app.data.withLink
+import com.mqvpn.app.data.withRole
 import com.mqvpn.sdk.core.model.MqvpnConfig
+import com.mqvpn.sdk.core.model.MqvpnLink
+import com.mqvpn.sdk.network.PathType
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -21,6 +27,58 @@ import org.junit.Test
  * validation predicates.
  */
 class DemoSettingsTest {
+
+    private companion object {
+        const val PIN = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+
+    private val link = MqvpnLink("203.0.113.5", 8443, "a/b=", PIN)
+
+    @Test
+    fun `withLink replaces the server and nothing else`() {
+        val before = DemoSettings(
+            serverAddress = "old.example.com", serverPort = 443, tlsServerName = "cert.example.com",
+            authKey = "oldkey", insecure = true, killSwitch = true, reorderEnabled = true,
+            reorderPorts = "443,8443", pathCellular = false,
+        )
+        val after = before.withLink(link)
+        assertEquals(
+            before.copy(
+                serverAddress = "203.0.113.5", serverPort = 8443, tlsServerName = "",
+                authKey = "a/b=", insecure = false, serverPin = PIN,
+            ),
+            after,
+        )
+    }
+
+    @Test
+    fun `a link without a pin clears the stored pin`() {
+        assertEquals("", DemoSettings(serverPin = PIN).withLink(link.copy(pin = "")).serverPin)
+    }
+
+    @Test
+    fun `toMqvpnConfig carries the pin and maps empty to null`() {
+        val s = DemoSettings(serverAddress = "h", authKey = "k")
+        assertEquals(PIN, s.copy(serverPin = PIN).toMqvpnConfig().serverPin)
+        assertNull(s.toMqvpnConfig().serverPin)
+    }
+
+    @Test
+    fun `the pin survives the config's JSON round trip and an unrelated edit`() {
+        val s = DemoSettings().withLink(link).copy(killSwitch = true)
+        assertEquals(PIN, MqvpnConfig.fromJson(s.toMqvpnConfig().toJson()).serverPin)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun `toMqvpnConfig refuses a pin with insecure`() {
+        DemoSettings(serverAddress = "h", authKey = "k", serverPin = PIN, insecure = true).toMqvpnConfig()
+    }
+
+    @Test
+    fun `toMqvpnConfig carries pmtud, off by default`() {
+        assertFalse(DemoSettings().toMqvpnConfig().pmtud)
+        assertTrue(DemoSettings(pmtud = true).toMqvpnConfig().pmtud)
+    }
 
     // -- defaults -----------------------------------------------------------
 
@@ -312,6 +370,9 @@ class DemoSettingsTest {
         val c2 = DemoSettings(scheduler = "WLB").toMqvpnConfig()
         assertEquals(MqvpnConfig.Scheduler.WLB, c2.scheduler)
         assertTrue(c2.requestServerScheduler)
+        val c3 = DemoSettings(scheduler = "FAILOVER").toMqvpnConfig()
+        assertEquals(MqvpnConfig.Scheduler.FAILOVER, c3.scheduler)
+        assertTrue(c3.requestServerScheduler)
     }
 
     @Test
@@ -329,6 +390,7 @@ class DemoSettingsTest {
         assertEquals(SplitChoice.LOW_LATENCY, c("DEFAULT", false))
         assertEquals(SplitChoice.REDUNDANT, c("WLB", true))
         assertEquals(SplitChoice.REDUNDANT, c("MIN_RTT", true))
+        assertEquals(SplitChoice.BACKUP, c("FAILOVER", false))
     }
 
     @Test
@@ -337,5 +399,70 @@ class DemoSettingsTest {
         assertEquals(DemoSettings(scheduler = "WLB"), b.applySplitChoice(SplitChoice.THROUGHPUT))
         assertEquals(DemoSettings(scheduler = "MIN_RTT"), b.applySplitChoice(SplitChoice.LOW_LATENCY))
         assertEquals(DemoSettings(scheduler = "MIN_RTT", redundantEnabled = true), b.applySplitChoice(SplitChoice.REDUNDANT))
+        assertEquals(DemoSettings(scheduler = "FAILOVER"), b.applySplitChoice(SplitChoice.BACKUP))
+    }
+
+    @Test
+    fun `backupPaths default to cellular and reach the config, unknown names ignored`() {
+        val d = DemoSettings().toMqvpnConfig()
+        assertTrue(d.cellularPathBackup)
+        assertFalse(d.wifiPathBackup || d.ethernetPathBackup || d.bluetoothPathBackup)
+        val c = DemoSettings(backupPaths = setOf("WIFI", "BLUETOOTH", "NOPE")).toMqvpnConfig()
+        assertTrue(c.wifiPathBackup && c.bluetoothPathBackup)
+        assertFalse(c.cellularPathBackup || c.ethernetPathBackup)
+        assertTrue(DemoSettings(backupPaths = setOf("ETHERNET")).toMqvpnConfig().ethernetPathBackup)
+    }
+
+    @Test
+    fun `every selectable type maps to exactly one backup flag`() {
+        // A PathType with no line in toMqvpnConfig would show Backup on its card and join as a primary.
+        for (t in PathType.entries - PathType.OTHER) {
+            val c = DemoSettings(backupPaths = setOf(t.name)).toMqvpnConfig()
+            val flags = listOf(c.wifiPathBackup, c.cellularPathBackup, c.ethernetPathBackup, c.bluetoothPathBackup)
+            assertEquals("$t", 1, flags.count { it })
+        }
+    }
+
+    @Test
+    fun `roleOf is off when disabled, else backup by membership`() {
+        val s = DemoSettings(backupPaths = setOf("CELLULAR"))
+        assertEquals(PathRole.OFF, s.roleOf(PathType.CELLULAR, on = false))
+        assertEquals(PathRole.BACKUP, s.roleOf(PathType.CELLULAR, on = true))
+        assertEquals(PathRole.USE, s.roleOf(PathType.WIFI, on = true))
+    }
+
+    @Test
+    fun `withRole switches the type on or off and moves it in or out of the backups`() {
+        val setWifi = { d: DemoSettings, on: Boolean -> d.copy(pathWifi = on) }
+        val s = DemoSettings(pathWifi = false)
+        val backup = s.withRole(PathType.WIFI, PathRole.BACKUP, setWifi)
+        assertTrue(backup.pathWifi)
+        assertEquals(setOf("CELLULAR", "WIFI"), backup.backupPaths)
+        val use = backup.withRole(PathType.WIFI, PathRole.USE, setWifi)
+        assertTrue(use.pathWifi)
+        assertEquals(setOf("CELLULAR"), use.backupPaths)
+    }
+
+    @Test
+    fun `withRole OFF keeps the type among the backups`() {
+        val setCell = { d: DemoSettings, on: Boolean -> d.copy(pathCellular = on) }
+        val off = DemoSettings().withRole(PathType.CELLULAR, PathRole.OFF, setCell)
+        assertFalse(off.pathCellular)
+        assertEquals(setOf("CELLULAR"), off.backupPaths)
+    }
+
+    @Test
+    fun `withRole OFF on the only connection fails the path policy`() {
+        val setCell = { d: DemoSettings, on: Boolean -> d.copy(pathCellular = on) }
+        val cellOnly = DemoSettings(pathWifi = false, pathEthernet = false)
+        assertTrue(cellOnly.withRole(PathType.CELLULAR, PathRole.USE, setCell).pathPolicyValid())
+        assertFalse(cellOnly.withRole(PathType.CELLULAR, PathRole.OFF, setCell).pathPolicyValid())
+    }
+
+    @Test
+    fun `another split keeps the chosen backups`() {
+        val s = DemoSettings(scheduler = "FAILOVER", backupPaths = setOf("WIFI"))
+        val back = s.applySplitChoice(SplitChoice.THROUGHPUT).applySplitChoice(SplitChoice.BACKUP)
+        assertEquals(setOf("WIFI"), back.backupPaths)
     }
 }

@@ -12,7 +12,9 @@ Type=simple
 # only open up files that already exist. "+" runs these outside the sandbox
 # to create, without altering an existing file, the three files the client
 # writes: the resolv.conf backup, the cross-instance DNS lock and the
-# iptables-legacy lock used by the kill switch.
+# iptables-legacy lock used by the kill switch. No "-" on the command:
+# without the backup, a stop could not restore resolv.conf, so the unit must
+# not start.
 ExecStartPre=+/usr/bin/touch /etc/resolv.conf.mqvpn.bak /run/mqvpn-dns.lock /run/xtables.lock
 ExecStart=@CMAKE_INSTALL_PREFIX@/bin/mqvpn --config /etc/mqvpn/client-%i.conf
 # The sandboxed client cannot unlink the bind-mounted backup after restoring
@@ -43,6 +45,10 @@ RestrictSUIDSGID=yes
 ReadOnlyPaths=/etc/mqvpn
 # "-": a missing path is skipped instead of failing the unit (226/NAMESPACE).
 ReadWritePaths=/dev/net/tun -/etc/resolv.conf -/etc/resolv.conf.mqvpn.bak -/run/mqvpn-dns.lock -/run/xtables.lock
+# /run/mqvpn for the [ClientManagement] socket. Instances share it, so one
+# instance stopping must not remove it.
+RuntimeDirectory=mqvpn
+RuntimeDirectoryPreserve=yes
 
 [Install]
 WantedBy=multi-user.target

@@ -176,6 +176,53 @@ test_apply_and_restore(void)
     unlink(lock_path);
 }
 
+/* A restore that cannot put resolv.conf back says so: the client's exit
+ * code depends on it. The next successful restore clears it. */
+static void
+test_restore_failure_is_recorded(void)
+{
+    char resolv_path[] = "/tmp/test_dns_resolv_XXXXXX";
+    char backup_path[] = "/tmp/test_dns_backup_XXXXXX";
+    char lock_path[] = "/tmp/test_dns_lockr_XXXXXX";
+    close(mkstemp(resolv_path));
+    close(mkstemp(backup_path));
+    close(mkstemp(lock_path));
+    unlink(backup_path);
+    unlink(lock_path);
+    write_file(resolv_path, "nameserver 192.168.1.1\n");
+
+    mqvpn_dns_t dns;
+    mqvpn_dns_init(&dns);
+    dns.resolv_path = resolv_path;
+    dns.backup_path = backup_path;
+    dns.lock_path = lock_path;
+    mqvpn_dns_add_server(&dns, "1.1.1.1");
+
+    ASSERT_EQ_INT(mqvpn_dns_apply(&dns), 0, "apply ok");
+    ASSERT_EQ_INT(dns.restore_failed, 0, "no failure before a restore");
+    unlink(backup_path); /* nothing to restore from */
+    mqvpn_dns_restore(&dns);
+    ASSERT_EQ_INT(dns.restore_failed, 1, "failed restore recorded");
+
+    write_file(resolv_path, "nameserver 192.168.1.1\n");
+    ASSERT_EQ_INT(mqvpn_dns_apply(&dns), 0, "second apply ok");
+    mqvpn_dns_restore(&dns);
+    ASSERT_EQ_INT(dns.restore_failed, 0, "cleared by a restore that worked");
+
+    /* A write that fails. Not /dev/full: the atomic replace would rename a
+     * temp file over the device node when run as root. */
+    write_file(resolv_path, "nameserver 192.168.1.1\n");
+    ASSERT_EQ_INT(mqvpn_dns_apply(&dns), 0, "third apply ok");
+    dns.resolv_path = "/no/such/directory/resolv.conf";
+    mqvpn_dns_restore(&dns);
+    ASSERT_EQ_INT(dns.restore_failed, 1, "failed write recorded");
+    ASSERT_EQ_INT(access(backup_path, F_OK), 0, "backup kept after a failed write");
+
+    unlink(resolv_path);
+    unlink(backup_path);
+    unlink(lock_path);
+}
+
 static void
 test_no_servers_no_apply(void)
 {
@@ -317,6 +364,66 @@ test_apply_fopen_fail_releases_lock(void)
 
     unlink(lock_path);
     unlink(backup_path);
+}
+
+/* Without a backup of the original, apply() must leave resolv.conf alone: a
+ * stop could not put the user's file back. */
+static void
+test_apply_needs_backup(void)
+{
+    const char *original = "nameserver 192.168.1.1\n";
+    char resolv_path[] = "/tmp/test_dns_resolv_XXXXXX";
+    char lock_path[] = "/tmp/test_dns_lockb_XXXXXX";
+    close(mkstemp(resolv_path));
+    close(mkstemp(lock_path));
+    unlink(lock_path);
+    write_file(resolv_path, original);
+
+    mqvpn_dns_t dns;
+    mqvpn_dns_init(&dns);
+    dns.resolv_path = resolv_path;
+    dns.backup_path = "/no/such/directory/backup";
+    dns.lock_path = lock_path;
+    mqvpn_dns_add_server(&dns, "1.1.1.1");
+
+    ASSERT_TRUE(mqvpn_dns_apply(&dns) != 0, "apply fails without a backup");
+    ASSERT_EQ_INT(dns.active, 0, "not active without a backup");
+    ASSERT_EQ_INT(dns.lock_fd, -1, "lock released without a backup");
+    char buf[512];
+    read_file(resolv_path, buf, sizeof(buf));
+    ASSERT_EQ_STR(buf, original, "resolv.conf untouched without a backup");
+    unlink(resolv_path);
+    unlink(lock_path);
+}
+
+/* A host with no resolv.conf has nothing to save, so apply() still works. */
+static void
+test_apply_without_resolv_conf(void)
+{
+    char resolv_path[] = "/tmp/test_dns_resolv_XXXXXX";
+    char backup_path[] = "/tmp/test_dns_backup_XXXXXX";
+    char lock_path[] = "/tmp/test_dns_lockn_XXXXXX";
+    close(mkstemp(resolv_path));
+    close(mkstemp(backup_path));
+    close(mkstemp(lock_path));
+    unlink(resolv_path);
+    unlink(backup_path);
+    unlink(lock_path);
+
+    mqvpn_dns_t dns;
+    mqvpn_dns_init(&dns);
+    dns.resolv_path = resolv_path;
+    dns.backup_path = backup_path;
+    dns.lock_path = lock_path;
+    mqvpn_dns_add_server(&dns, "1.1.1.1");
+    ASSERT_EQ_INT(mqvpn_dns_apply(&dns), 0, "apply ok with no resolv.conf");
+    char buf[512];
+    read_file(resolv_path, buf, sizeof(buf));
+    ASSERT_TRUE(strstr(buf, "nameserver 1.1.1.1") != NULL, "resolv.conf written");
+    mqvpn_dns_restore(&dns);
+    unlink(resolv_path);
+    unlink(backup_path);
+    unlink(lock_path);
 }
 
 static void
@@ -888,9 +995,12 @@ main(void)
     test_stale_backup_detection();
     test_lock_contention();
     test_apply_fopen_fail_releases_lock();
+    test_apply_needs_backup();
+    test_apply_without_resolv_conf();
     test_restore_fail_releases_lock();
     test_double_apply();
     test_long_server_address();
+    test_restore_failure_is_recorded();
     test_no_stale_backup();
     test_restore_stale_noop();
     test_apply_creates_marker();

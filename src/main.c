@@ -2,6 +2,7 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 #include "libmqvpn.h"
+#include "addr_pool.h"
 #include "log.h"
 #include "config.h"
 #include "json_util.h" /* mqvpn_user_name_ok */
@@ -11,11 +12,21 @@
 #include "flow_sched.h"
 #include "redundant_tx.h"
 #include "mqvpn_sched_names.h"
+#include "mqvpn_config_rules.h"
+#include "user_spec.h"
+#include "cli_connect.h"
+#include "mqvpn_pin.h"
+#include "json_util.h"
+#include "log_file.h"
+#if !defined(__APPLE__)
+#  include "show_link.h"
+#endif
 
 #include <xquic/xquic.h> /* for XQC_ENABLE_* compile-time defines */
 
 #ifdef _WIN32
 #  include "platform_windows.h"
+#  include "mgmt_win_charset.h"
 #  include <winsock2.h>
 #elif defined(__APPLE__)
 #  include "platform_darwin.h"
@@ -70,11 +81,24 @@ usage(const char *prog)
         "                            SHA-256 of its SubjectPublicKeyInfo, prefix\n"
         "                            \"sha256//\" optional, ';'-separated (client\n"
         "                            mode; replaces CA checks, overrides --insecure)\n"
+        "  --connect LINK            Connect with an mqvpn:// link (client mode)\n"
+        "                            The link alone decides how the server is checked\n"
+        "  --pin PIN                 Server public-key pin, 43 base64url characters\n"
+        "                            (client mode)\n"
+        "  --show-link               Print a connection link and QR code for this\n"
+        "                            server and exit (server mode)\n"
+        "  --host ADDR[:PORT]        Address clients use to reach this server\n"
+        "                            (with --show-link)\n"
+        "  --link-user NAME          Put this user's key in the link instead of the\n"
+        "                            global auth key (with --show-link)\n"
         "  --auth-key KEY            PSK for authentication\n"
-        "  --user NAME:KEY           Add a server user credential (repeatable)\n"
+        "  --user NAME:KEY[:IP]      Add a server user credential; IP fixes the user's "
+        "VPN address (repeatable)\n"
         "  --genkey                  Generate a random PSK and exit\n"
         "  --path IFACE              Network interface for multipath (repeatable, client "
         "mode)\n"
+        "  --backup-path IFACE       Like --path, as a backup path: it carries traffic\n"
+        "                            only while no --path works (client mode)\n"
         "  --dns ADDR                DNS server to use (repeatable, client mode, max 4)\n"
         "  --no-reconnect            Disable automatic reconnection (client mode)\n"
         "  --kill-switch             Block traffic outside the VPN tunnel (client mode)\n"
@@ -96,8 +120,9 @@ usage(const char *prog)
         "  --status                  Query server status via control API and exit\n"
         "                            (uses --control-port, or [Control] Listen from "
         "--config)\n"
-        "  --scheduler minrtt|wlb|backup|wlb_udp_pin|backup_fec|rap|wrtt|wrr|\n"
-        "              redundant|dscp   Multipath scheduler (default wlb)\n"
+        "  --scheduler minrtt|wlb|backup|failover|wlb_udp_pin|backup_fec|rap|\n"
+        "              wrtt|wrr|redundant|dscp   Multipath scheduler (default wlb;\n"
+        "                            failover is another name for backup)\n"
         "  --allow-client-scheduler  Let clients pick the download scheduler for their "
         "own\n"
         "                            connection (server mode)\n"
@@ -121,7 +146,8 @@ usage(const char *prog)
         "                            (default: 0 = 1400-byte packets)\n"
         "  --pmtud                   Discover the path MTU (both ends, default off);\n"
         "                            --path-mtu is the cap\n"
-        "  --max-clients N           Max concurrent clients (server mode, default 253)\n"
+        "  --max-clients N           Max concurrent clients, 1-254 (server mode,\n"
+        "                            default 253)\n"
         "  --no-sync-path-labels     Don't sync per-path weight/dscp_mask between\n"
         "                            client and server; configure them independently.\n"
         "                            Server: don't auto-adopt the client's own value\n"
@@ -136,6 +162,13 @@ usage(const char *prog)
         "                            received. (default: off; BOTH sides must enable "
         "it)\n"
         "  --log-level debug|info|warn|error  (default info)\n"
+        "  --log-file PATH           Write the log to PATH instead of stderr; at 1 MiB\n"
+        "                            it moves to PATH.1 and PATH starts again\n"
+#ifdef _WIN32
+        "  --service                 Run as the Windows service (needs --config);\n"
+        "                            logs to %%ProgramData%%\\mqvpn\\logs\\client.log\n"
+        "                            unless --log-file is given\n"
+#endif
         "  --version                 Show version and exit\n"
         "  --help                    Show this help\n"
         "\n"
@@ -157,15 +190,27 @@ parse_cli_int(const char *s, long min, long max, int *out)
     return 0;
 }
 
+/* Splits HOST:PORT; -1 with the reason in err. */
+static int
+host_port_or_err(const char *str, char *host, size_t host_len, int *port,
+                 const char *label, char *err, size_t errlen)
+{
+    if (mqvpn_parse_host_port(str, host, host_len, port) < 0) {
+        snprintf(err, errlen,
+                 "invalid %s address '%s': use HOST:PORT or [IPv6]:PORT, port 1-65535",
+                 label, str);
+        return -1;
+    }
+    return 0;
+}
+
 static int
 parse_host_port(const char *str, char *host, size_t host_len, int *port,
                 const char *label)
 {
-    if (mqvpn_parse_host_port(str, host, host_len, port) < 0) {
-        fprintf(stderr,
-                "error: invalid %s address '%s': use HOST:PORT or [IPv6]:PORT, "
-                "port 1-65535\n",
-                label, str);
+    char err[512];
+    if (host_port_or_err(str, host, host_len, port, label, err, sizeof(err)) < 0) {
+        LOG_ERR("%s", err);
         return -1;
     }
     return 0;
@@ -177,8 +222,7 @@ parse_mtu_arg(const char *opt, const char *str, int *out)
     char *end = NULL;
     errno = 0;
     long lv = strtol(str, &end, 10);
-    if (end == str || !end || *end != '\0' || errno == ERANGE ||
-        (lv != 0 && (lv < MQVPN_MTU_MIN || lv > MQVPN_MTU_MAX))) {
+    if (end == str || !end || *end != '\0' || errno == ERANGE || !mqvpn_mtu_ok(lv)) {
         fprintf(stderr, "error: %s must be 0 or %d..%d\n", opt, MQVPN_MTU_MIN,
                 MQVPN_MTU_MAX);
         return -1;
@@ -187,17 +231,96 @@ parse_mtu_arg(const char *opt, const char *str, int *out)
     return 0;
 }
 
-int
-main(int argc, char *argv[])
-{
-#ifdef _WIN32
-    WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-        fprintf(stderr, "error: WSAStartup failed\n");
-        return 1;
-    }
-#endif
+/* The command line as given. A NULL string, or -1 in an int marked so, means
+ * the option was not passed and the config file decides. */
+struct cli_args {
+    const char *prog; /* argv[0], for usage() */
+    const char *config_path;
+    const char *mode; /* --mode, or the mode --show-link / --connect imply */
+    const char *server_str;
+    const char *listen_str;
+    const char *subnet;
+    const char *subnet6;
+    const char *tun_name;
+    const char *cert_file;
+    const char *key_file;
+    const char *cipher_list;
+    int insecure;             /* -1 = not passed */
+    int allow_client_sched;   /* -1 = not passed */
+    int request_server_sched; /* -1 = not passed */
+    const char *tls_server_name;
+    const char *pinned_pubkey;
+    const char *auth_key;
+    const char *connect_str;
+    mqvpn_link_t link; /* parsed from connect_str */
+    const char *pin;
+    int show_link;
+    const char *host_str;
+    const char *link_user;
+    char user_names[MQVPN_CONFIG_MAX_USERS][64];
+    char user_keys[MQVPN_CONFIG_MAX_USERS][256];
+    char user_ips[MQVPN_CONFIG_MAX_USERS][16];
+    int n_users;
+    int genkey;
+    const char *log_level_str;
+    const char *scheduler_str;
+    const char *cc_str;
+    uint64_t init_max_path_id; /* 0 = unset → xquic default (8) */
+    int init_max_path_id_set;
+    int mtu;        /* -1 = not passed */
+    int path_mtu;   /* -1 = not passed */
+    int pmtud;      /* -1 = not passed */
+    int fec_enable; /* -1 = not passed */
+    const char *fec_scheme_str;
+    int max_clients; /* -1 = not passed */
+    const char *path_ifaces[MQVPN_MAX_PATH_IFACES];
+    int path_backup[MQVPN_MAX_PATH_IFACES];
+    int n_paths;
+    const char *dns_servers[4];
+    int n_dns;
+    int no_reconnect;
+    int kill_switch;      /* -1 = not passed */
+    int route_via_server; /* -1 = not passed */
+    int no_routes;        /* -1 = not passed */
+    int manage_routes;    /* -1 = not passed; 0 = --no-manage-routes */
+    int sync_path_labels; /* -1 = not passed (client and server modes) */
+    int push_path_labels; /* -1 = not passed (client and server modes) */
+    int control_port;
+    int control_port_set; /* 1 iff --control-port was passed explicitly */
+    const char *control_addr;
+    int status_mode;
+    const char *log_file;
+    int service; /* --service (Windows builds only) */
+};
 
+/* An empty command line: nothing passed. */
+static void
+cli_args_init(struct cli_args *cli)
+{
+    *cli = (struct cli_args){
+        .insecure = -1,
+        .allow_client_sched = -1,
+        .request_server_sched = -1,
+        .mtu = -1,
+        .path_mtu = -1,
+        .pmtud = -1,
+        .fec_enable = -1,
+        .max_clients = -1,
+        .kill_switch = -1,
+        .route_via_server = -1,
+        .no_routes = -1,
+        .manage_routes = -1,
+        .sync_path_labels = -1,
+        .push_path_labels = -1,
+    };
+}
+
+/* Fills *cli from argv, then applies the rules that involve only the command
+ * line. Returns -1 to go on, or the exit code: 0 after --version or --help,
+ * 1 after an error it has printed. */
+static int
+parse_args(int argc, char *argv[], struct cli_args *cli)
+{
     static struct option long_opts[] = {
         {"config", required_argument, NULL, 'C'},
         {"mode", required_argument, NULL, 'm'},
@@ -210,6 +333,11 @@ main(int argc, char *argv[])
         {"key", required_argument, NULL, 'k'},
         {"cipher", required_argument, NULL, 'y'},
         {"insecure", no_argument, NULL, 'i'},
+        {"connect", required_argument, NULL, 0x111},
+        {"pin", required_argument, NULL, 0x112},
+        {"show-link", no_argument, NULL, 0x113},
+        {"host", required_argument, NULL, 0x114},
+        {"link-user", required_argument, NULL, 0x115},
         {"auth-key", required_argument, NULL, 'a'},
         {"user", required_argument, NULL, 'u'},
         {"genkey", no_argument, NULL, 'G'},
@@ -244,79 +372,37 @@ main(int argc, char *argv[])
         {"control-port", required_argument, NULL, 'X'},
         {"control-addr", required_argument, NULL, 'x'},
         {"status", no_argument, NULL, 'T'},
+        {"log-file", required_argument, NULL, 0x117},
+#ifdef _WIN32
+        {"service", no_argument, NULL, 0x118},
+#endif
         {"version", no_argument, NULL, 'V'},
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0},
     };
 
-    const char *config_path = NULL;
-    const char *mode = NULL;
-    const char *server_str = NULL;
-    const char *listen_str = NULL; /* NULL means "not set by CLI" */
-    const char *subnet = NULL;
-    const char *subnet6 = NULL;
-    const char *tun_name = NULL;
-    const char *cert_file = NULL;
-    const char *key_file = NULL;
-    const char *cipher_list = NULL;
-    int insecure = -1; /* -1 means "not set by CLI" */
-    int allow_client_sched = -1;
-    int request_server_sched = -1;
-    const char *tls_server_name = NULL;
-    const char *pinned_pubkey = NULL;
-    const char *auth_key = NULL;
-    char cli_user_names[MQVPN_CONFIG_MAX_USERS][64];
-    char cli_user_keys[MQVPN_CONFIG_MAX_USERS][256];
-    int n_cli_users = 0;
-    int genkey = 0;
-    const char *log_level_str = NULL;
-    const char *scheduler_str = NULL;
-    const char *cc_str = NULL;
-    uint64_t init_max_path_id = 0; /* 0 = unset → xquic default (8) */
-    int init_max_path_id_set = 0;
-    int cli_mtu = -1; /* -1 means "not set by CLI" */
-    int cli_path_mtu = -1;
-    int cli_pmtud = -1;
-    int fec_enable = -1; /* -1 means not set by CLI */
-    const char *fec_scheme_str = NULL;
-    int max_clients = -1; /* -1 means "not set by CLI" */
-    const char *path_ifaces[MQVPN_MAX_PATH_IFACES];
-    int n_paths = 0;
-    const char *backup_ifaces[MQVPN_MAX_PATH_IFACES];
-    int n_backup_paths = 0;
-    const char *dns_servers[4];
-    int n_dns = 0;
-    int no_reconnect = 0;
-    int kill_switch = -1;      /* -1 = not set by CLI */
-    int route_via_server = -1; /* -1 = not set by CLI */
-    int no_routes = -1;        /* -1 = not set by CLI */
-    int manage_routes = -1;    /* -1 = not set by CLI; 0 = --no-manage-routes */
-    int sync_path_labels = -1; /* -1 = not set by CLI (client and server modes) */
-    int push_path_labels = -1; /* -1 = not set by CLI (client and server modes) */
-    int control_port = 0;
-    int control_port_set = 0; /* 1 iff --control-port was passed explicitly */
-    const char *control_addr = NULL;
-    int status_mode = 0;
+    cli_args_init(cli);
+    cli->prog = argv[0];
 
     int opt;
     while ((opt = getopt_long(argc, argv,
                               "C:m:s:l:n:6:t:c:k:y:ia:u:Gp:b:d:S:EeF:M:L:X:x:wWRKTVh",
                               long_opts, NULL)) != -1) {
         switch (opt) {
-        case 'C': config_path = optarg; break;
-        case 'm': mode = optarg; break;
-        case 's': server_str = optarg; break;
-        case 'l': listen_str = optarg; break;
-        case 'n': subnet = optarg; break;
-        case '6': subnet6 = optarg; break;
-        case 't': tun_name = optarg; break;
-        case 'c': cert_file = optarg; break;
-        case 'k': key_file = optarg; break;
-        case 'y': cipher_list = optarg; break;
-        case 'i': insecure = 1; break;
-        case 'a': auth_key = optarg; break;
+        case 'C': cli->config_path = optarg; break;
+        case 'm': cli->mode = optarg; break;
+        case 's': cli->server_str = optarg; break;
+        case 'l': cli->listen_str = optarg; break;
+        case 'n': cli->subnet = optarg; break;
+        case '6': cli->subnet6 = optarg; break;
+        case 't': cli->tun_name = optarg; break;
+        case 'c': cli->cert_file = optarg; break;
+        case 'k': cli->key_file = optarg; break;
+        case 'y': cli->cipher_list = optarg; break;
+        case 'i': cli->insecure = 1; break;
+        case 'a': cli->auth_key = optarg; break;
         case 'u': {
-            if (n_cli_users >= MQVPN_CONFIG_MAX_USERS) {
+            if (cli->n_users >= MQVPN_CONFIG_MAX_USERS) {
                 fprintf(stderr, "error: max %d users supported\n",
                         MQVPN_CONFIG_MAX_USERS);
                 return 1;
@@ -327,71 +413,76 @@ main(int argc, char *argv[])
                 return 1;
             }
             snprintf(pair, sizeof(pair), "%s", optarg);
-            char *sep = strchr(pair, ':');
-            if (!sep) {
-                fprintf(stderr, "error: --user must be NAME:KEY\n");
+            char *uname, *ukey, *uip;
+            int split_rc = mqvpn_user_spec_split(pair, &uname, &ukey, &uip);
+            if (split_rc == -2) {
+                fprintf(stderr, "error: --user: the IP is not an IPv4 address (in "
+                                "NAME:KEY:IP a key cannot contain ':')\n");
                 return 1;
             }
-            *sep = '\0';
-            if (pair[0] == '\0' || sep[1] == '\0') {
-                fprintf(stderr, "error: --user must be NAME:KEY\n");
+            if (split_rc < 0) {
+                fprintf(stderr, "error: --user must be NAME:KEY or NAME:KEY:IP\n");
+                return 1;
+            }
+            if (strlen(uname) >= sizeof(cli->user_names[0])) {
+                fprintf(stderr, "error: --user name exceeds %zu bytes\n",
+                        sizeof(cli->user_names[0]) - 1);
                 return 1;
             }
             /* Same rule as [Auth] User / mqvpn_config_add_user: a name the
              * library would reject must stop startup here, not be dropped
              * later and leave the server running without that credential. */
-            if (strlen(pair) >= sizeof(cli_user_names[0])) {
-                fprintf(stderr, "error: --user name exceeds %zu bytes\n",
-                        sizeof(cli_user_names[0]) - 1);
-                return 1;
-            }
-            if (!mqvpn_user_name_ok(pair, sizeof(cli_user_names[0]))) {
+            if (!mqvpn_user_name_ok(uname, sizeof(cli->user_names[0]))) {
                 fprintf(stderr,
                         "error: --user name must be 1-%zu bytes without '\"', '\\' "
                         "or control characters\n",
-                        sizeof(cli_user_names[0]) - 1);
+                        sizeof(cli->user_names[0]) - 1);
                 return 1;
             }
-            if (strlen(sep + 1) >= sizeof(cli_user_keys[0])) {
+            if (strlen(ukey) >= sizeof(cli->user_keys[0])) {
                 fprintf(stderr, "error: --user key too long (max %zu bytes)\n",
-                        sizeof(cli_user_keys[0]) - 1);
+                        sizeof(cli->user_keys[0]) - 1);
                 return 1;
             }
-            snprintf(cli_user_names[n_cli_users], sizeof(cli_user_names[n_cli_users]),
-                     "%.*s", (int)(sizeof(cli_user_names[n_cli_users]) - 1), pair);
-            snprintf(cli_user_keys[n_cli_users], sizeof(cli_user_keys[n_cli_users]),
-                     "%.*s", (int)(sizeof(cli_user_keys[n_cli_users]) - 1), sep + 1);
-            n_cli_users++;
+            snprintf(cli->user_names[cli->n_users], sizeof(cli->user_names[cli->n_users]),
+                     "%s", uname);
+            snprintf(cli->user_keys[cli->n_users], sizeof(cli->user_keys[cli->n_users]),
+                     "%s", ukey);
+            snprintf(cli->user_ips[cli->n_users], sizeof(cli->user_ips[cli->n_users]),
+                     "%s", uip ? uip : "");
+            cli->n_users++;
             break;
         }
-        case 'G': genkey = 1; break;
+        case 'G': cli->genkey = 1; break;
         case 'p':
-            if (n_paths < MQVPN_MAX_PATH_IFACES) {
-                path_ifaces[n_paths++] = optarg;
+        case 'b': {      /* --backup-path */
+            int dup = 0; /* a backup also given as --path only gains the flag */
+            for (int i = 0; i < cli->n_paths && !dup && opt == 'b'; i++) {
+                if (strcmp(cli->path_ifaces[i], optarg) == 0) {
+                    cli->path_backup[i] = 1;
+                    dup = 1;
+                }
+            }
+            if (dup) break;
+            if (cli->n_paths < MQVPN_MAX_PATH_IFACES) {
+                cli->path_backup[cli->n_paths] = (opt == 'b');
+                cli->path_ifaces[cli->n_paths++] = optarg;
             } else {
                 fprintf(stderr, "error: max %d paths supported\n", MQVPN_MAX_PATH_IFACES);
                 return 1;
             }
             break;
-        case 'b':
-            if (n_backup_paths < MQVPN_MAX_PATH_IFACES) {
-                backup_ifaces[n_backup_paths++] = optarg;
-            } else {
-                fprintf(stderr, "error: max %d backup paths supported\n",
-                        MQVPN_MAX_PATH_IFACES);
-                return 1;
-            }
-            break;
+        }
         case 'd':
-            if (n_dns < 4) {
-                dns_servers[n_dns++] = optarg;
+            if (cli->n_dns < 4) {
+                cli->dns_servers[cli->n_dns++] = optarg;
             } else {
                 fprintf(stderr, "error: max 4 DNS servers supported\n");
                 return 1;
             }
             break;
-        case 'S': scheduler_str = optarg; break;
-        case 0x101: cc_str = optarg; break;
+        case 'S': cli->scheduler_str = optarg; break;
+        case 0x101: cli->cc_str = optarg; break;
         case 0x100: {
             /* Reject leading '-' explicitly: strtoull silently wraps "-1" to
              * UINT64_MAX rather than failing. */
@@ -409,90 +500,210 @@ main(int argc, char *argv[])
                         (unsigned long long)MQVPN_INIT_MAX_PATH_ID_MAX);
                 return 1;
             }
-            init_max_path_id = (uint64_t)v;
-            init_max_path_id_set = 1;
+            cli->init_max_path_id = (uint64_t)v;
+            cli->init_max_path_id_set = 1;
             break;
         }
-        case 'E': fec_enable = 1; break;
-        case 'e': fec_enable = 0; break;
-        case 'F': fec_scheme_str = optarg; break;
+        case 'E': cli->fec_enable = 1; break;
+        case 'e': cli->fec_enable = 0; break;
+        case 'F': cli->fec_scheme_str = optarg; break;
         case 0x102:
-            if (parse_mtu_arg("--mtu", optarg, &cli_mtu) < 0) return 1;
+            if (parse_mtu_arg("--mtu", optarg, &cli->mtu) < 0) return 1;
             break;
         case 0x107:
-            if (parse_mtu_arg("--path-mtu", optarg, &cli_path_mtu) < 0) return 1;
+            if (parse_mtu_arg("--path-mtu", optarg, &cli->path_mtu) < 0) return 1;
             break;
-        case 0x10f: cli_pmtud = 1; break;
-        case 'M':
-            /* 0 keeps its historical meaning: the library default (253). */
-            if (parse_cli_int(optarg, 0, INT_MAX, &max_clients) < 0) {
-                fprintf(stderr, "error: --max-clients must be a non-negative integer\n");
+        case 0x10f: cli->pmtud = 1; break;
+        case 'M': {
+            char *end = NULL;
+            errno = 0;
+            long v = strtol(optarg, &end, 10);
+            if (end == optarg || *end != '\0' || errno == ERANGE ||
+                !mqvpn_max_clients_ok(v)) {
+                fprintf(stderr, "error: --max-clients must be 1..%d\n",
+                        MQVPN_ADDR_POOL_MAX);
                 return 1;
             }
+            cli->max_clients = (int)v;
             break;
-        case 'R': no_reconnect = 1; break;
-        case 'K': kill_switch = 1; break;
-        case 'w': route_via_server = 1; break;
-        case 'W': no_routes = 1; break;
-        case 0x103: manage_routes = 0; break;
-        case 0x104: tls_server_name = optarg; break;
-        case 0x110: pinned_pubkey = optarg; break;
-        case 0x105: sync_path_labels = 0; break;
-        case 0x106: push_path_labels = 1; break;
-        case 0x108: allow_client_sched = 1; break;
-        case 0x109: request_server_sched = 1; break;
+        }
+        case 'R': cli->no_reconnect = 1; break;
+        case 'K': cli->kill_switch = 1; break;
+        case 'w': cli->route_via_server = 1; break;
+        case 'W': cli->no_routes = 1; break;
+        case 0x103: cli->manage_routes = 0; break; /* --no-manage-routes */
+        case 0x104: cli->tls_server_name = optarg; break;
+        case 0x110: cli->pinned_pubkey = optarg; break;
+        case 0x111: cli->connect_str = optarg; break;
+        case 0x112: cli->pin = optarg; break;
+        case 0x113: cli->show_link = 1; break;
+        case 0x114: cli->host_str = optarg; break;
+        case 0x115: cli->link_user = optarg; break;
+        case 0x105: cli->sync_path_labels = 0; break;
+        case 0x106: cli->push_path_labels = 1; break;
+        case 0x108: cli->allow_client_sched = 1; break;
+        case 0x109: cli->request_server_sched = 1; break;
         case 'X':
-            if (parse_cli_int(optarg, 0, 65535, &control_port) < 0) {
+            if (parse_cli_int(optarg, 0, 65535, &cli->control_port) < 0) {
                 fprintf(stderr, "error: --control-port must be 0..65535 (0 disables)\n");
                 return 1;
             }
-            control_port_set = 1;
+            cli->control_port_set = 1;
             break;
-        case 'x': control_addr = optarg; break;
-        case 'T': status_mode = 1; break;
-        case 'L': log_level_str = optarg; break;
+        case 'x': cli->control_addr = optarg; break;
+        case 'T': cli->status_mode = 1; break;
+        case 'L': cli->log_level_str = optarg; break;
+        case 0x117: cli->log_file = optarg; break;
+        case 0x118: cli->service = 1; break;
         case 'V': printf("mqvpn %s\n", mqvpn_version_string()); return 0;
         case 'h': usage(argv[0]); return 0;
         default: usage(argv[0]); return 1;
         }
     }
 
-    /* --genkey: generate PSK and exit */
-    if (genkey) {
-        return mqvpn_auth_genkey() < 0 ? 1 : 0;
+    if (cli->service && !cli->config_path) {
+        fprintf(stderr, "error: --service requires --config\n");
+        return 1;
+    }
+    if (cli->host_str && !cli->show_link) {
+        fprintf(stderr, "error: --host requires --show-link\n");
+        return 1;
+    }
+    if (cli->link_user && !cli->show_link) {
+        fprintf(stderr, "error: --link-user requires --show-link\n");
+        return 1;
+    }
+    if (cli->show_link) {
+        /* --show-link is a server command, as --connect is a client one. */
+        if (cli->connect_str || (cli->mode && strcmp(cli->mode, "client") == 0)) {
+            fprintf(stderr, "error: --show-link cannot be used with %s\n",
+                    cli->connect_str ? "--connect" : "--mode client");
+            return 1;
+        }
+#if defined(__APPLE__)
+        fprintf(stderr, "error: server mode is not supported on macOS yet\n");
+        return 1;
+#endif
+        cli->mode = "server";
     }
 
-    /* Load config file (if given), then apply CLI overrides.
-     * Hoisted above --status so [Control] Listen in the INI/JSON config
-     * can satisfy --status without requiring --control-port on the CLI. */
-    mqvpn_file_config_t file_cfg;
-    mqvpn_config_defaults(&file_cfg);
-
-    if (config_path) {
-        if (mqvpn_config_load(&file_cfg, config_path) < 0) {
+    /* --connect: the link replaces the whole server identity, so options that
+     * would set or weaken it are errors (checked after parsing, so the order
+     * of options does not matter). The link text is never printed. */
+    if (cli->connect_str) {
+        const char *conflict = cli->server_str      ? "--server"
+                               : cli->auth_key      ? "--auth-key"
+                               : cli->pin           ? "--pin"
+                               : cli->pinned_pubkey ? "--pinned-pubkey"
+                               : cli->insecure >= 0 ? "--insecure"
+                               : (cli->mode && strcmp(cli->mode, "server") == 0)
+                                   ? "--mode server"
+                                   : NULL;
+        if (conflict) {
+            fprintf(stderr, "error: --connect cannot be used with %s\n", conflict);
+            return 1;
+        }
+        memset(&cli->link, 0, sizeof(cli->link));
+        cli->link.struct_size = sizeof(cli->link);
+        if (mqvpn_link_parse(cli->connect_str, &cli->link) != MQVPN_OK) {
+            fprintf(stderr, "error: invalid connection link\n");
+            return 1;
+        }
+        cli->mode = "client";
+    }
+    if (cli->pin) {
+        uint8_t pin_raw[32];
+        if (mqvpn_pin_decode(cli->pin, pin_raw) < 0) {
+            fprintf(stderr, "error: invalid pin: expected 43 base64url characters\n");
             return 1;
         }
     }
+    return -1;
+}
+
+/* The settings that run: each command-line option over its config-file key.
+ * The strings point into argv, the cli_args, the file config or
+ * control_addr_buf. */
+struct eff_settings {
+    char control_addr_buf[256];
+    const char *control_addr; /* NULL = the control socket's default */
+    int control_port;         /* 0 = no control API */
+    const char *mode;         /* set by pick_mode() */
+    const char *server;
+    const char *tls_name;      /* NULL = verify the server address */
+    const char *server_pin;    /* NULL = no pin */
+    const char *pinned_pubkey; /* NULL = none */
+    const char *tls_ciphers;   /* NULL = library default */
+    const char *listen;
+    const char *subnet;
+    const char *subnet6; /* NULL = no IPv6 pool */
+    const char *tun_name;
+    const char *cert;
+    const char *key;
+    const char *auth_key;      /* NULL = none */
+    const char *auth_username; /* client: x-user name, NULL = none */
+    const char *user_names[MQVPN_CONFIG_MAX_USERS];
+    const char *user_keys[MQVPN_CONFIG_MAX_USERS];
+    const char *user_fixed_ips[MQVPN_CONFIG_MAX_USERS]; /* NULL = from the pool */
+    int n_users;
+    int insecure;
+    int allow_client_sched;
+    int request_server_sched;
+    int max_clients;
+    int reconnect;
+    int kill_switch;
+    int route_via_server;
+    int no_routes; /* NoRoutes/--no-routes folded with ManageRoutes */
+    int manage_routes;
+    int sync_path_labels;
+    int push_path_labels;
+    int fec_enable;
+    const char *fec_scheme_name;
+    int tun_mtu;
+    int path_mtu;
+    int pmtud;
+    uint64_t init_max_path_id;
+    const char *path_ifaces[MQVPN_MAX_PATH_IFACES];
+    int path_backup[MQVPN_MAX_PATH_IFACES];
+    int n_paths;
+    const char *dns_servers[4];
+    int n_dns;
+    const char *log_level_name;
+    const char *scheduler_name;
+    const char *cc_name;
+    /* set by resolve_names() */
+    mqvpn_log_level_t log_level;
+    int scheduler; /* mqvpn_scheduler_t */
+    int cc;        /* mqvpn_cc_t */
+    int reinjection;
+    int fec_scheme; /* mqvpn_fec_scheme_t */
+    uint16_t redundant_ports[MQVPN_REDUNDANT_MAX_PORTS];
+    int n_redundant_ports;
+};
+
+/* Fills *eff from the command line and the config file. Returns -1 with the
+ * reason in err when [Control] Listen is invalid. */
+static int
+merge_settings(const struct cli_args *cli, const mqvpn_file_config_t *f,
+               struct eff_settings *eff, char *err, size_t errlen)
+{
+    *eff = (struct eff_settings){0};
 
     /* Resolve effective control endpoint ([Control] Listen, then [Control]
-     * Port/Addr, then per-field CLI overrides). Used by --status (below) and
-     * by the control listener in both client and server mode. */
-    char eff_control_addr_buf[256] = {0};
-    const char *eff_control_addr = NULL;
-    int eff_control_port = 0;
+     * Port/Addr, then per-field CLI overrides). Used by --status and by the
+     * control listener in both client and server mode. */
     if (mqvpn_resolve_control_endpoint_ex(
-            file_cfg.control_listen, file_cfg.control_addr, file_cfg.control_port,
-            control_addr, control_port, control_port_set, eff_control_addr_buf,
-            sizeof(eff_control_addr_buf), &eff_control_addr, &eff_control_port) < 0) {
-        fprintf(stderr, "error: invalid [Control] Listen = '%s'\n",
-                file_cfg.control_listen);
-        return 1;
+            f->control_listen, f->control_addr, f->control_port, cli->control_addr,
+            cli->control_port, cli->control_port_set, eff->control_addr_buf,
+            sizeof(eff->control_addr_buf), &eff->control_addr, &eff->control_port) < 0) {
+        snprintf(err, errlen, "invalid [Control] Listen = '%s'", f->control_listen);
+        return -1;
     }
     /* An address without a port is a silent-disable trap: warn so admins
      * notice the missing port. An explicit --control-port 0 is a deliberate
      * disable and stays quiet. */
-    if (eff_control_addr != NULL && eff_control_port == 0 && !control_port_set) {
-        if (control_addr)
+    if (eff->control_addr != NULL && eff->control_port == 0 && !cli->control_port_set) {
+        if (cli->control_addr)
             LOG_WRN("--control-addr ignored: no port configured (use --control-port "
                     "or [Control] Listen)");
         else
@@ -500,145 +711,225 @@ main(int argc, char *argv[])
                     "or Listen)");
     }
 
-#ifndef _WIN32
-    /* --status: query control API and exit */
-    if (status_mode) {
-        if (eff_control_port <= 0) {
-            fprintf(stderr, "error: --status requires --control-port or "
-                            "[Control] Listen in config\n");
-            return 1;
-        }
-        return run_status(eff_control_addr, eff_control_port);
-    }
-#endif
-
     /* CLI overrides config file values */
-    const char *eff_tun_name = tun_name ? tun_name : file_cfg.tun_name;
-    const char *eff_log_level = log_level_str ? log_level_str : file_cfg.log_level;
-    const char *eff_scheduler = scheduler_str ? scheduler_str : file_cfg.scheduler;
-    const char *eff_cc = cc_str ? cc_str : file_cfg.cc;
-    uint64_t eff_init_max_path_id =
-        init_max_path_id_set ? init_max_path_id : (uint64_t)file_cfg.init_max_path_id;
-    int eff_fec_enable = fec_enable >= 0 ? fec_enable : file_cfg.fec_enable;
-    const char *eff_fec_scheme = fec_scheme_str ? fec_scheme_str : file_cfg.fec_scheme;
-    const char *eff_listen = listen_str ? listen_str : file_cfg.listen;
-    const char *eff_subnet = subnet ? subnet : file_cfg.subnet;
-    const char *eff_subnet6 =
-        subnet6 ? subnet6 : (file_cfg.subnet6[0] ? file_cfg.subnet6 : NULL);
-    const char *eff_cert = cert_file ? cert_file : file_cfg.cert_file;
-    const char *eff_key = key_file ? key_file : file_cfg.key_file;
-    const char *eff_tls_ciphers = cipher_list ? cipher_list : file_cfg.tls_ciphers;
-    int eff_insecure = insecure >= 0 ? insecure : file_cfg.insecure;
-    int eff_allow_client_sched =
-        allow_client_sched >= 0 ? allow_client_sched : file_cfg.allow_client_scheduler;
-    int eff_request_server_sched = request_server_sched >= 0
-                                       ? request_server_sched
-                                       : file_cfg.request_server_scheduler;
-    int eff_max_clients = max_clients >= 0 ? max_clients : file_cfg.max_clients;
-    int eff_tun_mtu = cli_mtu >= 0 ? cli_mtu : file_cfg.tun_mtu;
-    int eff_sync_path_labels =
-        sync_path_labels >= 0 ? sync_path_labels : file_cfg.sync_path_labels;
-    int eff_push_path_labels =
-        push_path_labels >= 0 ? push_path_labels : file_cfg.push_path_labels;
-    int eff_path_mtu = cli_path_mtu >= 0 ? cli_path_mtu : file_cfg.path_mtu;
-    int eff_pmtud = cli_pmtud >= 0 ? cli_pmtud : file_cfg.pmtud;
+    eff->tun_name = cli->tun_name ? cli->tun_name : f->tun_name;
+    eff->log_level_name = cli->log_level_str ? cli->log_level_str : f->log_level;
+    eff->scheduler_name = cli->scheduler_str ? cli->scheduler_str : f->scheduler;
+    eff->cc_name = cli->cc_str ? cli->cc_str : f->cc;
+    eff->init_max_path_id =
+        cli->init_max_path_id_set ? cli->init_max_path_id : (uint64_t)f->init_max_path_id;
+    eff->listen = cli->listen_str ? cli->listen_str : f->listen;
+    eff->subnet = cli->subnet ? cli->subnet : f->subnet;
+    eff->subnet6 = cli->subnet6 ? cli->subnet6 : (f->subnet6[0] ? f->subnet6 : NULL);
+    eff->cert = cli->cert_file ? cli->cert_file : f->cert_file;
+    eff->key = cli->key_file ? cli->key_file : f->key_file;
+    eff->tls_ciphers = cli->cipher_list ? cli->cipher_list : f->tls_ciphers;
+    if (eff->tls_ciphers && !eff->tls_ciphers[0]) eff->tls_ciphers = NULL;
+    eff->fec_enable = cli->fec_enable >= 0 ? cli->fec_enable : f->fec_enable;
+    eff->fec_scheme_name = cli->fec_scheme_str ? cli->fec_scheme_str : f->fec_scheme;
+    eff->insecure = cli->insecure >= 0 ? cli->insecure : f->insecure;
+    eff->allow_client_sched = cli->allow_client_sched >= 0 ? cli->allow_client_sched
+                                                           : f->allow_client_scheduler;
+    eff->request_server_sched = cli->request_server_sched >= 0
+                                    ? cli->request_server_sched
+                                    : f->request_server_scheduler;
+    eff->max_clients = cli->max_clients >= 0 ? cli->max_clients : f->max_clients;
+    eff->tun_mtu = cli->mtu >= 0 ? cli->mtu : f->tun_mtu;
+    eff->path_mtu = cli->path_mtu >= 0 ? cli->path_mtu : f->path_mtu;
+    eff->pmtud = cli->pmtud >= 0 ? cli->pmtud : f->pmtud;
+    eff->reconnect = cli->no_reconnect ? 0 : f->reconnect;
+    eff->kill_switch = cli->kill_switch >= 0 ? cli->kill_switch : f->kill_switch;
+    eff->route_via_server =
+        cli->route_via_server >= 0 ? cli->route_via_server : f->route_via_server;
+    /* NoRoutes/--no-routes (this fork) and ManageRoutes/--no-manage-routes
+     * (upstream v0.16.0) are one switch: either one asking mqvpn to keep out
+     * of the routing table wins. CLI still overrides the file for the flag
+     * it names. Routes are managed iff manage_routes && !no_routes. */
+    int no_routes_flag = cli->no_routes >= 0 ? cli->no_routes : f->no_routes;
+    int manage_routes = cli->manage_routes >= 0 ? cli->manage_routes : f->manage_routes;
+    eff->no_routes = no_routes_flag || !manage_routes;
+    eff->manage_routes = !eff->no_routes;
+    eff->sync_path_labels =
+        cli->sync_path_labels >= 0 ? cli->sync_path_labels : f->sync_path_labels;
+    eff->push_path_labels =
+        cli->push_path_labels >= 0 ? cli->push_path_labels : f->push_path_labels;
+    eff->tls_name = cli->tls_server_name    ? cli->tls_server_name
+                    : f->tls_server_name[0] ? f->tls_server_name
+                                            : NULL;
+    eff->server_pin = cli->pin ? cli->pin : f->server_pin[0] ? f->server_pin : NULL;
+    eff->pinned_pubkey = cli->pinned_pubkey    ? cli->pinned_pubkey
+                         : f->pinned_pubkey[0] ? f->pinned_pubkey
+                                               : NULL;
 
     /* Auth key: CLI > config (use auth_key for client, server_auth_key for server) */
-    const char *eff_auth_key =
-        auth_key ? auth_key
-                 : (file_cfg.server_auth_key[0]
-                        ? file_cfg.server_auth_key
-                        : (file_cfg.auth_key[0] ? file_cfg.auth_key : NULL));
+    eff->auth_key = cli->auth_key
+                        ? cli->auth_key
+                        : (f->server_auth_key[0] ? f->server_auth_key
+                                                 : (f->auth_key[0] ? f->auth_key : NULL));
 
-    const char *eff_user_names[MQVPN_CONFIG_MAX_USERS];
-    const char *eff_user_keys[MQVPN_CONFIG_MAX_USERS];
-    const char *eff_user_fixed_ips[MQVPN_CONFIG_MAX_USERS];
-    int eff_n_users = 0;
-    if (n_cli_users > 0) {
-        eff_n_users = n_cli_users;
-        for (int i = 0; i < eff_n_users; i++) {
-            eff_user_names[i] = cli_user_names[i];
-            eff_user_keys[i] = cli_user_keys[i];
-            eff_user_fixed_ips[i] = NULL; /* CLI users have no fixed IP */
+    if (cli->n_users > 0) {
+        eff->n_users = cli->n_users;
+        for (int i = 0; i < eff->n_users; i++) {
+            eff->user_names[i] = cli->user_names[i];
+            eff->user_keys[i] = cli->user_keys[i];
+            eff->user_fixed_ips[i] = cli->user_ips[i][0] ? cli->user_ips[i] : NULL;
         }
-    } else if (file_cfg.n_users > 0) {
-        eff_n_users = file_cfg.n_users;
-        for (int i = 0; i < eff_n_users; i++) {
-            eff_user_names[i] = file_cfg.user_names[i];
-            eff_user_keys[i] = file_cfg.user_keys[i];
-            eff_user_fixed_ips[i] =
-                file_cfg.user_fixed_ips[i][0] ? file_cfg.user_fixed_ips[i] : NULL;
+    } else if (f->n_users > 0) {
+        eff->n_users = f->n_users;
+        for (int i = 0; i < eff->n_users; i++) {
+            eff->user_names[i] = f->user_names[i];
+            eff->user_keys[i] = f->user_keys[i];
+            eff->user_fixed_ips[i] =
+                f->user_fixed_ips[i][0] ? f->user_fixed_ips[i] : NULL;
+        }
+    }
+    eff->auth_username = f->auth_username[0] ? f->auth_username : NULL;
+
+    /* Server address: CLI > config */
+    eff->server = cli->server_str ? cli->server_str : f->server_addr;
+
+    /* Paths: CLI paths override config paths entirely */
+    eff->n_paths = cli->n_paths;
+    /* (void *): MSVC warns C4090 when an array of const char * converts to
+     * void *, though no qualifier is dropped. */
+    memcpy((void *)eff->path_ifaces, cli->path_ifaces, sizeof(eff->path_ifaces));
+    memcpy(eff->path_backup, cli->path_backup, sizeof(eff->path_backup));
+    if (eff->n_paths == 0 && f->n_paths > 0) {
+        eff->n_paths = f->n_paths;
+        for (int i = 0; i < eff->n_paths; i++) {
+            eff->path_ifaces[i] = f->paths[i];
+            eff->path_backup[i] = f->path_backup[i];
         }
     }
 
-    /* Server address: CLI > config */
-    const char *eff_server = server_str ? server_str : file_cfg.server_addr;
+    /* DNS: CLI servers override config DNS entirely */
+    eff->n_dns = cli->n_dns;
+    memcpy((void *)eff->dns_servers, cli->dns_servers, sizeof(eff->dns_servers));
+    if (eff->n_dns == 0 && f->n_dns > 0) {
+        eff->n_dns = f->n_dns;
+        for (int i = 0; i < eff->n_dns; i++) {
+            eff->dns_servers[i] = f->dns_servers[i];
+        }
+    }
+    return 0;
+}
 
-    /* Determine mode: CLI > config file > error */
-    const char *eff_mode = mode;
-    if (!eff_mode) {
-        if (config_path) {
-            eff_mode = file_cfg.is_server ? "server" : "client";
-            /* Client mode needs server address */
-            if (!file_cfg.is_server && eff_server[0] == '\0') {
-                fprintf(
-                    stderr,
-                    "error: config has no [Server] Address and no --mode specified\n");
-                usage(argv[0]);
-                return 1;
+/* Determine mode: CLI > config file > error. Returns -1 after printing the
+ * error. */
+static int
+pick_mode(const struct cli_args *cli, const mqvpn_file_config_t *f,
+          struct eff_settings *eff)
+{
+    eff->mode = cli->mode;
+    if (!eff->mode) {
+        if (cli->config_path) {
+            eff->mode = f->is_server ? "server" : "client";
+            /* Client mode needs server address, unless it waits for one over
+             * the management IPC */
+            if (!f->is_server && !f->client_mgmt_persistent && eff->server[0] == '\0') {
+                LOG_ERR("config has no [Server] Address and no --mode specified");
+                usage(cli->prog);
+                return -1;
             }
         } else {
-            fprintf(stderr, "error: --mode is required\n");
-            usage(argv[0]);
+            LOG_ERR("--mode is required");
+            usage(cli->prog);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+#if !defined(__APPLE__)
+/* --show-link: print the link for this server's config and exit; the
+ * server is not started. Returns the exit code. */
+static int
+show_server_link(const struct cli_args *cli, const struct eff_settings *eff)
+{
+    const char *link_key = eff->auth_key;
+    if (cli->link_user) {
+        link_key = NULL;
+        for (int i = 0; i < eff->n_users; i++) {
+            /* no break: a repeated name keeps its last key, as the server does */
+            if (strcmp(eff->user_names[i], cli->link_user) == 0)
+                link_key = eff->user_keys[i];
+        }
+        if (!link_key) {
+            /* the name is not echoed: NAME:KEY typed here would leak the key */
+            fprintf(stderr, "error: --link-user: no user with that name\n");
             return 1;
         }
     }
+    if (!link_key || link_key[0] == '\0') {
+        fprintf(stderr, "error: --show-link needs an auth key: set --auth-key or "
+                        "[Auth] Key, or pick a user with --link-user NAME\n");
+        return 1;
+    }
+    char bind_addr[256] = "0.0.0.0";
+    int bind_port = 443;
+    if (parse_host_port(eff->listen, bind_addr, sizeof(bind_addr), &bind_port, "listen") <
+        0) {
+        return 1;
+    }
+    return show_link_run(bind_addr, bind_port, eff->cert, link_key, cli->host_str,
+                         stdout);
+}
+#endif
 
+/* Turns the names in *eff into the library's values (the caller sets the log
+ * level). Returns -1 with the reason in err for a scheduler or congestion
+ * control this build cannot run, or (client) a bad RedundantPorts list. */
+static int
+resolve_names(const mqvpn_file_config_t *f, struct eff_settings *eff, char *err,
+              size_t errlen)
+{
     /* Set log level */
-    mqvpn_log_level_t log_level = MQVPN_LOG_INFO;
-    if (strcmp(eff_log_level, "debug") == 0)
-        log_level = MQVPN_LOG_DEBUG;
-    else if (strcmp(eff_log_level, "info") == 0)
-        log_level = MQVPN_LOG_INFO;
-    else if (strcmp(eff_log_level, "warn") == 0)
-        log_level = MQVPN_LOG_WARN;
-    else if (strcmp(eff_log_level, "error") == 0)
-        log_level = MQVPN_LOG_ERROR;
-    mqvpn_log_set_level(log_level);
+    eff->log_level = MQVPN_LOG_INFO;
+    if (strcmp(eff->log_level_name, "debug") == 0)
+        eff->log_level = MQVPN_LOG_DEBUG;
+    else if (strcmp(eff->log_level_name, "info") == 0)
+        eff->log_level = MQVPN_LOG_INFO;
+    else if (strcmp(eff->log_level_name, "warn") == 0)
+        eff->log_level = MQVPN_LOG_WARN;
+    else if (strcmp(eff->log_level_name, "error") == 0)
+        eff->log_level = MQVPN_LOG_ERROR;
 
     /* Parse scheduler. Name lookup is the shared table (mqvpn_sched_names.h);
      * the backup_fec build-flag gate stays here — it's a CLI-surface-only
      * policy, not a table fact (mqvpn_config.c's JSON path accepts
      * "backup_fec" unconditionally; see that file's parse_scheduler_name). */
-    int sched_lookup = mqvpn_sched_from_name(eff_scheduler);
+    int sched_lookup = mqvpn_sched_from_name(eff->scheduler_name);
     if (sched_lookup < 0) {
-        fprintf(stderr, "error: --scheduler must be 'minrtt', 'wlb', 'backup', "
-                        "'wlb_udp_pin', 'backup_fec', 'rap', 'wrtt', 'wrr', "
-                        "'redundant' or 'dscp'\n");
-        return 1;
+        snprintf(err, errlen,
+                 "--scheduler must be 'minrtt', 'wlb', 'backup', 'failover', "
+                 "'wlb_udp_pin', 'backup_fec', 'rap', 'wrtt', 'wrr', 'redundant' or "
+                 "'dscp'");
+        return -1;
     }
-    int scheduler = sched_lookup;
-    if (scheduler == MQVPN_SCHED_BACKUP_FEC) {
+    eff->scheduler = sched_lookup;
+    if (eff->scheduler == MQVPN_SCHED_BACKUP_FEC) {
 #if !(defined(XQC_ENABLE_FEC) && defined(XQC_ENABLE_XOR))
-        fprintf(stderr, "error: --scheduler 'backup_fec' requires rebuild with "
-                        "-DXQC_ENABLE_FEC=ON -DXQC_ENABLE_XOR=ON in xquic\n");
-        return 1;
+        snprintf(err, errlen,
+                 "--scheduler 'backup_fec' requires rebuild with -DXQC_ENABLE_FEC=ON "
+                 "-DXQC_ENABLE_XOR=ON in xquic");
+        return -1;
 #endif
     }
 
     /* Parse congestion control. Same shared-table + site-gate split. */
-    int cc_lookup = mqvpn_cc_from_name(eff_cc);
+    int cc_lookup = mqvpn_cc_from_name(eff->cc_name);
     if (cc_lookup < 0) {
-        fprintf(stderr, "error: --cc must be 'bbr2', 'bbr', 'cubic', 'new_reno', "
-                        "'copa', 'unlimited', or 'none'\n");
-        return 1;
+        snprintf(err, errlen,
+                 "--cc must be 'bbr2', 'bbr', 'cubic', 'new_reno', 'copa', 'unlimited', "
+                 "or 'none'");
+        return -1;
     }
-    int cc = cc_lookup;
-    if (cc == MQVPN_CC_NONE) {
+    eff->cc = cc_lookup;
+    if (eff->cc == MQVPN_CC_NONE) {
 #ifndef XQC_ENABLE_UNLIMITED
-        fprintf(stderr, "error: --cc 'none' requires rebuild with "
-                        "-DXQC_ENABLE_UNLIMITED=ON in xquic\n");
-        return 1;
+        snprintf(err, errlen,
+                 "--cc 'none' requires rebuild with -DXQC_ENABLE_UNLIMITED=ON in xquic");
+        return -1;
 #endif
     }
 
@@ -648,15 +939,14 @@ main(int argc, char *argv[])
      * fallback to "off", not a fatal error: mqvpn_config.c's JSON surface is
      * the hard-error surface for this key (see that file's parse_reinj_name
      * call site). */
-    int reinj_lookup = mqvpn_reinj_from_name(file_cfg.reinjection);
-    int reinjection = MQVPN_REINJ_OFF;
+    int reinj_lookup = mqvpn_reinj_from_name(f->reinjection);
+    eff->reinjection = MQVPN_REINJ_OFF;
     if (reinj_lookup < 0) {
-        fprintf(stderr,
-                "warning: [Multipath] Reinjection '%s' not recognized "
-                "(expected 'off', 'deadline', or 'idle'); using 'off'\n",
-                file_cfg.reinjection);
+        LOG_WRN("[Multipath] Reinjection '%s' not recognized "
+                "(expected 'off', 'deadline', or 'idle'); using 'off'",
+                f->reinjection);
     } else {
-        reinjection = reinj_lookup;
+        eff->reinjection = reinj_lookup;
     }
 
     /* Back-compat: the old ReinjectionControl/ReinjectionMode/ReinjCtl INI
@@ -665,306 +955,662 @@ main(int argc, char *argv[])
      * modern key always wins. "default" maps to IDLE (closest equivalent
      * of the old always-on, xqc_default_reinj_ctl_cb behavior), and so does
      * "dgram", whose mode was removed. */
-    if (reinjection == MQVPN_REINJ_OFF && file_cfg.reinjection_control) {
-        if (strcmp(file_cfg.reinjection_mode, "deadline") == 0) {
-            reinjection = MQVPN_REINJ_DEADLINE;
+    if (eff->reinjection == MQVPN_REINJ_OFF && f->reinjection_control) {
+        if (strcmp(f->reinjection_mode, "deadline") == 0) {
+            eff->reinjection = MQVPN_REINJ_DEADLINE;
         } else {
-            reinjection = MQVPN_REINJ_IDLE;
+            eff->reinjection = MQVPN_REINJ_IDLE;
         }
     }
 
-    int fec_scheme = MQVPN_FEC_SCHEME_REED_SOLOMON;
-    if (strcmp(eff_fec_scheme, "xor") == 0) {
-        fec_scheme = MQVPN_FEC_SCHEME_XOR;
-    } else if (strcmp(eff_fec_scheme, "packet_mask") == 0 ||
-               strcmp(eff_fec_scheme, "packet_maskn") == 0) {
-        fec_scheme = MQVPN_FEC_SCHEME_PACKET_MASK;
-    } else if (strcmp(eff_fec_scheme, "galois_calculation") == 0) {
-        fec_scheme = MQVPN_FEC_SCHEME_GALOIS_CALCULATION;
-    } else if (strcmp(eff_fec_scheme, "reed_solomon") != 0) {
+    eff->fec_scheme = MQVPN_FEC_SCHEME_REED_SOLOMON;
+    if (strcmp(eff->fec_scheme_name, "xor") == 0) {
+        eff->fec_scheme = MQVPN_FEC_SCHEME_XOR;
+    } else if (strcmp(eff->fec_scheme_name, "packet_mask") == 0 ||
+               strcmp(eff->fec_scheme_name, "packet_maskn") == 0) {
+        eff->fec_scheme = MQVPN_FEC_SCHEME_PACKET_MASK;
+    } else if (strcmp(eff->fec_scheme_name, "galois_calculation") == 0) {
+        eff->fec_scheme = MQVPN_FEC_SCHEME_GALOIS_CALCULATION;
+    } else if (strcmp(eff->fec_scheme_name, "reed_solomon") != 0) {
         fprintf(stderr, "error: --fec-scheme must be 'galois_calculation', "
                         "'packet_mask', 'reed_solomon' or 'xor'\n");
-        return 1;
+        return -1;
     }
 
     /* Redundant mode: a bad RedundantPorts list is fatal only when the mode is
      * on; it never degrades to "all UDP". */
-    uint16_t redundant_ports[MQVPN_REDUNDANT_MAX_PORTS] = {0};
-    int n_redundant_ports = 0;
-    if (file_cfg.redundant && strcmp(eff_mode, "client") == 0) {
-        n_redundant_ports =
-            file_cfg.redundant_ports_err
+    if (f->redundant && strcmp(eff->mode, "client") == 0) {
+        eff->n_redundant_ports =
+            f->redundant_ports_err
                 ? -1
-                : mqvpn_redundant_parse_ports(file_cfg.redundant_ports, redundant_ports,
+                : mqvpn_redundant_parse_ports(f->redundant_ports, eff->redundant_ports,
                                               MQVPN_REDUNDANT_MAX_PORTS);
-        if (n_redundant_ports < 0) {
-            fprintf(stderr,
-                    "error: [Multipath] RedundantPorts '%s' is not a comma-separated "
-                    "list of up to 16 ports (1-65535)\n",
-                    file_cfg.redundant_ports);
-            return 1;
+        if (eff->n_redundant_ports < 0) {
+            snprintf(err, errlen,
+                     "[Multipath] RedundantPorts '%s' is not a comma-separated list of "
+                     "up to 16 ports (1-65535)",
+                     f->redundant_ports);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* The cfg the client platform runs: the merged settings and the keys only the
+ * config file sets, with the server address already parsed. Warns about
+ * backup paths that will not act as backups. tests/test_cli_cfg.c checks that
+ * every config key reaches this cfg or the server's. */
+static void
+build_client_cfg(const mqvpn_file_config_t *f, const struct eff_settings *eff,
+                 const char *host, int port, mqvpn_client_cfg_t *cfg)
+{
+    *cfg = (mqvpn_client_cfg_t){
+        .client_mgmt_enabled = f->client_mgmt_enabled,
+        .client_mgmt_persistent = f->client_mgmt_persistent,
+        .client_mgmt_endpoint = f->client_mgmt_endpoint,
+        .client_mgmt_socket_mode = f->client_mgmt_socket_mode,
+        .client_mgmt_socket_group = f->client_mgmt_socket_group,
+        .server_addr = host,
+        .server_port = port,
+        .tls_server_name = eff->tls_name,
+        .tun_name = eff->tun_name,
+        .tls_ciphers = eff->tls_ciphers,
+        .insecure = eff->insecure,
+        .pinned_pubkey = eff->pinned_pubkey,
+        .server_pin = eff->server_pin,
+        .log_level = eff->log_level,
+        .n_paths = eff->n_paths,
+        .scheduler = eff->scheduler,
+        .fec_enable = eff->fec_enable,
+        .fec_scheme = eff->fec_scheme,
+        .request_server_scheduler = eff->request_server_sched,
+        .auth_key = eff->auth_key,
+        .auth_username = eff->auth_username,
+        .n_dns = eff->n_dns,
+        .reconnect = eff->reconnect,
+        .reconnect_interval = f->reconnect_interval,
+        .status_interval = f->status_interval,
+        .kill_switch = eff->kill_switch,
+        .route_via_server = eff->route_via_server,
+        /* Both spellings mean the same thing (see merge_settings). */
+        .no_routes = eff->no_routes,
+        .manage_routes = eff->manage_routes,
+        .control_port = eff->control_port,
+        .control_addr = eff->control_addr,
+        .init_max_path_id = eff->init_max_path_id,
+        .bbr2_fast_convergence = f->bbr2_fast_convergence,
+        .bbr2_rttvar_compensation = f->bbr2_rttvar_compensation,
+        .tun_mtu = eff->tun_mtu,
+        .path_mtu = eff->path_mtu,
+        .pmtud = eff->pmtud,
+        .cc = eff->cc,
+        .reinjection = eff->reinjection,
+        .reinj_srtt_factor_pct = f->reinjection_srtt_factor_pct,
+        .reinj_hard_deadline_ms = f->reinjection_hard_deadline_ms,
+        .reinj_deadline_lower_bound_ms = f->reinjection_deadline_lower_bound_ms,
+        .redundant = f->redundant,
+        .redundant_dedup = f->redundant_dedup,
+        .n_redundant_ports = eff->n_redundant_ports,
+        /* INI [Reorder]/[ReorderRule]; always valid (mqvpn_config_defaults
+         * seeds mode OFF even with no [Reorder] section). No CLI flags in v1. */
+        .reorder = f->reorder,
+        /* INI [Hybrid]; always valid (mqvpn_config_defaults seeds the
+         * disabled defaults even with no [Hybrid] section). */
+        .hybrid = f->hybrid,
+        /* [Advanced]; 0 = off. Client-only (server path never reads it). */
+        .recv_rate_limit = f->recv_rate_limit,
+        /* [Advanced] UdpGso; default 1. Applies to client and server. */
+        .udp_gso = f->udp_gso,
+        /* [Advanced] UdpGro; default 1. Applies to client and server. */
+        .udp_gro = f->udp_gro,
+        /* [Multipath] SyncPathLabels; default 1. On the client this
+         * gates whether it announces its own weight/dscp_mask to the
+         * server at all (mqvpn_client.c's client_announce_path_label). */
+        .sync_path_labels = eff->sync_path_labels,
+        /* [Multipath] PushPathLabels; default 0. On the client this
+         * gates whether it adopts a server-pushed weight/dscp_mask
+         * (mqvpn_client.c's process_capsules PATH_LABEL_PUSH handler). */
+        .push_path_labels = eff->push_path_labels,
+        /* [Advanced] TunOffload / TunGro; default 1. Linux only. */
+        .tun_offload = f->tun_offload,
+        .tun_gro = f->tun_gro,
+    };
+    /* User = NAME:KEY style client credential: use the first entry's key
+     * and name when no Key is set. */
+    if (!cfg->auth_key && eff->n_users > 0) {
+        if (eff->n_users > 1)
+            LOG_WRN("client mode: only the first user credential is used");
+        cfg->auth_key = eff->user_keys[0];
+        if (!cfg->auth_username) cfg->auth_username = eff->user_names[0];
+    }
+    memcpy(cfg->redundant_ports, eff->redundant_ports,
+           (size_t)eff->n_redundant_ports * sizeof(eff->redundant_ports[0]));
+    /* Backup paths stay STANDBY under every scheduler (this fork's
+     * schedulers are standby-aware). With no path marked, upstream's rule
+     * applies to backup_fec and to the "failover" spelling: every path but
+     * the first is a backup, so a path keeps its role when it is dropped and
+     * added again. The "backup" spelling keeps this fork's meaning there:
+     * no marked path, no backup. */
+    int sched_default_backup = eff->scheduler == MQVPN_SCHED_BACKUP_FEC ||
+                               strcmp(eff->scheduler_name, "failover") == 0;
+    int n_backup = 0;
+    for (int i = 0; i < eff->n_paths; i++)
+        n_backup += eff->path_backup[i];
+    if (n_backup && n_backup == eff->n_paths)
+        LOG_WRN("every path is a backup path; they are used "
+                "together");
+    for (int i = 0; i < eff->n_paths; i++) {
+        cfg->path_ifaces[i] = eff->path_ifaces[i];
+        cfg->path_backup[i] =
+            n_backup ? eff->path_backup[i] : sched_default_backup && i > 0;
+    }
+    for (int i = 0; i < eff->n_dns; i++) {
+        cfg->dns_servers[i] = eff->dns_servers[i];
+    }
+}
+
+/* The checks run_client() makes before it builds the cfg. from_link: the
+ * address comes from a connection link. Fills host and *port when there is a
+ * server. Returns -1 with the reason in err. */
+static int
+check_client_settings(const mqvpn_file_config_t *f, const struct eff_settings *eff,
+                      int from_link, char *host, size_t host_len, int *port, char *err,
+                      size_t errlen)
+{
+    if (f->client_mgmt_persistent && !f->client_mgmt_enabled) {
+        snprintf(err, errlen, "Persistent requires [ClientManagement] Enabled");
+        return -1;
+    }
+    int have_server = eff->server && eff->server[0] != '\0';
+    if (!from_link) { /* the link supplies the address itself */
+        if (!have_server && !f->client_mgmt_persistent) {
+            snprintf(err, errlen, "--server is required for client mode");
+            return -1;
+        }
+        /* A persistent client with no server is given one over the IPC. */
+        if (have_server && host_port_or_err(eff->server, host, host_len, port, "server",
+                                            err, errlen) < 0) {
+            return -1;
         }
     }
 
-    /* Paths: CLI paths override config paths entirely */
-    if (n_paths == 0 && file_cfg.n_paths > 0) {
-        n_paths = file_cfg.n_paths;
-        for (int i = 0; i < n_paths; i++) {
-            path_ifaces[i] = file_cfg.paths[i];
+    /* The library lets insecure win over the pin; refuse the combination so a
+     * pinned config is never silently unchecked. A link forces insecure off. */
+    if (!from_link && eff->insecure && eff->server_pin) {
+        snprintf(err, errlen,
+                 "a server pin cannot be used with insecure mode: remove --insecure / "
+                 "Insecure, or remove the pin");
+        return -1;
+    }
+    for (int i = 0; i < eff->n_dns; i++) {
+        if (!mqvpn_config_dns_server_ok(eff->dns_servers[i])) {
+            snprintf(err, errlen, "invalid DNS server %d: use an IPv4 or IPv6 address",
+                     i + 1);
+            return -1;
         }
     }
-
-    /* Backup paths: CLI backup paths override config backup paths entirely */
-    if (n_backup_paths == 0 && file_cfg.n_backup_paths > 0) {
-        n_backup_paths = file_cfg.n_backup_paths;
-        for (int i = 0; i < n_backup_paths; i++) {
-            backup_ifaces[i] = file_cfg.backup_paths[i];
-        }
-    }
-
-    /* DNS: CLI servers override config DNS entirely */
-    if (n_dns == 0 && file_cfg.n_dns > 0) {
-        n_dns = file_cfg.n_dns;
-        for (int i = 0; i < n_dns; i++) {
-            dns_servers[i] = file_cfg.dns_servers[i];
-        }
-    }
-
-    if (strcmp(eff_mode, "client") == 0) {
-        if (!eff_server || eff_server[0] == '\0') {
-            fprintf(stderr, "error: --server is required for client mode\n");
-            return 1;
-        }
-
-        char host[256];
-        int port;
-        if (parse_host_port(eff_server, host, sizeof(host), &port, "server") < 0) {
-            return 1;
-        }
-
-        const char *eff_pinned_pubkey = pinned_pubkey ? pinned_pubkey
-                                        : file_cfg.pinned_pubkey[0]
-                                            ? file_cfg.pinned_pubkey
-                                            : NULL;
-        if (eff_insecure && !eff_pinned_pubkey) {
-            LOG_WRN("--insecure: accepting untrusted certificates");
-        }
-
-        int eff_reconnect = no_reconnect ? 0 : file_cfg.reconnect;
-
-        /* NoRoutes/--no-routes (this fork) and ManageRoutes/--no-manage-routes
-         * (upstream v0.16.0) are one switch: either one asking mqvpn to keep
-         * out of the routing table wins. CLI still overrides the file for the
-         * flag it names. Routes are managed iff manage_routes && !no_routes. */
-        int eff_no_routes_flag = no_routes >= 0 ? no_routes : file_cfg.no_routes;
-        int eff_manage_routes =
-            manage_routes >= 0 ? manage_routes : file_cfg.manage_routes;
-        int eff_no_routes = eff_no_routes_flag || !eff_manage_routes;
-
-        const char *eff_auth_key_client = eff_auth_key;
-        const char *eff_auth_username =
-            file_cfg.auth_username[0] ? file_cfg.auth_username : NULL;
-        if (!eff_auth_key_client && eff_n_users > 0) {
-            /* User = NAME:KEY style: use first entry's key and name */
-            if (eff_n_users > 1)
-                LOG_WRN("client mode: only the first user credential is used");
-            eff_auth_key_client = eff_user_keys[0];
-            if (!eff_auth_username) eff_auth_username = eff_user_names[0];
-        }
-        /* The username travels in a request header and is echoed by the
-         * control API: hold it to the same rule as a server-side user name. */
-        if (eff_auth_username && !mqvpn_user_name_ok(eff_auth_username, 64)) {
-            fprintf(stderr, "error: [Auth] Username must be 1-63 bytes without '\"', "
-                            "'\\' or control characters\n");
-            return 1;
-        }
-        const char *eff_tls_name = tls_server_name ? tls_server_name
-                                   : file_cfg.tls_server_name[0]
-                                       ? file_cfg.tls_server_name
-                                       : NULL;
-
-        mqvpn_client_cfg_t cfg = {
-            .server_addr = host,
-            .server_port = port,
-            .tls_server_name = eff_tls_name,
-            .tun_name = eff_tun_name,
-            .tls_ciphers =
-                (eff_tls_ciphers && eff_tls_ciphers[0]) ? eff_tls_ciphers : NULL,
-            .insecure = eff_insecure,
-            .pinned_pubkey = eff_pinned_pubkey,
-            .log_level = log_level,
-            .n_paths = n_paths,
-            .n_backup_paths = n_backup_paths,
-            .scheduler = scheduler,
-            .fec_enable = eff_fec_enable,
-            .fec_scheme = fec_scheme,
-            .cc = cc,
-            .request_server_scheduler = eff_request_server_sched,
-            .auth_key = eff_auth_key_client,
-            .auth_username = eff_auth_username,
-            .n_dns = n_dns,
-            .reconnect = eff_reconnect,
-            .reconnect_interval = file_cfg.reconnect_interval,
-            .status_interval = file_cfg.status_interval,
-            .kill_switch = kill_switch >= 0 ? kill_switch : file_cfg.kill_switch,
-            .route_via_server =
-                route_via_server >= 0 ? route_via_server : file_cfg.route_via_server,
-            /* Both spellings mean the same thing (see eff_no_routes). */
-            .no_routes = eff_no_routes,
-            .manage_routes = !eff_no_routes,
-            .control_port = eff_control_port,
-            .control_addr = eff_control_addr,
-            .init_max_path_id = eff_init_max_path_id,
-            .bbr2_fast_convergence = file_cfg.bbr2_fast_convergence,
-            .bbr2_rttvar_compensation = file_cfg.bbr2_rttvar_compensation,
-            .tun_mtu = eff_tun_mtu,
-            .path_mtu = eff_path_mtu,
-            .pmtud = eff_pmtud,
-            .reinjection = reinjection,
-            .reinj_srtt_factor_pct = file_cfg.reinjection_srtt_factor_pct,
-            .reinj_hard_deadline_ms = file_cfg.reinjection_hard_deadline_ms,
-            .reinj_deadline_lower_bound_ms = file_cfg.reinjection_deadline_lower_bound_ms,
-            .redundant = file_cfg.redundant,
-            .n_redundant_ports = n_redundant_ports,
-            /* INI [Reorder]/[ReorderRule]; always valid (mqvpn_config_defaults
-             * seeds mode OFF even with no [Reorder] section). No CLI flags in v1. */
-            .reorder = file_cfg.reorder,
-            /* INI [Hybrid]; always valid (mqvpn_config_defaults seeds the
-             * disabled defaults even with no [Hybrid] section). */
-            .hybrid = file_cfg.hybrid,
-            /* [Advanced]; 0 = off. Client-only (server path never reads it). */
-            .recv_rate_limit = file_cfg.recv_rate_limit,
-            /* [Advanced] UdpGso; default 1. Applies to client and server. */
-            .udp_gso = file_cfg.udp_gso,
-            /* [Advanced] UdpGro; default 1. Applies to client and server. */
-            .udp_gro = file_cfg.udp_gro,
-            /* [Multipath] SyncPathLabels; default 1. On the client this
-             * gates whether it announces its own weight/dscp_mask to the
-             * server at all (mqvpn_client.c's client_announce_path_label). */
-            .sync_path_labels = eff_sync_path_labels,
-            /* [Multipath] PushPathLabels; default 0. On the client this
-             * gates whether it adopts a server-pushed weight/dscp_mask
-             * (mqvpn_client.c's process_capsules PATH_LABEL_PUSH handler). */
-            .push_path_labels = eff_push_path_labels,
-            /* [Advanced] TunOffload / TunGro; default 1. Linux only. */
-            .tun_offload = file_cfg.tun_offload,
-            .tun_gro = file_cfg.tun_gro,
-        };
-        memcpy(cfg.redundant_ports, redundant_ports,
-               (size_t)n_redundant_ports * sizeof(redundant_ports[0]));
-        for (int i = 0; i < n_paths; i++) {
-            cfg.path_ifaces[i] = path_ifaces[i];
-        }
-        for (int i = 0; i < n_backup_paths; i++) {
-            cfg.backup_ifaces[i] = backup_ifaces[i];
-        }
-        for (int i = 0; i < n_dns; i++) {
-            cfg.dns_servers[i] = dns_servers[i];
-        }
 #ifdef _WIN32
-        return win_platform_run_client(&cfg);
-#elif defined(__APPLE__)
-        return darwin_platform_run_client(&cfg);
-#else
-        return linux_platform_run_client(&cfg);
+    if (eff->tun_name && !mqvpn_config_win_tun_name_ok(eff->tun_name)) {
+        snprintf(err, errlen, "the TUN name cannot contain '\"' on Windows");
+        return -1;
+    }
 #endif
+    return 0;
+}
 
-    } else if (strcmp(eff_mode, "server") == 0) {
-        if ((!eff_auth_key || eff_auth_key[0] == '\0') && eff_n_users == 0) {
-            fprintf(stderr,
-                    "error: auth is required for server mode (--auth-key or --user)\n"
-                    "       generate one with: mqvpn --genkey\n");
-            return 1;
-        }
-
-        char bind_addr[256] = "0.0.0.0";
-        int bind_port = 443;
-        if (parse_host_port(eff_listen, bind_addr, sizeof(bind_addr), &bind_port,
-                            "listen") < 0) {
-            return 1;
-        }
-
-        mqvpn_server_cfg_t cfg = {
-            .listen_addr = bind_addr,
-            .listen_port = bind_port,
-            .subnet = eff_subnet,
-            .subnet6 = eff_subnet6,
-            .tun_name = eff_tun_name,
-            .cert_file = eff_cert,
-            .key_file = eff_key,
-            .tls_ciphers =
-                (eff_tls_ciphers && eff_tls_ciphers[0]) ? eff_tls_ciphers : NULL,
-            .log_level = log_level,
-            .scheduler = scheduler,
-            .fec_enable = eff_fec_enable,
-            .fec_scheme = fec_scheme,
-            .cc = cc,
-            .allow_client_scheduler = eff_allow_client_sched,
-            .auth_key = eff_auth_key,
-            .n_users = eff_n_users,
-            .max_clients = eff_max_clients,
-            .max_sessions_per_user = file_cfg.max_sessions_per_user,
-            .control_addr = eff_control_addr,
-            .control_port = eff_control_port,
-            .init_max_path_id = eff_init_max_path_id,
-            .bbr2_fast_convergence = file_cfg.bbr2_fast_convergence,
-            .bbr2_rttvar_compensation = file_cfg.bbr2_rttvar_compensation,
-            .tun_mtu = eff_tun_mtu,
-            .path_mtu = eff_path_mtu,
-            .pmtud = eff_pmtud,
-            .reinjection = reinjection,
-            .reinj_srtt_factor_pct = file_cfg.reinjection_srtt_factor_pct,
-            .reinj_hard_deadline_ms = file_cfg.reinjection_hard_deadline_ms,
-            .reinj_deadline_lower_bound_ms = file_cfg.reinjection_deadline_lower_bound_ms,
-            /* INI [Reorder]/[ReorderRule]; always valid (mqvpn_config_defaults
-             * seeds mode OFF even with no [Reorder] section). No CLI flags in v1. */
-            .reorder = file_cfg.reorder,
-            /* INI [Hybrid]; always valid (mqvpn_config_defaults seeds the
-             * disabled defaults even with no [Hybrid] section). */
-            .hybrid = file_cfg.hybrid,
-            /* [Advanced] UdpGso; default 1. Applies to client and server. */
-            .udp_gso = file_cfg.udp_gso,
-            /* [Advanced] UdpGro; default 1. Applies to client and server. */
-            .udp_gro = file_cfg.udp_gro,
-            /* [Multipath] SyncPathLabels; default 1. Server-only. */
-            .sync_path_labels = eff_sync_path_labels,
-            /* [Multipath] PushPathLabels; default 0. Server-only: gates
-             * whether it pushes an operator-pinned weight/dscp_mask down
-             * to the client at all (mqvpn_server.c's
-             * svr_push_path_label_to_client). */
-            .push_path_labels = eff_push_path_labels,
-            /* [Multipath] path_policy; JSON-only, no CLI equivalent. */
-            .n_path_policy = file_cfg.n_path_policy,
-            /* [Advanced] TunOffload / TunGro; default 1. Linux only. */
-            .tun_offload = file_cfg.tun_offload,
-            .tun_gro = file_cfg.tun_gro,
-        };
-        for (int i = 0; i < eff_n_users; i++) {
-            cfg.user_names[i] = eff_user_names[i];
-            cfg.user_keys[i] = eff_user_keys[i];
-            cfg.user_fixed_ips[i] = eff_user_fixed_ips[i];
-        }
-        for (int i = 0; i < file_cfg.n_path_policy; i++) {
-            snprintf(cfg.path_policy[i].user, sizeof(cfg.path_policy[i].user), "%s",
-                     file_cfg.path_policy[i].user);
-            snprintf(cfg.path_policy[i].iface, sizeof(cfg.path_policy[i].iface), "%s",
-                     file_cfg.path_policy[i].iface);
-            cfg.path_policy[i].has_weight = file_cfg.path_policy[i].has_weight;
-            cfg.path_policy[i].weight = file_cfg.path_policy[i].weight;
-            cfg.path_policy[i].has_dscp_mask = file_cfg.path_policy[i].has_dscp_mask;
-            cfg.path_policy[i].dscp_mask = file_cfg.path_policy[i].dscp_mask;
-        }
+/* A session config with no path fails on Windows (no default interface there);
+ * session.connect refuses it at the reply. paths_required: 1 on Windows. */
 #ifdef _WIN32
-        return win_platform_run_server(&cfg);
-#elif defined(__APPLE__)
-        fprintf(stderr, "error: server mode is not supported on macOS yet\n");
-        return 1;
+#  define SESSION_PATHS_REQUIRED 1
 #else
-        return linux_platform_run_server(&cfg);
+#  define SESSION_PATHS_REQUIRED 0
 #endif
+static int
+check_session_paths(const struct eff_settings *eff, int paths_required, char *err,
+                    size_t errlen)
+{
+    if (paths_required && eff->n_paths == 0) {
+        snprintf(err, errlen,
+                 "paths is required on Windows: name at least one adapter by its "
+                 "FriendlyName (Get-NetAdapter lists them)");
+        return -1;
+    }
+    return 0;
+}
 
+/* One session's settings and everything they point into, in one block. cfg
+ * comes first: release() frees the block through it. */
+struct session_cfg {
+    mqvpn_client_cfg_t cfg;
+    mqvpn_file_config_t f;
+    struct eff_settings eff;
+    char host[256];
+};
+
+/* The log sink while the config loader runs: the first error line is kept,
+ * every other line goes on to the previous sink. File-scope, and the sink
+ * ignores its ctx: a thread that logs while the sink is swapped may pair the
+ * sink with a stale ctx, or call it after the swap back. */
+static struct {
+    char first_error[512];
+    int got;
+    mqvpn_log_fn old_fn;
+    void *old_ctx;
+} g_capture;
+
+static void
+capture_first_error(mqvpn_log_level_t level, const char *msg, void *ctx)
+{
+    (void)ctx;
+    if (level == MQVPN_LOG_ERROR && !g_capture.got) {
+        snprintf(g_capture.first_error, sizeof(g_capture.first_error), "%s", msg);
+        g_capture.got = 1;
+    } else if (g_capture.old_fn) {
+        g_capture.old_fn(level, msg, g_capture.old_ctx);
     } else {
-        fprintf(stderr, "error: --mode must be 'client' or 'server'\n");
+        mqvpn_log_stderr(level, msg);
+    }
+}
+
+#ifdef _WIN32
+/* A string the loader takes (no embedded NUL). */
+static int
+win_plain_str(yyjson_val *v)
+{
+    return yyjson_is_str(v) && strlen(yyjson_get_str(v)) == yyjson_get_len(v);
+}
+
+static int
+win_name_to_acp(yyjson_val *v, char *dst, size_t dstlen, char *err, size_t errlen)
+{
+    char acp[MGMT_WIN_NAME_MAX];
+    if (yyjson_get_len(v) >= sizeof(acp)) {
+        snprintf(err, errlen, "interface name is too long");
+        return -1;
+    }
+    if (mgmt_win_utf8_to_acp(yyjson_get_str(v), acp, sizeof(acp)) < 0) {
+        snprintf(err, errlen,
+                 "interface name cannot be represented in the system code page");
+        return -1;
+    }
+    if (strlen(acp) >= dstlen) {
+        snprintf(err, errlen, "interface name is too long");
+        return -1;
+    }
+    memcpy(dst, acp, strlen(acp) + 1);
+    return 0;
+}
+
+/* The adapter names reach Windows in the ANSI code page, where a non-ASCII
+ * name is shorter than in UTF-8, but the loader cuts the UTF-8 bytes to the
+ * buffer. Converts tun_name, paths and backup_paths from the JSON itself and
+ * replaces what the loader stored. Returns -1 with the reason in err. */
+static int
+win_names_to_acp(yyjson_val *root, mqvpn_file_config_t *f, char *err, size_t errlen)
+{
+    yyjson_val *tun = yyjson_obj_get(root, "tun_name");
+    if (win_plain_str(tun) &&
+        win_name_to_acp(tun, f->tun_name, sizeof(f->tun_name), err, errlen) < 0)
+        return -1;
+    /* the loader's order: "paths", then "backup_paths", up to f->n_paths names;
+     * it skips an array that holds anything but strings */
+    static const char *const keys[] = {"paths", "backup_paths"};
+    int n = 0;
+    for (int k = 0; k < 2; k++) {
+        yyjson_val *arr = yyjson_obj_get(root, keys[k]);
+        size_t i, max;
+        yyjson_val *el;
+        int ok = yyjson_is_arr(arr);
+        yyjson_arr_foreach(arr, i, max, el) ok = ok && win_plain_str(el);
+        if (!ok) continue;
+        yyjson_arr_foreach(arr, i, max, el)
+        {
+            if (n >= f->n_paths) break;
+            if (win_name_to_acp(el, f->paths[n], sizeof(f->paths[n]), err, errlen) < 0)
+                return -1;
+            n++;
+        }
+    }
+    return 0;
+}
+#endif
+
+/* from_json of k_cfg_source: the steps main() takes for a JSON --config file
+ * in client mode, with an empty command line. The client_mgmt_* and log_level
+ * values come from startup. */
+static int
+client_cfg_from_json(const char *json_text, const mqvpn_client_cfg_t *startup,
+                     mqvpn_client_cfg_t **out, char *err, size_t errlen)
+{
+    *out = NULL;
+    err[0] = '\0';
+    struct session_cfg *s = calloc(1, sizeof(*s));
+    if (!s) {
+        snprintf(err, errlen, "out of memory");
+        return -1;
+    }
+    mqvpn_config_defaults(&s->f);
+
+    /* The loader refuses a key of the wrong type, so it must not see the keys
+     * startup decides. Text that is not a JSON object goes to the loader as it
+     * is, for the loader to report. */
+    yyjson_doc *doc = yyjson_read(json_text, strlen(json_text), 0);
+    char *stripped = NULL;
+    int rc = 0;
+    if (yyjson_is_obj(yyjson_doc_get_root(doc))) {
+        yyjson_mut_doc *m = yyjson_doc_mut_copy(doc, NULL);
+        yyjson_mut_obj_iter it = yyjson_mut_obj_iter_with(yyjson_mut_doc_get_root(m));
+        yyjson_mut_val *k;
+        while ((k = yyjson_mut_obj_iter_next(&it)) != NULL) {
+            const char *name = yyjson_mut_get_str(k);
+            if (strncmp(name, "client_mgmt_", strlen("client_mgmt_")) == 0 ||
+                strcmp(name, "log_level") == 0)
+                yyjson_mut_obj_iter_remove(&it);
+        }
+        stripped = m ? yyjson_mut_write(m, 0, NULL) : NULL;
+        yyjson_mut_doc_free(m);
+        if (!stripped) {
+            snprintf(err, errlen, "out of memory");
+            rc = -1;
+        }
+    }
+
+    if (rc == 0) {
+        g_capture.got = 0;
+        mqvpn_log_swap_sink(capture_first_error, NULL, &g_capture.old_fn,
+                            &g_capture.old_ctx);
+        rc = mqvpn_config_load_json_filecfg(&s->f, stripped ? stripped : json_text);
+        mqvpn_log_swap_sink(g_capture.old_fn, g_capture.old_ctx, NULL, NULL);
+        if (rc < 0)
+            snprintf(err, errlen, "%s",
+                     g_capture.got ? g_capture.first_error : "invalid config");
+    }
+    free(stripped);
+    if (rc == 0 && s->f.is_server) {
+        snprintf(err, errlen,
+                 "a session takes a client config, not a server one "
+                 "(\"mode\": \"server\" or \"listen\")");
+        rc = -1;
+    }
+#ifdef _WIN32
+    if (rc == 0) rc = win_names_to_acp(yyjson_doc_get_root(doc), &s->f, err, errlen);
+#endif
+    yyjson_doc_free(doc);
+
+    int port = 0;
+    if (rc == 0) {
+        struct cli_args cli;
+        cli_args_init(&cli);
+        rc = merge_settings(&cli, &s->f, &s->eff, err, errlen);
+    }
+    if (rc == 0) {
+        s->eff.mode = "client"; /* pick_mode() sets it at startup */
+        rc = resolve_names(&s->f, &s->eff, err, errlen);
+    }
+    if (rc == 0)
+        rc = check_client_settings(&s->f, &s->eff, 0, s->host, sizeof(s->host), &port,
+                                   err, errlen);
+    if (rc == 0) rc = check_session_paths(&s->eff, SESSION_PATHS_REQUIRED, err, errlen);
+    if (rc < 0) {
+        free(s);
+        return -1;
+    }
+    build_client_cfg(&s->f, &s->eff, s->host, port, &s->cfg);
+    s->cfg.client_mgmt_enabled = startup->client_mgmt_enabled;
+    s->cfg.client_mgmt_persistent = startup->client_mgmt_persistent;
+    s->cfg.client_mgmt_endpoint = startup->client_mgmt_endpoint;
+    s->cfg.client_mgmt_socket_mode = startup->client_mgmt_socket_mode;
+    s->cfg.client_mgmt_socket_group = startup->client_mgmt_socket_group;
+    s->cfg.log_level = startup->log_level;
+    *out = &s->cfg;
+    return 0;
+}
+
+static void
+client_cfg_release(mqvpn_client_cfg_t *cfg)
+{
+    free(cfg); /* the first member of its struct session_cfg */
+}
+
+static const mqvpn_client_cfg_source_t k_cfg_source = {client_cfg_from_json,
+                                                       client_cfg_release};
+
+/* Checks the client settings and runs the client. Returns the exit code. */
+static int
+run_client(const struct cli_args *cli, const mqvpn_file_config_t *f,
+           const struct eff_settings *eff)
+{
+    char host[256] = "";
+    int port = 0;
+    char err[512];
+    if (check_client_settings(f, eff, cli->connect_str != NULL, host, sizeof(host), &port,
+                              err, sizeof(err)) < 0) {
+        LOG_ERR("%s", err);
         return 1;
     }
+
+    /* PinnedPubkey overrides insecure, so it needs no warning then. */
+    if (eff->insecure && !cli->connect_str && !eff->pinned_pubkey) {
+        LOG_WRN("--insecure: accepting untrusted certificates");
+    }
+
+    /* The username travels in a request header and is echoed by the
+     * control API: hold it to the same rule as a server-side user name. */
+    if (eff->auth_username && !mqvpn_user_name_ok(eff->auth_username, 64)) {
+        fprintf(stderr, "error: [Auth] Username must be 1-63 bytes without '\"', "
+                        "'\\' or control characters\n");
+        return 1;
+    }
+
+    mqvpn_client_cfg_t cfg;
+    build_client_cfg(f, eff, host, port, &cfg);
+    if (cli->connect_str) {
+        cli_connect_apply(&cfg, &cli->link, cli->tls_server_name);
+        cfg.pinned_pubkey = NULL; /* the link alone decides how the server is checked */
+    }
+#ifdef _WIN32
+    if (cli->service) return win_platform_run_service(&cfg, &k_cfg_source);
+    return win_platform_run_client(&cfg, &k_cfg_source);
+#elif defined(__APPLE__)
+    return darwin_platform_run_client(&cfg, &k_cfg_source);
+#else
+    return linux_platform_run_client(&cfg, &k_cfg_source);
+#endif
+}
+
+/* The cfg the server platform runs: the merged settings and the keys only
+ * the config file sets, with the listen address already parsed.
+ * tests/test_cli_cfg.c checks that every config key reaches this cfg or the
+ * client's. */
+static void
+build_server_cfg(const mqvpn_file_config_t *f, const struct eff_settings *eff,
+                 const char *bind_addr, int bind_port, mqvpn_server_cfg_t *cfg)
+{
+    *cfg = (mqvpn_server_cfg_t){
+        .listen_addr = bind_addr,
+        .listen_port = bind_port,
+        .subnet = eff->subnet,
+        .subnet6 = eff->subnet6,
+        .tun_name = eff->tun_name,
+        .cert_file = eff->cert,
+        .key_file = eff->key,
+        .tls_ciphers = eff->tls_ciphers,
+        .log_level = eff->log_level,
+        .scheduler = eff->scheduler,
+        .fec_enable = eff->fec_enable,
+        .fec_scheme = eff->fec_scheme,
+        .allow_client_scheduler = eff->allow_client_sched,
+        .auth_key = eff->auth_key,
+        .n_users = eff->n_users,
+        .max_clients = eff->max_clients,
+        .max_sessions_per_user = f->max_sessions_per_user,
+        .control_addr = eff->control_addr,
+        .control_port = eff->control_port,
+        .init_max_path_id = eff->init_max_path_id,
+        .bbr2_fast_convergence = f->bbr2_fast_convergence,
+        .bbr2_rttvar_compensation = f->bbr2_rttvar_compensation,
+        .tun_mtu = eff->tun_mtu,
+        .path_mtu = eff->path_mtu,
+        .pmtud = eff->pmtud,
+        .cc = eff->cc,
+        .reinjection = eff->reinjection,
+        .reinj_srtt_factor_pct = f->reinjection_srtt_factor_pct,
+        .reinj_hard_deadline_ms = f->reinjection_hard_deadline_ms,
+        .reinj_deadline_lower_bound_ms = f->reinjection_deadline_lower_bound_ms,
+        .redundant_dedup = f->redundant_dedup,
+        /* INI [Reorder]/[ReorderRule]; always valid (mqvpn_config_defaults
+         * seeds mode OFF even with no [Reorder] section). No CLI flags in v1. */
+        .reorder = f->reorder,
+        /* INI [Hybrid]; always valid (mqvpn_config_defaults seeds the
+         * disabled defaults even with no [Hybrid] section). */
+        .hybrid = f->hybrid,
+        /* [Advanced] UdpGso; default 1. Applies to client and server. */
+        .udp_gso = f->udp_gso,
+        /* [Advanced] UdpGro; default 1. Applies to client and server. */
+        .udp_gro = f->udp_gro,
+        /* [Multipath] SyncPathLabels; default 1. Server-only. */
+        .sync_path_labels = eff->sync_path_labels,
+        /* [Multipath] PushPathLabels; default 0. Server-only: gates
+         * whether it pushes an operator-pinned weight/dscp_mask down
+         * to the client at all (mqvpn_server.c's
+         * svr_push_path_label_to_client). */
+        .push_path_labels = eff->push_path_labels,
+        /* [Multipath] path_policy; JSON-only, no CLI equivalent. */
+        .n_path_policy = f->n_path_policy,
+        /* [Advanced] TunOffload / TunGro; default 1. Linux only. */
+        .tun_offload = f->tun_offload,
+        .tun_gro = f->tun_gro,
+    };
+    for (int i = 0; i < eff->n_users; i++) {
+        cfg->user_names[i] = eff->user_names[i];
+        cfg->user_keys[i] = eff->user_keys[i];
+        cfg->user_fixed_ips[i] = eff->user_fixed_ips[i];
+    }
+    for (int i = 0; i < f->n_path_policy; i++) {
+        snprintf(cfg->path_policy[i].user, sizeof(cfg->path_policy[i].user), "%s",
+                 f->path_policy[i].user);
+        snprintf(cfg->path_policy[i].iface, sizeof(cfg->path_policy[i].iface), "%s",
+                 f->path_policy[i].iface);
+        cfg->path_policy[i].has_weight = f->path_policy[i].has_weight;
+        cfg->path_policy[i].weight = f->path_policy[i].weight;
+        cfg->path_policy[i].has_dscp_mask = f->path_policy[i].has_dscp_mask;
+        cfg->path_policy[i].dscp_mask = f->path_policy[i].dscp_mask;
+    }
+}
+
+/* Checks the server settings and runs the server. Returns the exit code. */
+static int
+run_server(const mqvpn_file_config_t *f, const struct eff_settings *eff)
+{
+    if ((!eff->auth_key || eff->auth_key[0] == '\0') && eff->n_users == 0) {
+        LOG_ERR("auth is required for server mode (--auth-key or --user)\n"
+                "  generate one with: mqvpn --genkey");
+        return 1;
+    }
+
+    char bind_addr[256] = "0.0.0.0";
+    int bind_port = 443;
+    if (parse_host_port(eff->listen, bind_addr, sizeof(bind_addr), &bind_port, "listen") <
+        0) {
+        return 1;
+    }
+
+    mqvpn_server_cfg_t cfg;
+    build_server_cfg(f, eff, bind_addr, bind_port, &cfg);
+#ifdef _WIN32
+    return win_platform_run_server(&cfg);
+#elif defined(__APPLE__)
+    LOG_ERR("server mode is not supported on macOS yet");
+    return 1;
+#else
+    return linux_platform_run_server(&cfg);
+#endif
+}
+
+int
+main(int argc, char *argv[])
+{
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        fprintf(stderr, "error: WSAStartup failed\n");
+        return 1;
+    }
+#endif
+
+    struct cli_args cli;
+    int rc = parse_args(argc, argv, &cli);
+    if (rc >= 0) return rc;
+
+    /* The log file opens before anything else logs. A service has no stderr,
+     * so it logs to a file by default. */
+    const char *log_path = cli.log_file;
+#ifdef _WIN32
+    char svc_log[512];
+    if (!log_path && cli.service) {
+        char why[256];
+        if (win_service_log_path(svc_log, sizeof(svc_log), why, sizeof(why)) < 0) {
+            fprintf(stderr, "error: %s\n", why);
+            return 1;
+        }
+        log_path = svc_log;
+    }
+#endif
+    if (log_path && mqvpn_log_file_open(log_path, MQVPN_LOG_FILE_MAX_BYTES) < 0) {
+        fprintf(stderr, "error: cannot open the log file %s\n", log_path);
+        return 1;
+    }
+
+    /* --genkey: generate PSK and exit */
+    if (cli.genkey) {
+        return mqvpn_auth_genkey() < 0 ? 1 : 0;
+    }
+
+    /* Load config file (if given), then apply CLI overrides.
+     * Hoisted above --status so [Control] Listen in the INI/JSON config
+     * can satisfy --status without requiring --control-port on the CLI. */
+    mqvpn_file_config_t file_cfg;
+    mqvpn_config_defaults(&file_cfg);
+
+    if (cli.config_path) {
+        if (mqvpn_config_load(&file_cfg, cli.config_path) < 0) {
+            return 1;
+        }
+    }
+
+    char err[512];
+    struct eff_settings eff;
+    if (merge_settings(&cli, &file_cfg, &eff, err, sizeof(err)) < 0) {
+        LOG_ERR("%s", err);
+        return 1;
+    }
+
+#ifndef _WIN32
+    /* --status: query control API and exit */
+    if (cli.status_mode) {
+        if (eff.control_port <= 0) {
+            fprintf(stderr, "error: --status requires --control-port or "
+                            "[Control] Listen in config\n");
+            return 1;
+        }
+        return run_status(eff.control_addr, eff.control_port);
+    }
+#endif
+
+    if (pick_mode(&cli, &file_cfg, &eff) < 0) return 1;
+
+#if !defined(__APPLE__)
+    if (cli.show_link) return show_server_link(&cli, &eff);
+#endif
+
+    if (resolve_names(&file_cfg, &eff, err, sizeof(err)) < 0) {
+        LOG_ERR("%s", err);
+        return 1;
+    }
+    mqvpn_log_set_level(eff.log_level);
+
+    if (strcmp(eff.mode, "client") == 0) return run_client(&cli, &file_cfg, &eff);
+    if (strcmp(eff.mode, "server") == 0) return run_server(&file_cfg, &eff);
+    LOG_ERR("--mode must be 'client' or 'server'");
+    return 1;
 }

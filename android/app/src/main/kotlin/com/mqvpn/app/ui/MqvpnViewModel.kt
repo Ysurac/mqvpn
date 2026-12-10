@@ -6,9 +6,11 @@ package com.mqvpn.app.ui
 import android.content.Intent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.mqvpn.app.data.ConnectGate
 import com.mqvpn.app.data.DemoSettings
 import com.mqvpn.app.service.MyVpnService
 import com.mqvpn.sdk.core.MqvpnManager
+import com.mqvpn.sdk.core.model.MqvpnConfig
 import com.mqvpn.sdk.core.model.MqvpnState
 import com.mqvpn.sdk.core.model.PathInfo
 import com.mqvpn.sdk.core.model.ReorderStats
@@ -31,6 +33,7 @@ import javax.inject.Inject
 class MqvpnViewModel(
     private val manager: MqvpnManager,
     transportAvailability: TransportAvailability,
+    private val gate: ConnectGate,
     private val clock: () -> Long,
     private val nanoClock: () -> Long,
 ) : ViewModel() {
@@ -49,7 +52,8 @@ class MqvpnViewModel(
     @Inject constructor(
         manager: MqvpnManager,
         transportAvailability: TransportAvailability,
-    ) : this(manager, transportAvailability, System::currentTimeMillis, System::nanoTime)
+        gate: ConnectGate,
+    ) : this(manager, transportAvailability, gate, System::currentTimeMillis, System::nanoTime)
 
     /** Transports with a connected network now; valid with or without a tunnel. */
     val availableTransports: StateFlow<Set<PathType>> = transportAvailability.available
@@ -64,6 +68,12 @@ class MqvpnViewModel(
 
     private val _connectError = MutableStateFlow<String?>(null)
     val connectError: StateFlow<String?> = _connectError.asStateFlow()
+
+    private val _banner = MutableStateFlow<BannerView?>(null)
+    val banner: StateFlow<BannerView?> = _banner.asStateFlow()
+    private var bannerJob: Job? = null
+    private var wasActive: Set<PathType> = emptySet()
+    private var latestState: MqvpnState = MqvpnState.Disconnected
 
     private val bandwidth = BandwidthHistory()
     private var latestPaths: List<PathInfo> = emptyList()
@@ -102,13 +112,14 @@ class MqvpnViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ReorderStats())
 
     init {
-        // Re-attach to a VPN service that kept running while the UI was gone
-        // (task swiped away, activity destroyed in background): without this
-        // the graph gets no path updates and disconnect() cannot reach the
-        // service. No-op when nothing is running.
-        manager.attach(MyVpnService::class.java)
         viewModelScope.launch {
             manager.vpnState.collect {
+                latestState = it
+                // The failover notice belongs to a live session: a drop or a reconnect has its own status line.
+                if (it !is MqvpnState.Connected) {
+                    setBanner(null)
+                    wasActive = emptySet()
+                }
                 eventLog.ingestState(it, clock())
                 publishEvents()
                 when (it) {
@@ -155,11 +166,26 @@ class MqvpnViewModel(
         viewModelScope.launch { manager.reorderStats.collect { latestReorderStats = it } }
         viewModelScope.launch {
             manager.paths.collect {
+                (latestState as? MqvpnState.Connected)?.let { s ->
+                    val info = s.tunnelInfo
+                    // The client's own setting decides which of its paths idle, whatever the server runs.
+                    val backup = info.requestedScheduler == MqvpnConfig.Scheduler.FAILOVER
+                    setBanner(failoverBanner(latestPaths, it, wasActive, backup, _banner.value))
+                }
+                wasActive = wasActive + activeTypes(it)
                 latestPaths = it
                 eventLog.ingestPaths(it, clock())
                 publishEvents()
             }
         }
+    }
+
+    // Every banner write goes through here, so a pending dismiss never clears a newer banner.
+    private fun setBanner(b: BannerView?) {
+        if (b == _banner.value) return
+        bannerJob?.cancel()
+        _banner.value = b
+        if (b?.tone == Tone.OK) bannerJob = viewModelScope.launch { delay(3_500); _banner.value = null }
     }
 
     private fun publishEvents() {
@@ -178,6 +204,12 @@ class MqvpnViewModel(
         }
     }
 
+    /** The Connect tap: locks the settings until [connect] hands over or [abortConnect]. */
+    fun beginConnect() = gate.begin()
+
+    /** The attempt ended before [connect] (permission refused, nothing to connect). */
+    fun abortConnect() = gate.end()
+
     fun connect(settings: DemoSettings) {
         if (_connectPending.value) return
         _connectPending.value = true
@@ -192,6 +224,7 @@ class MqvpnViewModel(
                 _connectError.value = "Connect failed: ${t.message}"
             } finally {
                 _connectPending.value = false
+                gate.end()
             }
         }
     }
@@ -202,8 +235,9 @@ class MqvpnViewModel(
 
     fun prepareVpn(): Intent? = manager.prepareVpn()
 
-    // No onCleared teardown: the manager is a process-wide singleton and the
-    // service outlives this ViewModel. Destroying the manager here severed the
-    // service binding permanently (frozen stats, disconnect no-op) whenever
-    // the activity was destroyed while the VPN kept running.
+    // Only the process-wide gate is released here, so a finished activity cannot leave it closed;
+    // the service and manager are not torn down: they outlive this ViewModel.
+    override fun onCleared() {
+        gate.end()
+    }
 }

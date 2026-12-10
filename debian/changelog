@@ -1,3 +1,161 @@
+mqvpn (0.22.0+20261208-1) UNRELEASED; urgency=medium
+
+  * Merge of upstream 0.22.0 (up to 86cd2a9).
+  * feat(client): a management socket for a running client, off by
+    default ([ClientManagement] Enabled, Endpoint, SocketMode,
+    SocketGroup). The new mqvpnctl tool, in the mqvpn package, reads
+    the client's status, paths, stats and live events through it.
+  * feat(client): [ClientManagement] Persistent keeps the client running
+    without a connection; mqvpnctl connect, disconnect and reconnect
+    start and end connections, and [Server] Address may be left out.
+    Anyone who can reach the socket can connect with settings of their
+    own, so choose SocketGroup with care. In this mode the kill switch
+    ends with each connection.
+  * feat(packaging): mqvpn-desktop.service (not enabled) runs the client
+    as a service for a desktop app, and the package creates the "mqvpn"
+    group (systemd-sysusers). mqvpn-client@ units get /run/mqvpn for the
+    management socket.
+  * feat(redundant): the server drops the duplicate copies of redundant
+    mode when the client sends them numbered (RedundantDedup, on by
+    default; needs this version on both ends).
+  * feat(reorder)!: reorder is carried on its own RFC 9484 Context ID
+    (mqvpn-reorder v2). A client and a server where only one side runs
+    this version still connect, but without reorder; the server logs
+    that it was not negotiated.
+  * fix(client)!: a DNS entry that is not an IPv4 or IPv6 address stops
+    the client from starting; it used to be ignored with a warning.
+  * fix(client): the client exits with status 1 when it cannot put the
+    host back: kill switch rules it could not remove ("kill switch rules
+    could not be removed", with the commands to remove them by hand) or
+    a resolv.conf it could not restore.
+  * fix(dns): resolv.conf is left untouched when the original cannot be
+    backed up first. A host without resolv.conf gets an empty one back
+    when the client stops.
+  * fix(linux): kill switch rules of a client that is still running are
+    kept and logged ("kill switch MQVPN-KS-<pid> is kept, pid <pid> is
+    running"); the log line for removing a dead client's chain now reads
+    "kill switch MQVPN-KS-<pid> was left by a client that is gone,
+    removing it".
+  * fix: a client setting the library refuses stops the client, naming
+    the setting, instead of running on the default.
+  * xquic: bump to 2e46cc5 (mqvpn-omr-main; mqvpn-main b1fbf64): the
+    MASQUE datagram framing takes the Context ID.
+  * libmqvpn-dev no longer ships libmqvpn.a (upstream stopped installing
+    it: it needs lwIP and BoringSSL archives no package ships). Link
+    with -lmqvpn.
+  * The mqvpn package now ships mqvpn-server-info (server summary,
+    connection link and QR code) and /usr/lib/mqvpn/mqvpn-server-setup
+    (creates the TLS certificate and server.conf); neither runs on
+    install.
+
+ -- mqvpn maintainers <maintainers@example.com>  Tue, 08 Dec 2026 18:00:00 +0100
+
+mqvpn (0.21.0+20261203-1) UNRELEASED; urgency=medium
+
+  * Merge of upstream 0.21.0 (up to 74b8436).
+  * feat(tls): the tunnel's key exchange is post-quantum hybrid
+    (X25519MLKEM768) when client and server both run this version or
+    later, so traffic recorded today stays protected against a future
+    quantum computer. Older clients and servers keep connecting with a
+    classic key exchange (P-256 or X25519). The handshake log lines name
+    the group that was used. Certificates and PinnedPubkey are unchanged.
+  * feat(server)!: MaxClients accepts 1 to 254 and still defaults to 253;
+    the server takes up to 254 named users. --max-clients and the library
+    setter refuse any other value; in a config file an out-of-range value
+    is warned about and the default is used.
+  * feat(server): a user can be given a fixed tunnel address as
+    NAME:KEY:IP (User=, --user, JSON "users"), with "ip" in a JSON user
+    object, or with "ip" in the control API's add_user. This fork's
+    fixed_ip keys keep working. A user line NAME:KEY: with an empty
+    address is now an error, and a fixed address outside the subnet
+    stops the server from starting.
+  * feat(client): connect with a link: the server prints an mqvpn:// link
+    and QR code with --show-link (--host, --link-user), and the client
+    connects with --connect LINK. --pin pins the server by its public key
+    (one 43-character pin); PinnedPubkey / --pinned-pubkey work as before,
+    and both are checked when both are set.
+  * feat(multipath): "failover" is accepted as another name for the
+    backup scheduler. The apps offer it as "Backup", with cellular as the
+    backup path.
+  * feat: when the paths cannot carry the load, datagrams wait in one
+    queue per flow and the largest flow loses packets first, so one heavy
+    flow no longer slows the others. This replaces pausing the TUN when
+    every session is blocked.
+  * fix(client): a packet whose TTL runs out at the client is answered
+    with an ICMP Time Exceeded, rate-limited, instead of being delivered.
+  * fix(icmp): no ICMP error is sent where the RFCs forbid one (for
+    example about another ICMP error, or for the subnet's broadcast
+    address). Time Exceeded and Unreachable are rate-limited apart from
+    Packet Too Big, so a flood of them cannot hold back path MTU
+    discovery.
+  * fix(hybrid): the TCP lane refuses to connect to the server's own
+    addresses, also when they are written as NAT64 or 6to4 addresses.
+  * fix(linux): the cleanup also runs on SIGHUP and when the log pipe is
+    gone; helper programs get only stdio, not the TUN or the sockets;
+    IPv6 is enabled on the TUN only, not host-wide.
+  * feat(android, ios): import the server's connection link, a PMTUD
+    switch in the advanced settings.
+  * xquic: bump to b922268 (mqvpn-omr-main; mqvpn-main d5d5fea):
+    - the DATAGRAMs waiting to be sent are capped;
+    - WLB checks an evicted path with a PING, not with payload;
+    - no PATHS_BLOCKED while unused path IDs are left;
+    - a new path keeps the anti-amplification limit;
+    - the RTT sample of an ACK is kept after persistent congestion;
+    - an idle path is not demoted because its PMTUD probes were lost;
+    - the Repair Key and Repair Symbol of FEC REPAIR frames are bounded.
+
+ -- mqvpn maintainers <maintainers@example.com>  Thu, 03 Dec 2026 18:00:00 +0100
+
+mqvpn (0.20.0+20261124-1) UNRELEASED; urgency=medium
+
+  * Merge of upstream 0.20.0 (up to 04f85df).
+  * feat(packaging)!: the debs built with CPack are split into mqvpn
+    (client), mqvpn-server and mqvpn-dev, versioned above the 0.19.2 debs
+    that still held everything. A host that runs the server from a 0.19.2
+    deb needs mqvpn-server installed after the upgrade. This fork keeps
+    /etc/mqvpn at mode 0750 in both runtime debs, and the mqvpn deb's
+    prerm stops only the mqvpn-client@ units.
+  * feat(hybrid): when the receiving app of a TCP-lane flow stops
+    reading, the sender is paused instead of the data piling up in
+    between, and one stalled flow no longer holds up the others. The
+    HTTP/3 receive buffer is bounded per stream at 64 KiB (this fork's
+    256 KiB high-water mark is replaced by it).
+  * feat(multipath): a PathMTU below 1500 is sent to the peer, so a
+    server with a larger PathMTU sends each client packets that fit its
+    path. At 1500 and above nothing changes.
+  * fix(client): the third and later paths come up at once instead of
+    about 5 s after the first two (mp0rta/mqvpn#517).
+  * fix(client): the uplink resumes after a reconnect that happened while
+    it was paused by backpressure.
+  * fix(android, ios): the TUN uplink is bounded and waits when the core
+    is full, instead of queueing without limit and dropping the rest of
+    the batch.
+  * fix(android, ios): picking backup_fec or wlb_udp_pin selects that
+    scheduler; the apps sent upstream's numbers, so backup_fec selected
+    backup.
+  * fix(android): no more blank screen when the app reopens; a settings
+    load failure shows a retry, and the connection status stays in step
+    with the VPN service.
+  * build: the libmqvpn.so link fails on an unresolved symbol (except in
+    sanitizer builds).
+  * xquic: bump to 0af24d4 (mqvpn-omr-main; mqvpn-main a808ec5):
+    - a dead path's data is resent on the paths that work, stream data
+      and probes stay off dead paths, and idle backup paths stay quiet;
+    - PATHS_BLOCKED is sent on draft-21 connections only;
+    - persistent congestion is judged from the lost packets' send times,
+      and an app-limited pacing restart gets at least 1 ms of credit;
+    - HTTP/3 request bodies are buffered up to max_body_buf_per_stream,
+      rate-limited stream windows keep within their share of the
+      connection window, and adjacent small STREAM frames are joined;
+    - the minrtt, backup and backup_fec schedulers and loss detection no
+      longer walk the path list once per path for each packet, so their
+      cost no longer grows with the square of the number of paths;
+    - the path weight, DSCP and scheduler API this fork adds is exported
+      from libxquic.so;
+    - BoringSSL 0.20261105.0.
+
+ -- mqvpn maintainers <maintainers@example.com>  Tue, 24 Nov 2026 10:00:00 +0100
+
 mqvpn (0.19.2+20261112-1) UNRELEASED; urgency=medium
 
   * Merge of upstream 0.19.2 (up to 13de90f).

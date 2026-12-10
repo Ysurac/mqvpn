@@ -26,11 +26,10 @@
 
 #include <string.h>
 
-/* X-macro row: X(enum_value, "canonical_name")
- * No accepted spelling currently has more than one alias across any parser
- * (verified against src/main.c, src/mqvpn_config.c as of this table's
- * introduction) — if an alias is ever added, add a row with the same
- * canonical name reused for to_name() and a distinct string for from_name(). */
+/* X-macro row: X(enum_value, "canonical_name"). Extra accepted spellings go
+ * in MQVPN_SCHED_ALIAS_LIST, which only the from_name() helpers read:
+ * to_name() and is_valid() switch on the value, so a value may appear in
+ * MQVPN_SCHED_LIST only once. */
 #define MQVPN_SCHED_LIST(X)                   \
     X(MQVPN_SCHED_MINRTT, "minrtt")           \
     X(MQVPN_SCHED_WLB, "wlb")                 \
@@ -42,6 +41,9 @@
     X(MQVPN_SCHED_WRR, "wrr")                 \
     X(MQVPN_SCHED_REDUNDANT, "redundant")     \
     X(MQVPN_SCHED_DSCP, "dscp")
+
+/* "failover" is upstream mqvpn's name for the backup scheduler. */
+#define MQVPN_SCHED_ALIAS_LIST(X) X(MQVPN_SCHED_BACKUP, "failover")
 
 #define MQVPN_CC_LIST(X)               \
     X(MQVPN_CC_BBR2, "bbr2")           \
@@ -65,6 +67,7 @@ mqvpn_sched_from_name(const char *s)
 #define MQVPN_SCHED_FROM_NAME_CASE(enum_val, str) \
     if (strcmp(s, str) == 0) return (int)(enum_val);
     MQVPN_SCHED_LIST(MQVPN_SCHED_FROM_NAME_CASE)
+    MQVPN_SCHED_ALIAS_LIST(MQVPN_SCHED_FROM_NAME_CASE)
 #undef MQVPN_SCHED_FROM_NAME_CASE
     return -1;
 }
@@ -79,6 +82,7 @@ mqvpn_sched_from_name_n(const char *s, size_t len)
 #define MQVPN_SCHED_FROM_NAME_N_CASE(enum_val, str) \
     if (len == sizeof(str) - 1 && memcmp(s, str, len) == 0) return (int)(enum_val);
     MQVPN_SCHED_LIST(MQVPN_SCHED_FROM_NAME_N_CASE)
+    MQVPN_SCHED_ALIAS_LIST(MQVPN_SCHED_FROM_NAME_N_CASE)
 #undef MQVPN_SCHED_FROM_NAME_N_CASE
     return -1;
 }

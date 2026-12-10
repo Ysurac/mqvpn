@@ -17,6 +17,7 @@ struct MqvpnApp: App {
             MqThemeRoot {
                 RootView(controller: controller, availability: availability)
             }
+            .onOpenURL { url in controller.settings.offerLink(url.absoluteString) }
             // Foreground-only polling: pause IPC when not active to avoid
             // battery drain and pointless sendProviderMessage churn.
             .onChange(of: scenePhase) { phase in
@@ -37,18 +38,23 @@ private struct RootView: View {
     @State private var showSetup = false
 
     var body: some View {
-        TabView(selection: $tab) {
-            HomeTab(controller: controller, live: controller.live, availability: availability,
-                    onManage: { tab = .paths }, onOpenSettings: { tab = .settings })
-                .tabItem { Label("Home", systemImage: "power") }.tag(Tab.home)
-            PathsTab(controller: controller, live: controller.live, availability: availability)
-                .tabItem { Label("Paths", systemImage: "point.3.connected.trianglepath.dotted") }.tag(Tab.paths)
-            StatsTab(controller: controller, live: controller.live, onGoHome: { tab = .home })
-                .tabItem { Label("Stats", systemImage: "chart.bar") }.tag(Tab.stats)
-            SettingsTab(controller: controller, eventLog: controller.eventLog, onRunSetup: { showSetup = true })
-                .tabItem { Label("Settings", systemImage: "gearshape") }.tag(Tab.settings)
+        VStack(spacing: 0) {
+            BannerBar(controller: controller, live: controller.live)
+            TabView(selection: $tab) {
+                HomeTab(controller: controller, live: controller.live, availability: availability,
+                        onManage: { tab = .paths }, onOpenSettings: { tab = .settings })
+                    .tabItem { Label("Home", systemImage: "power") }.tag(Tab.home)
+                PathsTab(controller: controller, live: controller.live, availability: availability)
+                    .tabItem { Label("Paths", systemImage: "point.3.connected.trianglepath.dotted") }.tag(Tab.paths)
+                StatsTab(controller: controller, live: controller.live, onGoHome: { tab = .home })
+                    .tabItem { Label("Stats", systemImage: "chart.bar") }.tag(Tab.stats)
+                SettingsTab(controller: controller, eventLog: controller.eventLog, onRunSetup: { showSetup = true },
+                            onOpenPaths: { tab = .paths })
+                    .tabItem { Label("Settings", systemImage: "gearshape") }.tag(Tab.settings)
+            }
         }
         .tint(mq.accent)
+        .linkPromptHost(controller)
         .task { await controller.loadOrCreateManager() }
         .onReceive(controller.$state) { st in
             if st == .absent { showSetup = true }
@@ -57,6 +63,7 @@ private struct RootView: View {
         .fullScreenCover(isPresented: $showSetup) {
             MqThemeRoot {
                 SetupTab(controller: controller, availability: availability) { showSetup = false }
+                    .linkPromptHost(controller)
             }
         }
     }

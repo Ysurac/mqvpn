@@ -22,6 +22,7 @@
 #ifndef MQVPN_CONTROL_SOCKET_H
 #define MQVPN_CONTROL_SOCKET_H
 
+#include "addr_pool.h"
 #include "libmqvpn.h"
 
 /* Forward-decl so consumers that only want CTRL_MAX_RESP_BYTES (e.g.
@@ -32,9 +33,11 @@ struct event_base;
 
 /* Maximum response size: 512 bytes per (client, path) pair. Worst-case
  * get_status with 64 clients on 8 paths produced ~210 KB against 256 KB; it
- * scales linearly in both caps (~1 MB budget at 253 x 8, ~2 MB at 253 x 16).
- * The exact bound is verified by tests/test_control_socket.c. */
-#define CTRL_MAX_RESP_BYTES (MQVPN_MAX_USERS * MQVPN_MAX_PATHS * 512)
+ * scales linearly in both caps (~1 MiB budget at 254 x 8, upstream's size,
+ * ~2 MiB at 254 x 16 on Linux x86_64). The buffer is on the heap. The exact
+ * bound is verified by tests/test_control_socket.c; --status reads up to
+ * STATUS_BUF_MAX (src/platform/posix/status.c). */
+#define CTRL_MAX_RESP_BYTES (MQVPN_ADDR_POOL_MAX * MQVPN_MAX_PATHS * 512)
 
 typedef struct ctrl_socket_s ctrl_socket_t;
 

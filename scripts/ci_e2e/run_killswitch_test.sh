@@ -160,6 +160,135 @@ if ! kill -0 "$SERVER_PID" 2>/dev/null; then
 fi
 echo "Server running (PID $SERVER_PID)"
 
+# Stop cases (upstream #529): a client that is stopped must take its kill
+# switch down, whatever stops it. Each case: bring the tunnel up, stop the
+# client, expect a normal exit (not death by the signal) and no kill switch
+# rule left.
+# start_ks_client <stdout-and-stderr target> [launcher]: sets CLIENT_PID.
+start_ks_client() {
+    ip netns exec vpn-client ${2:-} "$MQVPN" \
+        --mode client \
+        --server 192.168.100.2:4433 \
+        --auth-key "$PSK" \
+        --insecure \
+        --kill-switch \
+        --no-reconnect \
+        --log-level debug > "$1" 2>&1 &
+    CLIENT_PID=$!
+}
+
+# Every kill switch rule and chain, in both address families.
+ks_rules() {
+    { ip netns exec vpn-client iptables-save 2>/dev/null
+      ip netns exec vpn-client ip6tables-save 2>/dev/null; } |
+        awk '/mqvpn-ks:|MQVPN-KS-/' || true
+}
+
+# expect_clean_stop <label> <log file> <command that stops $CLIENT_PID>
+expect_clean_stop() {
+    local label="$1" log="$2" stop_cmd="$3" rc=0 left up=0
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        if ip netns exec vpn-client ping -c 1 -W 1 172.16.0.2 >/dev/null 2>&1; then
+            up=1
+            break
+        fi
+        sleep 1
+    done
+    if [ "$up" -eq 0 ] || [ -z "$(ks_rules)" ]; then
+        echo "=== Stop by ${label}: FAIL — tunnel or kill switch never came up ==="
+        cat "$log"
+        exit 1
+    fi
+    eval "$stop_cmd"
+    wait "$CLIENT_PID" 2>/dev/null || rc=$?
+    CLIENT_PID=""
+    left=$(ks_rules)
+    if [ "$rc" -ne 0 ] || [ -n "$left" ]; then
+        echo "=== Stop by ${label}: FAIL — exit code ${rc}, rules left: ==="
+        echo "${left:-(none)}"
+        cat "$log"
+        exit 1
+    fi
+    echo "=== Stop by ${label}: PASS ==="
+}
+
+echo ""
+echo "=== Stop by SIGHUP (terminal or SSH session gone) ==="
+start_ks_client "${WORK_DIR}/client_hup.log"
+expect_clean_stop "SIGHUP" "${WORK_DIR}/client_hup.log" 'kill -HUP "$CLIENT_PID"'
+
+echo ""
+echo "=== SIGHUP under nohup does not stop the client ==="
+start_ks_client "${WORK_DIR}/client_nohup.log" nohup
+# The final kill fails, and so does the case, if SIGHUP already stopped it.
+expect_clean_stop "SIGTERM after an ignored SIGHUP" "${WORK_DIR}/client_nohup.log" \
+    'kill -HUP "$CLIENT_PID"; sleep 1; kill "$CLIENT_PID" || rc=1'
+
+echo ""
+echo "=== Stop by SIGTERM after the log reader is gone (mqvpn | tee) ==="
+mkfifo "${WORK_DIR}/log.fifo"
+cat "${WORK_DIR}/log.fifo" > "${WORK_DIR}/client_pipe.log" &
+LOG_READER_PID=$!
+start_ks_client "${WORK_DIR}/log.fifo"
+expect_clean_stop "SIGTERM with a dead log pipe" "${WORK_DIR}/client_pipe.log" \
+    'kill "$LOG_READER_PID"; wait "$LOG_READER_PID" 2>/dev/null || true; kill "$CLIENT_PID"'
+
+echo ""
+echo "=== A killed client's kill switch is removed by the next client ==="
+# SIGKILL leaves the rules in place (the host stays blocked, as it should).
+# The next client has another pid; it must take the old rules away, or they
+# outlive it and block the host after a clean exit.
+start_ks_client "${WORK_DIR}/client_killed.log"
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    ip netns exec vpn-client ping -c 1 -W 1 172.16.0.2 >/dev/null 2>&1 && break
+    sleep 1
+done
+kill -9 "$CLIENT_PID"
+wait "$CLIENT_PID" 2>/dev/null || true
+CLIENT_PID=""
+if [ -z "$(ks_rules)" ]; then
+    echo "=== Killed client: FAIL — SIGKILL left no kill switch rule to recover ==="
+    cat "${WORK_DIR}/client_killed.log"
+    exit 1
+fi
+start_ks_client "${WORK_DIR}/client_after_kill.log"
+expect_clean_stop "SIGTERM after a killed client" "${WORK_DIR}/client_after_kill.log" \
+    'kill "$CLIENT_PID"'
+if ! grep -q "was left by a client that is gone" "${WORK_DIR}/client_after_kill.log"; then
+    echo "=== Killed client: FAIL — the next client did not report the leftover ==="
+    cat "${WORK_DIR}/client_after_kill.log"
+    exit 1
+fi
+
+echo ""
+echo "=== A running client's kill switch survives another client starting ==="
+start_ks_client "${WORK_DIR}/client_live.log"
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    ip netns exec vpn-client ping -c 1 -W 1 172.16.0.2 >/dev/null 2>&1 && break
+    sleep 1
+done
+# No server on this port, and the running kill switch drops the attempt.
+# Started under another name: the running client is recognised by its pid,
+# not by what the two binaries are called.
+ln -s "$MQVPN" "${WORK_DIR}/mqvpn-other"
+ip netns exec vpn-client "${WORK_DIR}/mqvpn-other" --mode client --server 192.168.100.2:4499 \
+    --auth-key "$PSK" --insecure --log-level debug > "${WORK_DIR}/client_other.log" 2>&1 &
+OTHER_PID=$!
+sleep 2
+stop_and_check_sanitizer "$OTHER_PID" "second client" "${WORK_DIR}/client_other.log"
+if [ "$(ks_rules | awk -v c=":MQVPN-KS-${CLIENT_PID}" '$1 == c' | wc -l)" -ne 2 ] ||
+        ip netns exec vpn-client ping -c 1 -W 1 192.168.100.2 >/dev/null 2>&1 ||
+        ! grep -q "kill switch MQVPN-KS-${CLIENT_PID} is kept, pid ${CLIENT_PID} is running" \
+            "${WORK_DIR}/client_other.log"; then
+    echo "=== Running client: FAIL — its kill switch was touched or not reported ==="
+    ks_rules
+    cat "${WORK_DIR}/client_other.log"
+    exit 1
+fi
+expect_clean_stop "SIGTERM after another client started" "${WORK_DIR}/client_live.log" \
+    'kill "$CLIENT_PID"'
+
+echo ""
 echo "=== Starting VPN client with --kill-switch --no-reconnect ==="
 ip netns exec vpn-client "$MQVPN" \
     --mode client \
@@ -467,3 +596,39 @@ if ip netns exec vpn-client iptables -S 2>/dev/null | grep -q "MQVPN-KS-"; then
     exit 1
 fi
 echo "=== Test 7: PASS ==="
+
+echo ""
+echo "=== Test 8: Kill switch rules that cannot be removed are reported ==="
+# An iptables that refuses to remove anything while the flag file exists.
+mkdir "${WORK_DIR}/shim"
+cat > "${WORK_DIR}/shim/iptables" <<SHIM
+#!/bin/sh
+if [ -e "${WORK_DIR}/ks-fail" ]; then
+    case " \$* " in *" -D "*|*" -F "*|*" -X "*) exit 4 ;; esac
+fi
+exec "$(command -v iptables)" "\$@"
+SHIM
+chmod +x "${WORK_DIR}/shim/iptables"
+start_ks_client "${WORK_DIR}/client_stuck.log" "env PATH=${WORK_DIR}/shim:${PATH}"
+if ! wait_tunnel 15; then
+    echo "=== Test 8 (Tunnel up): FAIL ==="
+    cat "${WORK_DIR}/client_stuck.log"
+    exit 1
+fi
+touch "${WORK_DIR}/ks-fail"
+rc=0
+kill "$CLIENT_PID"
+wait "$CLIENT_PID" 2>/dev/null || rc=$?
+CLIENT_PID=""
+rm "${WORK_DIR}/ks-fail"
+if [ "$rc" -ne 1 ] || [ -z "$(ks_rules)" ] ||
+        ! grep -q "kill switch rules could not be removed" "${WORK_DIR}/client_stuck.log" ||
+        ! grep -q "exiting: cleanup failed" "${WORK_DIR}/client_stuck.log" ||
+        grep -q "kill switch rules removed" "${WORK_DIR}/client_stuck.log" ||
+        grep -qE "$_SANITIZER_RE" "${WORK_DIR}/client_stuck.log"; then
+    echo "=== Test 8: FAIL — exit code ${rc}, rules left: ==="
+    ks_rules
+    cat "${WORK_DIR}/client_stuck.log"
+    exit 1
+fi
+echo "=== Test 8: PASS ==="

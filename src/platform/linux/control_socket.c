@@ -68,12 +68,15 @@
  *    "gap_reset_count":N,"ack_demote_count":N,"too_late_drop_count":N,
  *    "too_far_ahead_drop_count":N,"duplicate_drop_count":N,"pool_drop_count":N,
  *    "per_flow_limit_drop_count":N,"reset_discard_count":N,"delivered_count":N,
+ *    "window_slide_count":N,
  *    "added_latency_p99_ms":F,"added_latency_max_ms":F,
  *    "added_latency_buffered_p99_ms":F}}
  */
 
 #include "control_socket.h"
 #include "platform_internal.h"
+#include "addr_pool.h" /* MQVPN_ADDR_POOL_MAX, the most clients a server holds */
+#include "json_stats.h"
 #include "json_util.h"
 #include "log.h"
 
@@ -88,7 +91,9 @@
                                mqvpn_internal_client_reinject_t,
                                mqvpn_server_get_client_reinject,
                                mqvpn_internal_client_sched_t,
-                               mqvpn_server_get_client_sched */
+                               mqvpn_server_get_client_sched,
+                               mqvpn_internal_client_dedup_t,
+                               mqvpn_server_get_client_dedup */
 
 #include <stdlib.h>
 #include <string.h>
@@ -279,16 +284,25 @@ ctrl_cmd_add_user(yyjson_val *req, char *resp, size_t resp_len, ctrl_socket_t *c
     mqvpn_server_t *server = cs->server;
     char name[64] = {0}, key[256] = {0}, fixed_ip[20] = {0};
     yyjson_val *name_val = yyjson_obj_get(req, "name");
+    yyjson_val *ip_val = yyjson_obj_get(req, "ip");
+    char ip[16] = {0};
     if (json_copy_str(name_val, name, sizeof(name)) < 0 ||
         ctrl_get_str(req, "key", key, sizeof(key)) < 0)
         return ctrl_error(resp, resp_len, "name and key required");
     if (!key[0]) return ctrl_error(resp, resp_len, "name and key required");
     if (yyjson_get_len(name_val) >= sizeof(name))
         return ctrl_error(resp, resp_len, "name exceeds 63 bytes");
+    /* A 16+ byte value is never a dotted quad; refuse it rather than cut it. */
+    if (ip_val && (yyjson_get_len(ip_val) >= sizeof(ip) ||
+                   json_copy_str(ip_val, ip, sizeof(ip)) < 0))
+        return ctrl_error(resp, resp_len, "ip must be an IPv4 address string");
 
     if (yyjson_obj_get(req, "fixed_ip") &&
         ctrl_get_str(req, "fixed_ip", fixed_ip, sizeof(fixed_ip)) < 0)
         return ctrl_error(resp, resp_len, "fixed_ip invalid or unavailable");
+    /* "ip" is upstream mqvpn's name for fixed_ip; fixed_ip wins if both. */
+    if (!yyjson_obj_get(req, "fixed_ip") && ip[0])
+        snprintf(fixed_ip, sizeof(fixed_ip), "%s", ip);
 
     /* Atomic: with a fixed_ip, nothing is committed unless the address is
      * accepted. An existing user gets the fixed_ip applied first, so a
@@ -432,15 +446,7 @@ ctrl_cmd_get_stats(yyjson_val *req, char *resp, size_t resp_len, ctrl_socket_t *
     ok &= yyjson_mut_obj_add_uint(doc, root, "dgram_recv", st.dgram_recv);
     ok &= yyjson_mut_obj_add_uint(doc, root, "dgram_lost", st.dgram_lost);
     ok &= yyjson_mut_obj_add_uint(doc, root, "dgram_acked", st.dgram_acked);
-    ok &= yyjson_mut_obj_add_uint(doc, root, "pkts_lane_tcp", st.pkts_lane_tcp);
-    ok &= yyjson_mut_obj_add_uint(doc, root, "pkts_lane_dgram", st.pkts_lane_dgram);
-    ok &= yyjson_mut_obj_add_uint(doc, root, "pkts_lane_raw", st.pkts_lane_raw);
-    ok &= yyjson_mut_obj_add_uint(doc, root, "pkts_lane_tcp_dropped",
-                                  st.pkts_lane_tcp_dropped);
-    ok &= yyjson_mut_obj_add_uint(doc, root, "tcp_flows_active", st.tcp_flows_active);
-    ok &= yyjson_mut_obj_add_uint(doc, root, "tcp_flows_total", st.tcp_flows_total);
-    ok &= yyjson_mut_obj_add_uint(doc, root, "tcp_flows_rejected", st.tcp_flows_rejected);
-    ok &= yyjson_mut_obj_add_uint(doc, root, "raw_markers_active", st.raw_markers_active);
+    ok &= json_stats_add_hybrid(doc, root, &st);
     /* udp_tx_* from the library (it issues those sends); udp_rx_* from the
      * platform's transport getter (RX offload never crosses the library
      * ABI). datagrams/sends and datagrams/receives are the achieved
@@ -448,8 +454,7 @@ ctrl_cmd_get_stats(yyjson_val *req, char *resp, size_t resp_len, ctrl_socket_t *
      * its own syscall, which the one-shot "udp-gso:"/"udp-gro:" startup
      * markers cannot distinguish because they only report the kernel
      * capability probe. */
-    ok &= yyjson_mut_obj_add_uint(doc, root, "udp_tx_sends", st.udp_tx_sends);
-    ok &= yyjson_mut_obj_add_uint(doc, root, "udp_tx_datagrams", st.udp_tx_datagrams);
+    ok &= json_stats_add_udp_tx(doc, root, &st);
     ok &= yyjson_mut_obj_add_uint(doc, root, "udp_rx_receives", rx_receives);
     ok &= yyjson_mut_obj_add_uint(doc, root, "udp_rx_datagrams", rx_datagrams);
     /* Receive-queue drops on the listen socket (datagrams, or whole GRO
@@ -469,16 +474,17 @@ ctrl_cmd_get_status(yyjson_val *req, char *resp, size_t resp_len, ctrl_socket_t 
     mqvpn_server_t *server = cs->server;
     platform_ctx_t *cli_ctx = cs->cli_ctx;
     (void)req;
-    /* static: MQVPN_MAX_USERS full client records are ~500 KB, too much for
-     * the stack. The control socket runs on the single libevent loop and
+    /* static: one full client record per session the server can hold
+     * (MQVPN_ADDR_POOL_MAX; MQVPN_MAX_USERS caps configured users), ~500 KB,
+     * too much for the stack. The control socket runs on the single libevent loop and
      * dispatch() never re-enters, so one buffer is enough. */
-    static mqvpn_client_info_t clients[MQVPN_MAX_USERS];
+    static mqvpn_client_info_t clients[MQVPN_ADDR_POOL_MAX];
     int n_clients = 0;
 
     /* Index-aligned with clients[] above — contract is on
      * mqvpn_server_get_client_reinject() in mqvpn_internal.h. Matched by
      * path_id below anyway, not by array position alone. */
-    static mqvpn_internal_client_reinject_t reinj[MQVPN_MAX_USERS];
+    static mqvpn_internal_client_reinject_t reinj[MQVPN_ADDR_POOL_MAX];
     int n_reinj = 0;
 
     /* Client mode: mqvpn_server_get_client_info(NULL, ...) always yields
@@ -496,23 +502,30 @@ ctrl_cmd_get_status(yyjson_val *req, char *resp, size_t resp_len, ctrl_socket_t 
             if (n_reinj < 0) n_reinj = 0;
         }
     } else {
-        mqvpn_server_get_client_info(server, clients, MQVPN_MAX_USERS, &n_clients);
-        n_reinj = mqvpn_server_get_client_reinject(server, reinj, MQVPN_MAX_USERS);
+        mqvpn_server_get_client_info(server, clients, MQVPN_ADDR_POOL_MAX, &n_clients);
+        n_reinj = mqvpn_server_get_client_reinject(server, reinj, MQVPN_ADDR_POOL_MAX);
         if (n_reinj < 0) n_reinj = 0;
     }
 
     /* Same index alignment, see mqvpn_server_get_client_sched(). Client
      * mode has no server: its one entry carries its own scheduler. */
-    mqvpn_internal_client_sched_t sched[MQVPN_MAX_USERS];
+    mqvpn_internal_client_sched_t sched[MQVPN_ADDR_POOL_MAX];
     int n_sched = 0;
     if (cli_ctx) {
+        memset(&sched[0], 0, sizeof(sched[0])); /* no vpn_ip/vpn_ip6 here */
         snprintf(sched[0].scheduler, sizeof(sched[0].scheduler), "%s",
                  mqvpn_client_scheduler_label(cli_ctx->client));
         n_sched = n_clients;
     } else {
-        n_sched = mqvpn_server_get_client_sched(server, sched, MQVPN_MAX_USERS);
+        n_sched = mqvpn_server_get_client_sched(server, sched, MQVPN_ADDR_POOL_MAX);
         if (n_sched < 0) n_sched = 0;
     }
+
+    /* Same index alignment, see mqvpn_server_get_client_dedup(). */
+    mqvpn_internal_client_dedup_t dedup[MQVPN_ADDR_POOL_MAX];
+    int n_dedup = 0;
+    if (mqvpn_server_get_client_dedup(server, dedup, MQVPN_ADDR_POOL_MAX, &n_dedup) != 0)
+        n_dedup = 0;
 
     uint64_t now = 0;
     struct timeval tv;
@@ -536,11 +549,19 @@ ctrl_cmd_get_status(yyjson_val *req, char *resp, size_t resp_len, ctrl_socket_t 
         yyjson_mut_val *jc = yyjson_mut_arr_add_obj(doc, jclients);
         ok &= yyjson_mut_obj_add_strcpy(doc, jc, "user", ci->username);
         ok &= yyjson_mut_obj_add_strcpy(doc, jc, "endpoint", ci->endpoint);
+        ok &= yyjson_mut_obj_add_strcpy(doc, jc, "vpn_ip",
+                                        i < n_sched ? sched[i].vpn_ip : "");
+        ok &= yyjson_mut_obj_add_strcpy(doc, jc, "vpn_ip6",
+                                        i < n_sched ? sched[i].vpn_ip6 : "");
         ok &= yyjson_mut_obj_add_strcpy(doc, jc, "scheduler",
                                         i < n_sched ? sched[i].scheduler : "unknown");
         ok &= yyjson_mut_obj_add_uint(doc, jc, "connected_sec", conn_sec);
         ok &= yyjson_mut_obj_add_uint(doc, jc, "bytes_tx", ci->bytes_tx);
         ok &= yyjson_mut_obj_add_uint(doc, jc, "bytes_rx", ci->bytes_rx);
+        ok &= yyjson_mut_obj_add_uint(doc, jc, "dedup_dropped",
+                                      i < n_dedup ? dedup[i].dedup_dropped : 0);
+        ok &= yyjson_mut_obj_add_uint(doc, jc, "dedup_too_old",
+                                      i < n_dedup ? dedup[i].dedup_too_old : 0);
         ok &= yyjson_mut_obj_add_int(doc, jc, "n_paths", ci->n_paths);
         yyjson_mut_val *jpaths = yyjson_mut_obj_add_arr(doc, jc, "paths");
         ok &= jpaths != NULL;
@@ -694,7 +715,7 @@ ctrl_cmd_get_all_fec_stats(yyjson_val *req, char *resp, size_t resp_len,
      * (Prometheus exporter) to a single call. Same XQC_ENABLE_FEC guard
      * as get_fec_stats — we surface "fec not built" so the consumer can
      * stop probing for the rest of the scrape. */
-    mqvpn_internal_fec_entry_t entries[MQVPN_MAX_USERS];
+    mqvpn_internal_fec_entry_t entries[MQVPN_ADDR_POOL_MAX];
     int n;
 
     /* Client mode: at most one entry, this client's own connection. */
@@ -714,7 +735,7 @@ ctrl_cmd_get_all_fec_stats(yyjson_val *req, char *resp, size_t resp_len,
             n = 0;
         }
     } else {
-        n = mqvpn_server_get_all_fec_stats(server, entries, MQVPN_MAX_USERS);
+        n = mqvpn_server_get_all_fec_stats(server, entries, MQVPN_ADDR_POOL_MAX);
         if (n < 0) return ctrl_error(resp, resp_len, "fec not built");
     }
 
@@ -788,6 +809,7 @@ ctrl_cmd_get_reorder_stats(yyjson_val *req, char *resp, size_t resp_len,
                                   rs.per_flow_limit_drop_count);
     ok &= yyjson_mut_obj_add_uint(doc, r, "reset_discard_count", rs.reset_discard_count);
     ok &= yyjson_mut_obj_add_uint(doc, r, "delivered_count", rs.delivered_count);
+    ok &= yyjson_mut_obj_add_uint(doc, r, "window_slide_count", rs.window_slide_count);
     ok &= ctrl_add_ms(doc, r, "added_latency_p99_ms",
                       mqvpn_reorder_latency_percentile(&rs, 0.99));
     ok &=

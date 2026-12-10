@@ -93,6 +93,42 @@ MinRTT sends each packet on the path with the lowest current RTT. It is simpler 
 --scheduler minrtt
 ```
 
+### Failover
+
+One path carries all traffic. Backup paths are kept up, but carry no data, no
+probes and no keep-alive PING while the primary works. When the primary stops
+delivering, traffic moves to a backup; when the primary comes back, traffic
+moves back to it. Use it when a backup link is metered or slow (e.g., wired
+primary with an LTE backup).
+
+```bash
+sudo ./build/mqvpn --mode client --server 203.0.113.1:443 \
+    --auth-key <key> --scheduler failover --request-server-scheduler \
+    --path eth0 --backup-path wwan0
+```
+
+```ini
+[Multipath]
+Scheduler = failover
+RequestServerScheduler = true
+Path = eth0
+BackupPath = wwan0
+```
+
+- With no `--backup-path` / `BackupPath`, the first path is the primary and
+  every later path is a backup. With `BackupPath` entries, every `Path` is a
+  primary: traffic is spread over the primaries like `minrtt`, and the
+  backups are used only when no primary works.
+- A path keeps its role when it goes down and comes back: a primary that
+  returns carries the traffic again.
+- The download direction follows the server's scheduler: set
+  `Scheduler = failover` on the server, or `AllowClientScheduler = true` on
+  the server and `RequestServerScheduler = true` on the client. A server with
+  `Scheduler = backup_fec` does not apply the client's request, so downloads
+  keep `backup_fec`.
+- A primary that loses every packet while its link stays up is detected after
+  a few probe timeouts, typically well under a second on a 10 ms path.
+
 ### Backup FEC (experimental)
 
 Sends regular traffic on the AVAILABLE path and FEC repair symbols on the
@@ -111,8 +147,9 @@ waiting for retransmission RTTs.
 
 - Single-path setups (no standby path = no place for repair symbols)
 - High-bandwidth scenarios where you want bandwidth aggregation (use `wlb` instead)
-- Both endpoints must be on mqvpn ≥ 0.4.0 with FEC build enabled
-  (`-DXQC_ENABLE_FEC=ON -DXQC_ENABLE_XOR=ON`)
+
+**Requirements**: Both endpoints must be on mqvpn ≥ 0.4.0 with FEC build enabled
+(`-DXQC_ENABLE_FEC=ON -DXQC_ENABLE_XOR=ON`).
 
 **Tuning**: Default config uses XOR FEC with ~33% per-block overhead (see
 `src/mqvpn_scheduler.h` `MQVPN_FEC_*` macros). No CLI flags exposed for FEC
@@ -129,6 +166,7 @@ throughput vs WLB across loss rates 1%–10%.
 | Inner UDP needing single-path delivery | **`wlb_udp_pin`** |
 | Latency-sensitive applications | MinRTT (trades off bandwidth aggregation; for live streams, consider [redundant mode](#redundant-mode)) |
 | Combinations of poor-quality links | MinRTT + [Hybrid Mode](./hybrid-mode) (consider adding Reinjection or the reorder buffer as needed) |
+| Metered or slow backup, used only when the primary fails | `failover` |
 | Lossy primary + reliable standby (experimental) | `backup_fec` |
 
 
@@ -224,17 +262,40 @@ On Android, turn on the **Redundant Mode** switch (the port list is the
   such losses, which can leave the connection too slow to carry the full
   stream. `bbr` keeps its speed. In our benchmarks, `bbr` performed better
   with redundant mode.
-- **Duplicates reach the application**: mqvpn does not remove the extra
-  copies, so the receiving application sees every packet more than once. SRT
-  and similar protocols discard duplicates; check that your application does
-  before using this mode for other UDP traffic.
+- **Copies are removed at the server**: when both ends run a version that
+  supports it, the client puts a 4-byte header with a sequence number on each
+  packet, and the server forwards the first copy that arrives and drops the
+  rest. The application behind the server sees each packet once. This is on by
+  default; set `RedundantDedup = false` on either end to turn it off. If either
+  end is older, the copies reach the application, so it sees every packet more
+  than once. SRT and similar protocols discard duplicates; check that your
+  application does before using this mode for other UDP traffic.
+- **Smaller tunnel MTU**: the 4-byte header makes the client's tunnel MTU
+  smaller while copies are removed. There is no further reduction when
+  Reorder is also in use, because its larger header already applies and
+  redundant packets do not go through Reorder. If the tunnel has an IPv6
+  address and the header would leave room for less than a 1280-byte packet
+  (the IPv6 minimum MTU), mqvpn does not remove copies on that connection and
+  the client logs
+  `dedup off for this connection: no room for its header above the IPv6 minimum MTU`.
+- **How late a copy can be**: the server remembers the last 262144 packet
+  numbers of each tunnel. Each packet is numbered in the order it is sent. If
+  a packet arrives after the server has already received one whose number is
+  262144 or more higher, the server cannot tell it from a copy and drops it.
+  Numbers of packets lost on the way still count toward the 262144. The
+  server's `get_status` counts these as `dedup_too_old` and the removed copies
+  as `dedup_dropped`. So the number of redundant packets per second times the
+  delay difference between your connections (in seconds) must stay below
+  262144: for example 250,000 packets per second with 1 second of difference,
+  or 50,000 packets per second with 5 seconds, both just under the limit.
 - **Using Reorder together with redundant mode**: outgoing UDP packets covered
   by redundant mode bypass Reorder, so Reorder neither puts them in order nor
   removes their duplicates. With an empty `RedundantPorts` list, all outgoing
   UDP bypasses Reorder. Reorder still follows its settings and rules for other
   traffic and downloads.
 - **Upload only**: it applies to what the client sends. Download traffic is
-  unchanged. The server ignores the setting.
+  unchanged. The server ignores `Redundant`; its only role is removing copies,
+  which `RedundantDedup` controls.
 - A path that is still starting up or has gone down gets no copies. A path
   that falls behind the others gets none until it catches up. If only one path
   is usable, packets are sent once on it.

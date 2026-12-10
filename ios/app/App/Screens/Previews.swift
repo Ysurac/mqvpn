@@ -21,8 +21,8 @@ private enum PreviewData {
                                            requestedScheduler: Scheduler.wlb.rawValue)
 
     static let cards = [
-        PathCard(kind: .wifi, sub: "en0", available: true, active: true, rateBps: 42_000_000, barFraction: 1),
-        PathCard(kind: .cellular, sub: "May use mobile data", available: true, active: true,
+        PathCard(kind: .wifi, sub: "en0", available: true, active: true, connected: true, rateBps: 42_000_000, barFraction: 1),
+        PathCard(kind: .cellular, sub: "May use mobile data", available: true, active: true, connected: true,
                  rateBps: 12_000_000, barFraction: 0.29),
     ]
 
@@ -85,7 +85,7 @@ struct HomeScreen_Previews: PreviewProvider {
 struct PathsScreen_Previews: PreviewProvider {
     static var previews: some View {
         Themed {
-            PathsScreen(live: true, cards: PreviewData.cards, policy: PathPolicy(), editable: false, setPolicy: { _ in })
+            PathsScreen(live: true, cards: PreviewData.cards, policy: PathPolicy(), backupMode: true, editable: false, setPolicy: { _ in })
         }
     }
 }
@@ -104,7 +104,7 @@ struct SettingsScreen_Previews: PreviewProvider {
     static var previews: some View {
         Themed {
             SettingsScreen(form: SettingsForm(draft: PreviewData.draft), events: [], tunnel: nil,
-                           onNavigate: { _ in }, onRunSetup: {})
+                           onNavigate: { _ in }, onRunSetup: {}, onOpenPaths: {}, onPasteLink: {})
         }
     }
 }
@@ -113,7 +113,7 @@ struct SetupScreen_Previews: PreviewProvider {
     static var previews: some View {
         Themed {
             SetupScreen(form: SettingsForm(draft: PreviewData.draft), available: [.wifi, .cellular],
-                        finish: { nil }, onDone: {})
+                        finish: { nil }, onDone: {}, onPasteLink: {})
         }
     }
 }

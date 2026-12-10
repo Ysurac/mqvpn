@@ -20,15 +20,19 @@ check() {
 
     : >"$tmp/calls"
     PATH="$tmp/bin:$PATH" bash "$tmp/mqvpn-server-nat.sh" setup "$tmp/config" >/dev/null
-    cat >"$tmp/expected" <<EOF
-sysctl -w net.ipv4.ip_forward=1
+    : >"$tmp/expected"
+    # A write is expected only when the value read was not already 1.
+    if [ "${NAT_TEST_FWD4:-0}" != 1 ]; then echo 'sysctl -w net.ipv4.ip_forward=1' >>"$tmp/expected"; fi
+    cat >>"$tmp/expected" <<EOF
 iptables -t nat -A POSTROUTING -s $subnet ! -o $tun -j MASQUERADE -m comment --comment mqvpn-server-nat
 iptables -I FORWARD -i $tun -s $subnet -j ACCEPT -m comment --comment mqvpn-server-nat
 iptables -I FORWARD -o $tun -d $subnet -j ACCEPT -m comment --comment mqvpn-server-nat
 EOF
     if [ -n "$subnet6" ]; then
+        if [ "${NAT_TEST_FWD6:-0}" != 1 ]; then
+            echo 'sysctl -w net.ipv6.conf.all.forwarding=1' >>"$tmp/expected"
+        fi
         cat >>"$tmp/expected" <<EOF
-sysctl -w net.ipv6.conf.all.forwarding=1
 ip6tables -I FORWARD -i $tun -s $subnet6 -j ACCEPT -m comment --comment mqvpn-server-nat
 ip6tables -I FORWARD -o $tun -d $subnet6 -j ACCEPT -m comment --comment mqvpn-server-nat
 ip6tables -t nat -A POSTROUTING -s $subnet6 ! -o $tun -j MASQUERADE -m comment --comment mqvpn-server-nat
@@ -124,6 +128,8 @@ EOF
 cat >"$tmp/bin/sysctl" <<'EOF'
 #!/bin/sh
 case "$*" in
+    '-n net.ipv4.ip_forward') echo "${NAT_TEST_FWD4:-0}" ;;
+    '-n net.ipv6.conf.all.forwarding') echo "${NAT_TEST_FWD6:-0}" ;;
     '-w net.ipv4.ip_forward=1'|'-w net.ipv6.conf.all.forwarding=1')
         echo "sysctl $*" >>"$NAT_TEST_DIR/calls" ;;
     *) exit 99 ;;
@@ -149,5 +155,12 @@ for subnet6 in '' 'fd00::/112'; do
     check '10.0.0.0/24' "$subnet6" mqvpn0 ''
     printf '{"tun_name":"","subnet6":"%s"}\n' "$subnet6" >"$tmp/config"
     check '10.0.0.0/24' "$subnet6" mqvpn0 ''
+done
+# Forwarding already on (a container cannot write it): no write.
+printf '{"subnet6":"fd00::/112"}\n' >"$tmp/config"
+for fwd4 in 0 1; do
+    for fwd6 in 0 1; do
+        NAT_TEST_FWD4=$fwd4 NAT_TEST_FWD6=$fwd6 check '10.0.0.0/24' 'fd00::/112' mqvpn0
+    done
 done
 echo 'PASS: NAT uses the shared parser for setup and keeps forwarding on teardown'

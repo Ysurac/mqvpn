@@ -13,8 +13,12 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import com.mqvpn.app.data.DemoSettings
 import com.mqvpn.app.data.SettingsRepository
+import com.mqvpn.app.data.withLink
+import com.mqvpn.sdk.core.model.MqvpnConfig
+import com.mqvpn.sdk.core.model.MqvpnLink
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
@@ -30,6 +34,10 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 
 class SettingsRepositoryTest {
+
+    private companion object {
+        const val PIN = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
 
     @get:Rule
     val tmpFolder = TemporaryFolder()
@@ -84,6 +92,7 @@ class SettingsRepositoryTest {
             serverAddress = "203.0.113.5",
             serverPort = 8443,
             tlsServerName = "vpn.example.com",
+            serverPin = PIN,
             authKey = "another-key",
             insecure = false,
             killSwitch = true,
@@ -98,8 +107,10 @@ class SettingsRepositoryTest {
             pathWifi = false,
             pathCellular = false,
             pathEthernet = false,
+            backupPaths = setOf("WIFI", "ETHERNET"),
             autoReconnect = false,
             scheduler = "WLB",
+            pmtud = true,
         )
 
         repo.save(nonDefault)
@@ -121,6 +132,43 @@ class SettingsRepositoryTest {
 
         val expected = DemoSettings(serverAddress = "198.51.100.9", serverPort = 51820)
         assertEquals(expected, result)
+    }
+
+    @Test
+    fun `server pin without the key is empty`() = runTest(testDispatcher) {
+        val repo = SettingsRepository(newDataStore(newFile()))
+        assertEquals("", repo.settings.first().serverPin)
+    }
+
+    @Test
+    fun `a pin from a link survives save, an unrelated edit and the config JSON`() = runTest(testDispatcher) {
+        val repo = SettingsRepository(newDataStore(newFile()))
+        repo.save(DemoSettings().withLink(MqvpnLink("203.0.113.5", 8443, "a/b=", PIN)))
+        val read = repo.settings.first()
+        assertEquals(PIN, read.serverPin)
+        repo.save(read.copy(killSwitch = true))
+        val again = repo.settings.first()
+        assertEquals(PIN, MqvpnConfig.fromJson(again.toMqvpnConfig().toJson()).serverPin)
+    }
+
+    @Test
+    fun `backup paths without the key are cellular`() = runTest(testDispatcher) {
+        val repo = SettingsRepository(newDataStore(newFile()))
+        assertEquals(setOf("CELLULAR"), repo.settings.first().backupPaths)
+    }
+
+    @Test
+    fun `an empty backup set stays empty`() = runTest(testDispatcher) {
+        val repo = SettingsRepository(newDataStore(newFile()))
+        repo.save(DemoSettings(backupPaths = emptySet()))
+        assertEquals(emptySet<String>(), repo.settings.first().backupPaths)
+    }
+
+    @Test
+    fun `a backup path name this build does not know stays as stored`() = runTest(testDispatcher) {
+        val store = newDataStore(newFile())
+        store.edit { it[stringSetPreferencesKey("backup_paths")] = setOf("WIFI", "NOPE") }
+        assertEquals(setOf("WIFI", "NOPE"), SettingsRepository(store).settings.first().backupPaths)
     }
 
     @Test
@@ -220,8 +268,10 @@ class SettingsRepositoryTest {
             pathWifi = false,
             pathCellular = false,
             pathEthernet = false,
+            backupPaths = setOf("WIFI", "ETHERNET"),
             autoReconnect = false,
             scheduler = "WLB",
+            pmtud = true,
         )
 
         repo.save(nonDefault)

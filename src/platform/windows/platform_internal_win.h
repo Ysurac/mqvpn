@@ -16,6 +16,8 @@
 #  include "libmqvpn.h"
 #  include "mqvpn_bind_winsock.h"
 #  include "tun_wintun.h"
+#  include "../common/mgmt_obs.h"
+#  include "mgmt_win_charset.h"
 
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
@@ -36,6 +38,8 @@
 #  endif
 
 typedef struct platform_win_ctx platform_win_ctx_t;
+struct mgmt_provider;
+struct session_ctl; /* session_ctl.h */
 
 /* One platform path slot — the Windows sibling of the POSIX platform_path_t
  * (src/platform/posix/platform_internal.h): the socket this platform owns
@@ -57,6 +61,7 @@ typedef struct platform_win_ctx platform_win_ctx_t;
 typedef struct platform_path {
     platform_win_ctx_t *p;      /* back pointer: the read event's arg is the slot */
     char iface[IFNAMSIZ];       /* adapter FriendlyName, "" = any; kept across drops */
+    int backup;                 /* MQVPN_PATH_FLAG_BACKUP; kept across drops */
     SOCKET sock;                /* INVALID_SOCKET = the platform holds no open socket */
     struct event *ev;           /* read event; non-NULL implies a socket */
     mqvpn_path_handle_t handle; /* last successfully registered incarnation */
@@ -71,6 +76,11 @@ typedef struct platform_path {
 
 struct platform_win_ctx {
     mqvpn_client_t *client;
+
+    /* Management endpoint: what the session reports that the client cannot
+     * be asked for. obs and sctl survive client_ctx_reset(). */
+    mgmt_obs_t obs;
+    struct session_ctl *sctl; /* always set while the loop can run */
 
     /* Event loop */
     struct event_base *eb;
@@ -134,26 +144,36 @@ struct platform_win_ctx {
     /* Shutdown */
     int shutting_down;
     int fatal_error; /* PLATFORM_FATAL_* below; forces exit code != 0 */
-
-    /* Ctrl+C bridge: the console-control handler runs on a Windows-spawned
-     * thread, and every mqvpn_client_* call must stay on the loop thread
-     * (libmqvpn.h single-thread contract). The handler only pokes
-     * wake_pair[1]; ev_wake fires on_shutdown_wake on the loop thread,
-     * which performs the actual disconnect — the Windows analogue of the
-     * Linux in-loop evsignal pattern. */
-    evutil_socket_t wake_pair[2]; /* [0]=loop-side read, [1]=handler-side write */
-    struct event *ev_wake;
 };
 
-/* fatal_error causes (same names as the POSIX platform_internal.h).
- * TUNNEL_SETUP: the host side of the tunnel could not be set up, or its kill
- * switch torn down. PATH_RELEASE: the library refused a transport release
- * the platform reported right after its own drop/remove of that path — an
- * invariant violation (net_mon.c). CLOSED: the client reached CLOSED without
- * a shutdown of ours — the connection ended and will not be retried. */
+/* fatal_error causes (same names as the POSIX platform_internal.h, plus
+ * CLEANUP). TUNNEL_SETUP: the host side of the tunnel could not be set up.
+ * PATH_RELEASE: the library refused a transport release the platform
+ * reported right after its own drop/remove of that path — an invariant
+ * violation (net_mon.c). CLOSED: the client reached CLOSED without a
+ * shutdown of ours — the connection ended and will not be retried. CLEANUP:
+ * the kill switch could not be torn down; only process exit clears it. */
 #  define PLATFORM_FATAL_TUNNEL_SETUP 1
 #  define PLATFORM_FATAL_PATH_RELEASE 2
 #  define PLATFORM_FATAL_CLOSED       3
+#  define PLATFORM_FATAL_CLEANUP      4
+
+/* How win_platform_run_client() and the service run the same client
+ * (platform_windows.c). on_ready(ctx) is called once, when the event loop is
+ * about to run. In persistent mode that is only after the management
+ * endpoint opened (a failed endpoint ends the process before the loop); a
+ * non-persistent client also runs the loop, and calls on_ready, when its
+ * endpoint failed. service: install no console Ctrl+C handler, and report
+ * the stop to the service control manager. */
+typedef struct {
+    void (*on_ready)(void *ctx);
+    void *ctx;
+    int service;
+} win_run_hooks_t;
+
+/* mgmt_provider_win.c — fills *out so the management protocol core reads this
+ * client. p must outlive the management endpoint. */
+void mgmt_provider_win_init(struct mgmt_provider *out, platform_win_ctx_t *p);
 
 /* routing.c */
 int win_setup_routes(platform_win_ctx_t *p);

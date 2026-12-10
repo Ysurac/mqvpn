@@ -36,6 +36,8 @@ export const ja: LocaleSpecificConfig<DefaultTheme.Config> & { label: string; la
             { text: '設定', link: '/ja/guide/configuration' },
             { text: 'マルチパス', link: '/ja/guide/multipath' },
             { text: 'ハイブリッドモード', link: '/ja/guide/hybrid-mode' },
+            { text: 'mqvpnctl', link: '/ja/guide/mqvpnctl' },
+            { text: 'デスクトップ用サービス', link: '/ja/guide/desktop-service' },
             { text: 'アーキテクチャ', link: '/ja/guide/architecture' },
           ],
         },

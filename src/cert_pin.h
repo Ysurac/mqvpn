@@ -55,4 +55,22 @@ int mqvpn_cert_pin_match(const uint8_t digest[MQVPN_PIN_LEN],
 int mqvpn_cert_pin_check_ssl(void *ssl, const uint8_t pins[][MQVPN_PIN_LEN], int n,
                              char *got_b64, size_t got_b64_len);
 
+/* TLS key-exchange groups, most preferred first: the hybrid post-quantum
+ * X25519MLKEM768 leads, classical groups keep older peers working. Both
+ * lists are chosen so that no pairing with an older mqvpn needs a TLS 1.3
+ * HelloRetryRequest, which the xquic handshake does not complete:
+ * - BoringSSL picks the group in the SERVER's order, whatever key shares
+ *   the client sent.
+ * - A BoringSSL client sends two shares: its first group and its first
+ *   classical one. Ours: X25519MLKEM768 and X25519. Not offering P-256
+ *   makes an older server (P-256 first) pick X25519, whose share is there.
+ * - Older clients (P-256 first) send a P-256 share; the server lists
+ *   P-256 right after X25519MLKEM768 so it picks P-256 for them. */
+#define MQVPN_TLS_GROUPS_CLIENT "X25519MLKEM768:X25519"
+#define MQVPN_TLS_GROUPS_SERVER "X25519MLKEM768:P-256:X25519:P-384:P-521"
+
+/* Name of the key-exchange group ssl (an SSL *, after the handshake)
+ * negotiated, e.g. "X25519MLKEM768"; "unknown" when there is none. */
+const char *mqvpn_tls_group_name(void *ssl);
+
 #endif /* MQVPN_CERT_PIN_H */
