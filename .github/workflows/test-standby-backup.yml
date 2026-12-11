@@ -82,8 +82,7 @@ jobs:
           mkdir -p build && cd build
           cmake -DCMAKE_BUILD_TYPE=Release \
                 -DSSL_TYPE=boringssl \
-                -DXQC_ENABLE_BBR2=ON \
-                -DCMAKE_C_FLAGS="-Wno-dangling-pointer" ..
+                -DXQC_ENABLE_BBR2=ON ..
           make -j$(nproc)
 
       - name: Build mqvpn (Release + tests)
@@ -151,8 +150,7 @@ jobs:
           mkdir -p build && cd build
           cmake -DCMAKE_BUILD_TYPE=Release \
                 -DSSL_TYPE=boringssl \
-                -DXQC_ENABLE_BBR2=ON \
-                -DCMAKE_C_FLAGS="-Wno-dangling-pointer" ..
+                -DXQC_ENABLE_BBR2=ON ..
           make -j$(nproc)
 
       - name: Build mqvpn (Release)
