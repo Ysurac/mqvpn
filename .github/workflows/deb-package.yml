@@ -25,13 +25,26 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            runner: ubuntu-22.04
+            runner: ubuntu-24.04
           - arch: arm64
-            runner: ubuntu-22.04-arm
+            runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    # The packages are built on Ubuntu 22.04 so that they keep its glibc
+    # 2.35 and libevent-2.1-7 baseline and install on Ubuntu 22.04, Debian 12
+    # and later. GitHub retires the ubuntu-22.04 runners on 2027-04-17
+    # (actions/runner-images#14254), so they are built in an ubuntu:22.04
+    # container on 24.04 runners.
+    container: ubuntu:22.04
     timeout-minutes: 60
 
     steps:
+      # The image has neither the git that actions/checkout needs for the
+      # submodules nor the sudo that the steps below call.
+      - name: Prepare the container
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git sudo
+
       - uses: actions/checkout@v4
         with:
           submodules: recursive
