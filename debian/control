@@ -27,7 +27,7 @@ Description: Multipath QUIC VPN using MASQUE CONNECT-IP
  bandwidth aggregation and seamless failover across multiple interfaces.
  .
  Features:
-  - Multipath (WiFi + LTE, dual ISP) with WLB scheduler
+  - Multipath (Wi-Fi + LTE, dual ISP) with WLB scheduler
   - Standards-based: MASQUE CONNECT-IP (RFC 9484)
   - Dual-stack IPv4 + IPv6 inside the tunnel
   - PSK authentication and per-user credentials
@@ -55,9 +55,11 @@ Description: Multipath QUIC VPN shared library
  Also ships the libxquic.so it links against (bundled xquic fork).
 
 Package: libmqvpn-dev
+Section: libdevel
 Architecture: linux-any
 Depends:
  ${misc:Depends},
  libmqvpn4 (= ${binary:Version})
 Description: Multipath QUIC VPN development files
- Header and static library for building applications against libmqvpn.
+ Headers and the libmqvpn.so link for building applications against
+ libmqvpn.
