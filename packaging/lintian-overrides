@@ -19,3 +19,9 @@ mqvpn: no-manual-page [usr/bin/mqvpnctl]
 # /etc/mqvpn holds PSKs and TLS private keys, so it is 0750 (CMakeLists.txt,
 # packaging/postinst).
 mqvpn: non-standard-dir-perm 0750 != 0755 [etc/mqvpn/]
+
+# The prerm stops every mqvpn-client@ instance and, on removal, disables the
+# enabled ones: deb-systemd-invoke and deb-systemd-helper only handle units
+# that the package itself enables, not the instances of the template that
+# the admin started.
+mqvpn: maintainer-script-calls-systemctl [prerm:*]

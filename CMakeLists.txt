@@ -2052,7 +2052,7 @@ if(DPKG_CMD)
     # (docs/design-decisions.md §13).
     configure_file(packaging/shlibs ${CMAKE_BINARY_DIR}/packaging/shlibs @ONLY)
     set(CPACK_DEBIAN_RUNTIME_PACKAGE_CONTROL_EXTRA
-        "${CMAKE_BINARY_DIR}/packaging/postinst;${CMAKE_SOURCE_DIR}/packaging/postrm;${CMAKE_BINARY_DIR}/packaging/shlibs;${CMAKE_SOURCE_DIR}/packaging/triggers")
+        "${CMAKE_BINARY_DIR}/packaging/postinst;${CMAKE_SOURCE_DIR}/packaging/prerm;${CMAKE_SOURCE_DIR}/packaging/postrm;${CMAKE_BINARY_DIR}/packaging/shlibs;${CMAKE_SOURCE_DIR}/packaging/triggers")
 
     set(CPACK_DEBIAN_SERVER_PACKAGE_NAME "mqvpn-server")
     set(CPACK_DEBIAN_SERVER_FILE_NAME "mqvpn-server_${PROJECT_VERSION}_${DPKG_ARCH}.deb")
