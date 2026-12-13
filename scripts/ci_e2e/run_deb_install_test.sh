@@ -190,7 +190,12 @@ int main(void) { puts(mqvpn_version_string()); return 0; }
 EOF
 check "18: gcc -lmqvpn links" gcc -o "$WORK/devtest" "$WORK/devtest.c" -lmqvpn
 check "18: libmqvpn.so.4 has no undefined symbol" no_undefined_symbols /usr/lib/libmqvpn.so.4
-check "18: the program prints $VERSION" test "$("$WORK/devtest")" = "$VERSION"
+# mqvpn_version_string() is MAJOR.MINOR.PATCH from libmqvpn.h. The deb version
+# is the project() version, which may have a fourth component after the
+# release: CMakeLists.txt here appends the date of the upstream merge
+# (0.22.0.20261208). Compare the release only.
+RELEASE=$(cut -d. -f1-3 <<< "$VERSION")
+check "18: the program prints $RELEASE" test "$("$WORK/devtest")" = "$RELEASE"
 apt_run remove mqvpn-dev || fail "apt-get remove mqvpn-dev"
 check "18: libmqvpn.so.4 stays after the removal of mqvpn-dev" test -e /usr/lib/libmqvpn.so.4
 check "18: the program still runs" "$WORK/devtest"
