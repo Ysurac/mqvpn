@@ -11,6 +11,7 @@
 #   - the control fields of the split (Depends, Breaks, Replaces, conffiles)
 #   - each deb's copyright file and changelog, and the shlibs file and the
 #     ldconfig trigger of libmqvpn.so.4
+#   - the prerm of the mqvpn deb, which stops the mqvpn-client@ instances
 #
 # Usage: scripts/ci_e2e/check_deb_contents.sh BUILD_DIR
 #   BUILD_DIR must be configured with -DCMAKE_INSTALL_PREFIX=/usr, built, and
@@ -130,6 +131,11 @@ if grep -qxF "activate-noawait ldconfig" <<< "$(control_file "$RT" triggers)"; t
     pass "${RT##*/} triggers ldconfig"
 else
     fail "${RT##*/} has no 'activate-noawait ldconfig' trigger"
+fi
+if grep -qF "mqvpn-client@" <<< "$(control_file "$RT" prerm)"; then
+    pass "${RT##*/} prerm stops the mqvpn-client@ instances"
+else
+    fail "${RT##*/} has no prerm that stops the mqvpn-client@ instances"
 fi
 
 # ── conffiles: none, so that no upgrade can stop at a dpkg prompt ───────────
