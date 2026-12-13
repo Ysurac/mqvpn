@@ -15,3 +15,7 @@ mqvpn: shared-library-lacks-version usr/lib/libxquic.so libxquic.so
 # The programs are documented by their --help and on https://docs.mqvpn.org/.
 mqvpn: no-manual-page [usr/bin/mqvpn]
 mqvpn: no-manual-page [usr/bin/mqvpnctl]
+
+# /etc/mqvpn holds PSKs and TLS private keys, so it is 0750 (CMakeLists.txt,
+# packaging/postinst).
+mqvpn: non-standard-dir-perm 0750 != 0755 [etc/mqvpn/]

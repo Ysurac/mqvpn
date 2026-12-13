@@ -14,3 +14,6 @@ mqvpn-server: maintscript-calls-ldconfig [postinst]
 
 # README.Debian and https://docs.mqvpn.org/ document mqvpn-server-info.
 mqvpn-server: no-manual-page [usr/bin/mqvpn-server-info]
+
+# /etc/mqvpn holds PSKs and TLS private keys, so it is 0750 (CMakeLists.txt).
+mqvpn-server: non-standard-dir-perm 0750 != 0755 [etc/mqvpn/]
