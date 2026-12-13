@@ -38,11 +38,25 @@ administrator account. Being allowed to control the service is not enough.
 
 ## Linux
 
-The `mqvpn` deb installs `mqvpn-desktop.service` turned off, and creates the
-`mqvpn` group. To set it up by hand:
+The [mqvpn-desktop](https://github.com/mqvpn/mqvpn-desktop) deb includes its
+own copy of mqvpn and creates the `mqvpn` group. It installs and starts
+`mqvpn-desktop.service`, and sets it to start at boot. Up to 0.23.0 the
+`mqvpn` deb contained the unit; it no longer does.
+
+To set the service up by hand, use the mqvpn Linux release tarball. It
+contains mqvpn, `mqvpnctl`, the unit and `desktop.conf`; the unit runs mqvpn
+from `/usr/local/bin`. mqvpn needs libevent (`libevent-2.1-7t64`, or
+`libevent-2.1-7` on older releases). Run these commands from the directory
+where you unpacked the tarball:
 
 ```bash
-sudo systemctl enable --now mqvpn-desktop
+sudo install -m 755 bin/mqvpn bin/mqvpnctl /usr/local/bin/
+sudo install -m 644 systemd/mqvpn-desktop.service /lib/systemd/system/
+sudo install -D -m 644 share/mqvpn/desktop.conf /usr/local/share/mqvpn/desktop.conf
+sudo groupadd -f --system mqvpn
+sudo systemctl enable mqvpn-desktop
+# Use restart to replace any process left running after upgrading the mqvpn deb.
+sudo systemctl restart mqvpn-desktop
 sudo usermod -aG mqvpn "$USER"
 ```
 
@@ -50,11 +64,6 @@ sudo usermod -aG mqvpn "$USER"
   Until then the app and `mqvpnctl` get `permission denied`.
 - Do not run `mqvpn-client@...` units while the desktop service runs. With
   the default settings they use the same tunnel name, so one of them fails.
-- Upgrading the `mqvpn` package does not restart the desktop service, so an
-  update does not drop your VPN connection. The new version runs from the
-  next restart of the service or of the computer.
-- Removing the `mqvpn` package does not stop or turn off the desktop service.
-  Run `sudo systemctl disable --now mqvpn-desktop` first.
 
 ## macOS
 

@@ -1673,13 +1673,15 @@ install(FILES ${CMAKE_BINARY_DIR}/systemd/mqvpn-client@.service
     DESTINATION lib/systemd/system COMPONENT runtime)
 install(FILES ${CMAKE_BINARY_DIR}/systemd/mqvpn-server.service
     DESTINATION lib/systemd/system COMPONENT server)
-# Resident client for a desktop GUI; not enabled by the package.
+# Resident client for a desktop GUI. Component desktop is in no deb: the
+# mqvpn-desktop deb carries its own mqvpn and takes these two files from the
+# release tarball.
 configure_file(systemd/mqvpn-desktop.service.in
     ${CMAKE_BINARY_DIR}/systemd/mqvpn-desktop.service @ONLY)
 install(FILES ${CMAKE_BINARY_DIR}/systemd/mqvpn-desktop.service
-    DESTINATION lib/systemd/system COMPONENT runtime)
+    DESTINATION lib/systemd/system COMPONENT desktop)
 install(FILES packaging/desktop/desktop-linux.conf
-    DESTINATION share/mqvpn RENAME desktop.conf COMPONENT runtime)
+    DESTINATION share/mqvpn RENAME desktop.conf COMPONENT desktop)
 install(FILES packaging/sysusers.d/mqvpn.conf
     DESTINATION lib/sysusers.d COMPONENT runtime)
 install(FILES systemd/client.conf.example systemd/client.json.example
@@ -1782,6 +1784,9 @@ if(DPKG_CMD)
     set(CPACK_DEBIAN_RUNTIME_PACKAGE_SHLIBDEPS ON)
     # Not Recommends: apt installs those by default, and this one starts a server.
     set(CPACK_DEBIAN_RUNTIME_PACKAGE_SUGGESTS "mqvpn-server")
+    # An mqvpn-desktop deb before 0.2.0 runs mqvpn-desktop.service from this
+    # package, which no longer has it; from 0.2.0 it has its own.
+    set(CPACK_DEBIAN_RUNTIME_PACKAGE_BREAKS "mqvpn-desktop (<< 0.2.0~)")
     set(CPACK_DEBIAN_RUNTIME_DESCRIPTION
         "Multipath QUIC VPN using MASQUE CONNECT-IP (RFC 9484)")
     configure_file(packaging/postinst ${CMAKE_BINARY_DIR}/packaging/postinst @ONLY)

@@ -6,7 +6,7 @@
 # Checks, without installing anything:
 #   - cpack made exactly the mqvpn, mqvpn-server and mqvpn-dev debs
 #   - each file from `cmake --install` is in exactly one deb, so no install()
-#     rule lacks a COMPONENT
+#     rule lacks a COMPONENT; only the two desktop service files are in none
 #   - the server files and the development files are in their new packages
 #   - the control fields of the split (Depends, Breaks, Replaces, conffiles)
 #
@@ -48,7 +48,10 @@ payload "$DEV" > "$work/dev"
 
 # ── Manifest coverage: an untagged install() rule lands in no deb ───────────
 DESTDIR="$work/root" cmake --install "$BUILD_DIR" >/dev/null
-(cd "$work/root" && find . \( -type f -o -type l \) | sed 's|^\./|/|' | sort) > "$work/installed"
+# Component desktop is in no deb: the mqvpn-desktop deb has these files.
+DESKTOP_FILES=(/usr/lib/systemd/system/mqvpn-desktop.service /usr/share/mqvpn/desktop.conf)
+(cd "$work/root" && find . \( -type f -o -type l \) | sed 's|^\./|/|' | sort) \
+    | grep -vxF "${DESKTOP_FILES[@]/#/-e}" > "$work/installed"
 sort "$work/rt" "$work/srv" "$work/dev" > "$work/packaged"
 if diff -u "$work/installed" "$work/packaged" > "$work/manifest.diff"; then
     pass "each installed file is in exactly one deb ($(wc -l < "$work/installed") files)"
@@ -78,11 +81,10 @@ DEV_FILES=(/usr/include/libmqvpn.h /usr/include/mqvpn_bind_posix.h /usr/lib/libm
 expect_in srv mqvpn-server "${SERVER_FILES[@]}" /usr/lib/mqvpn/mqvpn-server-setup /usr/bin/mqvpn-server-info \
     /usr/share/doc/mqvpn-server/README.Debian \
     /usr/share/doc/mqvpn-server/LICENSE /usr/share/doc/mqvpn-server/NOTICE
-expect_not_in rt mqvpn "${SERVER_FILES[@]}" "${DEV_FILES[@]}"
+expect_not_in rt mqvpn "${SERVER_FILES[@]}" "${DEV_FILES[@]}" "${DESKTOP_FILES[@]}"
 expect_in dev mqvpn-dev "${DEV_FILES[@]}" /usr/share/doc/mqvpn-dev/LICENSE /usr/share/doc/mqvpn-dev/NOTICE
 expect_in rt mqvpn /usr/bin/mqvpn /usr/bin/mqvpnctl /usr/lib/libmqvpn.so.4 /usr/lib/libxquic.so \
     /usr/lib/systemd/system/mqvpn-client@.service /etc/mqvpn/client.conf.example \
-    /usr/lib/systemd/system/mqvpn-desktop.service /usr/share/mqvpn/desktop.conf \
     /usr/lib/sysusers.d/mqvpn.conf \
     /etc/mqvpn/client.json.example /usr/share/doc/mqvpn/LICENSE /usr/share/doc/mqvpn/NOTICE \
     /usr/share/doc/mqvpn/NEWS.Debian.gz
@@ -106,6 +108,7 @@ expect_field "$DEV" Depends "mqvpn (= $VERSION)"
 expect_field "$DEV" Breaks "mqvpn (<< "
 expect_field "$DEV" Replaces "mqvpn (<< "
 expect_field "$RT" Suggests "mqvpn-server"
+expect_field "$RT" Breaks "mqvpn-desktop (<< 0.2.0~)"
 split=$(dpkg-deb -f "$SRV" Breaks | sed -n 's/.*mqvpn (<< \([^~)]*\)~).*/\1/p')
 if dpkg --compare-versions "$VERSION" ge "$split"; then
     pass "version $VERSION is at or above the split version $split"

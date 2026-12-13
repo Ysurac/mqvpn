@@ -177,6 +177,9 @@ jobs:
           cp build/mqvpn-nat-config "$STAGING/lib/mqvpn/"
           cp build-tarball/systemd/mqvpn-server.service "$STAGING/systemd/"
           cp build-tarball/systemd/mqvpn-client@.service "$STAGING/systemd/"
+          cp build-tarball/systemd/mqvpn-desktop.service "$STAGING/systemd/"
+          mkdir -p "$STAGING/share/mqvpn"
+          cp packaging/desktop/desktop-linux.conf "$STAGING/share/mqvpn/desktop.conf"
           cp systemd/server.conf.example "$STAGING/etc/mqvpn/"
           cp systemd/client.conf.example "$STAGING/etc/mqvpn/"
           cp LICENSE "$STAGING/"
@@ -215,6 +218,20 @@ jobs:
                    systemd/mqvpn-server.service etc/mqvpn/server.conf.example; do
             if ! tar tzf "$tarball" | grep -qxF "./$f"; then
               echo "::error::tarball is missing $f (install.sh needs it)"
+              exit 1
+            fi
+          done
+
+      # The mqvpn-desktop deb takes its unit and desktop.conf from the tarball.
+      - name: Verify desktop service files in tarball
+        if: matrix.os == 'linux'
+        run: |
+          set -e
+          tarball=$(ls mqvpn_*.tar.gz)
+          listing=$(tar tzf "$tarball")
+          for f in systemd/mqvpn-desktop.service share/mqvpn/desktop.conf; do
+            if ! grep -qxF "./$f" <<<"$listing"; then
+              echo "::error::tarball is missing $f (the mqvpn-desktop deb needs it)"
               exit 1
             fi
           done
