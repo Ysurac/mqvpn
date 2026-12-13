@@ -1,0 +1,16 @@
+# The examples are reference files that each upgrade replaces, not
+# configuration: the debs have no conffiles, so that no upgrade stops at a
+# dpkg prompt (scripts/ci_e2e/check_deb_contents.sh). The docs point to them
+# in /etc/mqvpn.
+mqvpn-server: file-in-etc-not-marked-as-conffile [etc/mqvpn/*.example]
+
+# postinst checks for and runs the files of the packages by path on purpose:
+# install.sh puts copies in /usr/local/bin, which comes first in PATH.
+mqvpn-server: command-with-path-in-maintainer-script /usr/bin/mqvpn (in test syntax) [postinst:*]
+mqvpn-server: command-with-path-in-maintainer-script /usr/bin/mqvpn-server-info (plain script) [postinst:*]
+
+# postinst only prints ldconfig, in its advice to delete the install.sh files.
+mqvpn-server: maintscript-calls-ldconfig [postinst]
+
+# README.Debian and https://docs.mqvpn.org/ document mqvpn-server-info.
+mqvpn-server: no-manual-page [usr/bin/mqvpn-server-info]

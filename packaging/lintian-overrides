@@ -1,0 +1,17 @@
+# The examples are reference files that each upgrade replaces, not
+# configuration: the debs have no conffiles, so that no upgrade stops at a
+# dpkg prompt (scripts/ci_e2e/check_deb_contents.sh). The docs point to them
+# in /etc/mqvpn.
+mqvpn: file-in-etc-not-marked-as-conffile [etc/mqvpn/*.example]
+
+# libmqvpn.so.4 and libxquic.so ship with the client in this package
+# (packaging/NEWS.Debian, 0.20.0); there is no separate library package.
+mqvpn: package-name-doesnt-match-sonames libmqvpn4 libxquic
+
+# xquic and mqvpn ship as a pinned pair, so libxquic.so has no SONAME version
+# (docs/design-decisions.md §13).
+mqvpn: shared-library-lacks-version usr/lib/libxquic.so libxquic.so
+
+# The programs are documented by their --help and on https://docs.mqvpn.org/.
+mqvpn: no-manual-page [usr/bin/mqvpn]
+mqvpn: no-manual-page [usr/bin/mqvpnctl]
