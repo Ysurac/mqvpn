@@ -995,9 +995,10 @@ jobs:
           curl -fsSL --retry 3 -o SHA256SUMS "$base/SHA256SUMS"
           grep -F '  mqvpn_0.19.2_amd64.deb' SHA256SUMS | sha256sum -c --strict
 
-      - name: lintian (advisory)
-        continue-on-error: true
-        run: lintian --no-tag-display-limit debs/*.deb
+      # packaging/lintian-overrides and packaging/server/lintian-overrides hold
+      # the tags that the debs keep on purpose.
+      - name: lintian
+        run: lintian --fail-on error,warning --tag-display-limit 0 debs/*.deb
 
       - name: Deb install, upgrade, remove and purge test
         run: sudo scripts/ci_e2e/run_deb_install_test.sh debs old-deb/mqvpn_0.19.2_amd64.deb
