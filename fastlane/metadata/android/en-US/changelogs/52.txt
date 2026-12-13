@@ -1,0 +1,1 @@
+- Throughput mode: after a connection such as Wi-Fi came back, all traffic could stay on that one connection. It is now spread across the connections again. For downloads, the server needs 0.24.0 or later.
