@@ -1,0 +1,56 @@
+{
+  "test": "aggregate",
+  "env": "netns",
+  "scheduler": "wlb",
+  "timestamp": "2026-12-12T10:41:07+00:00",
+  "netem": {
+    "path_a": {
+      "one_way_delay_ms": 10,
+      "rtt_ms": 20,
+      "rate_mbit": 300
+    },
+    "path_b": {
+      "one_way_delay_ms": 30,
+      "rtt_ms": 60,
+      "rate_mbit": 80
+    }
+  },
+  "theoretical_max_mbps": 380,
+  "results": [
+    {
+      "streams": 1,
+      "single_path_mbps": 256.5,
+      "multipath_mbps": 36.5
+    },
+    {
+      "streams": 2,
+      "single_path_mbps": 260.0,
+      "multipath_mbps": 164.1
+    },
+    {
+      "streams": 4,
+      "single_path_mbps": 262.9,
+      "multipath_mbps": 294.7
+    },
+    {
+      "streams": 8,
+      "single_path_mbps": 262.9,
+      "multipath_mbps": 316.5
+    },
+    {
+      "streams": 16,
+      "single_path_mbps": 262.9,
+      "multipath_mbps": 317.2
+    },
+    {
+      "streams": 32,
+      "single_path_mbps": 262.0,
+      "multipath_mbps": 323.3
+    },
+    {
+      "streams": 64,
+      "single_path_mbps": 259.1,
+      "multipath_mbps": 319.9
+    }
+  ]
+}

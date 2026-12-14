@@ -73,19 +73,15 @@ const latestAggregate = computed(() => {
 
 </ClientOnly>
 
-## Hybrid TCP-lane aggregation (v0.9.0)
+## Hybrid TCP-lane aggregation (v0.23.0)
 
-<p class="section-desc">Symmetric 2×100 Mbit / 25 ms, TCP uplink, <code>iperf3 -P {1,2,4,8,16}</code>, 3 reps.</p>
+<p class="section-desc">Symmetric 2×100 Mbit / 25 ms, TCP uplink, <code>iperf3 -P {1,2,4,8,16,32,64}</code>, 3 reps. Measured on <code>main</code> at <code>f32bf2ae</code>.</p>
 
-The hybrid TCP **stream lane** terminates TCP at the client and relays it in-order over a QUIC STREAM, so even a single flow aggregates both paths — reaching **~187 Mbps** (≈93 % of the 200 Mbps aggregate) at every stream count. Raw multipath (datagram tunneling) instead makes a single flow back off on cross-path reorder, so it only catches up as parallel streams grow (WLB <code>-P 1</code>: 96 → 187 Mbps, **+95 %**).
-
-![Hybrid TCP-lane — MinRTT scheduler](/img/bench-hybrid-minrtt.png)
+The hybrid TCP **stream lane** terminates TCP at the client and relays it in-order over a QUIC STREAM, so even a single flow aggregates both paths — reaching **~183 Mbps** (over 91 % of the 200 Mbps aggregate) at every stream count. Raw multipath (datagram tunneling) averages 90 Mbps with one stream, about the single-path rate, and 164–176 Mbps from two streams up, remaining below hybrid's 182–183 Mbps.
 
 ![Hybrid TCP-lane — WLB scheduler](/img/bench-hybrid-wlb.png)
 
-**Asymmetric paths** — same bench on A = 300 Mbit / 10 ms + B = 80 Mbit / 30 ms (380 Mbps aggregate). Hybrid ON saturates the aggregate on asymmetric paths too — **350–357 Mbps** (≈93 % of 380 Mbps) at <code>-P ≥ 2</code>. Raw multipath never fully recovers here: with WLB the cross-path reorder penalty (20 ms vs 60 ms RTT legs) caps it at 330 Mbps even at 16 streams, and MinRTT keeps everything on the fast path (~275 Mbps) since it only spills when cwnd-blocked. Unlike the symmetric case, the lane's gain therefore persists at every stream count: MinRTT **+29–35 %**, WLB **+26 %** (<code>-P 1</code>) → **+7 %** (<code>-P 16</code>).
-
-![Hybrid TCP-lane, asymmetric paths — MinRTT scheduler](/img/bench-hybrid-asym-minrtt.png)
+**Asymmetric paths** — same bench on A = 300 Mbit / 10 ms + B = 80 Mbit / 30 ms (380 Mbps aggregate). Hybrid ON reaches **347–349 Mbps** (over 91 % of 380 Mbps) at every stream count, a single flow included. Raw multipath needs many parallel streams to get close: a single flow reaches 61 Mbps, below path A alone (265 Mbps); raw multipath passes the single path from 4 streams (299 Mbps) and levels off near 330 Mbps.
 
 ![Hybrid TCP-lane, asymmetric paths — WLB scheduler](/img/bench-hybrid-asym-wlb.png)
 

@@ -4,7 +4,7 @@ The apps show this feature as **TCP boost**. It is configured in the `[Hybrid]` 
 
 Hybrid mode terminates inner TCP connections locally on the client (via an embedded [lwIP](https://savannah.nongnu.org/projects/lwip/) stack) and relays them over a dedicated HTTP/3 request **stream** instead of the datagram CONNECT-IP path.
 
-Why: raw multipath spreads a flow's datagrams across paths, and a single inner TCP flow interprets the resulting cross-path reordering as loss and backs off. The TCP stream lane removes the inner TCP end-to-end assumption — the QUIC stream layer restores ordering — so **even a single TCP flow aggregates the bandwidth of all paths**. In our benchmark a single `iperf3` flow goes from 96 Mbps (raw) to ~187 Mbps (hybrid) on a 2×100 Mbps bond — see [Benchmarks](../benchmarks/#hybrid-tcp-lane-aggregation-v0-9-0).
+Why: raw multipath spreads a flow's datagrams across paths, and a single inner TCP flow interprets the resulting cross-path reordering as loss and backs off. The TCP stream lane removes the inner TCP end-to-end assumption — the QUIC stream layer restores ordering — so **even a single TCP flow aggregates the bandwidth of all paths**. In our benchmark a single `iperf3` flow goes from 90 Mbps (raw) to ~183 Mbps (hybrid) on a 2×100 Mbps bond — see [Benchmarks](../benchmarks/#hybrid-tcp-lane-aggregation-v0-23-0).
 
 The trade-off is a small per-flow overhead (local TCP termination + stream framing) and that the client, not the far endpoint, answers the TCP handshake for relayed flows: a connection the server then fails to open reaches the application as a later reset.
 

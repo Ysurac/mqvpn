@@ -12,6 +12,11 @@
 #   -s  Scheduler: wlb or minrtt (default: wlb)
 #   -p  Comma-separated parallel stream counts (default: 1,2,4,8,16,32,64)
 #       Example: -p 64  or  -p 1,4,16,64
+# Env: REPEAT  runs per stream count (default: 3); the result holds their mean
+#      and each run.
+#      NETEM_A / NETEM_B  tc netem of path A / path B. Default: the asymmetric
+#      pair. The symmetric pair of bench_hybrid_scheduler.sh:
+#      NETEM_A="delay 25ms rate 100mbit limit 2000" NETEM_B="$NETEM_A"
 
 set -e
 
@@ -19,6 +24,9 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "${SCRIPT_DIR}/bench_env_setup.sh"
 
 IPERF_DURATION=10
+REPEAT="${REPEAT:-3}"
+NETEM_A="${NETEM_A:-delay 10ms rate 300mbit}"
+NETEM_B="${NETEM_B:-delay 30ms rate 80mbit}"
 STREAM_COUNTS=(1 2 4 8 16 32 64)
 IPERF_SERVER_PID=""
 
@@ -41,20 +49,25 @@ echo "================================================================"
 echo "  mqvpn Bandwidth Aggregation Benchmark (netns)"
 echo "  Binary:    $MQVPN"
 echo "  Scheduler: $BENCH_SCHEDULER"
-echo "  Streams:   ${STREAM_COUNTS[*]}"
+echo "  Streams:   ${STREAM_COUNTS[*]} (${REPEAT} runs each)"
 echo "  Date:      $(date '+%Y-%m-%d %H:%M')"
 echo "================================================================"
 
 # --- Setup ---
 bench_setup_netns
-bench_apply_netem
+bench_apply_netem "$NETEM_A" "$NETEM_B"
 bench_start_vpn_server
 
 # --- Collect results ---
 # Store results as lines of "streams single_mbps multi_mbps"
 RESULTS_TMP="$(mktemp)"
 
+RUNS=()
 for N in "${STREAM_COUNTS[@]}"; do
+    for _ in $(seq 1 "$REPEAT"); do RUNS+=("$N"); done
+done
+
+for N in "${RUNS[@]}"; do
     echo ""
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo "  Streams: $N"
@@ -142,29 +155,41 @@ TIMESTAMP="$(date -Iseconds)"
 OUTPUT_FILE="${RESULTS_DIR}/aggregate_netns_$(date +%Y%m%d_%H%M%S).json"
 
 python3 -c "
-import json
+import json, re
 
-results = []
+def path(netem):
+    delay = int(re.search(r'delay (\d+)ms', netem).group(1))
+    rate = int(re.search(r'rate (\d+)mbit', netem).group(1))
+    return {'one_way_delay_ms': delay, 'rtt_ms': 2 * delay, 'rate_mbit': rate, 'netem': netem}
+
+path_a = path('${NETEM_A}')
+path_b = path('${NETEM_B}')
+runs = {}
 with open('${RESULTS_TMP}') as f:
     for line in f:
         parts = line.strip().split()
         if len(parts) == 3:
-            results.append({
-                'streams': int(parts[0]),
-                'single_path_mbps': float(parts[1]),
-                'multipath_mbps': float(parts[2])
-            })
+            single_mbps, multi_mbps = float(parts[1]), float(parts[2])
+            if single_mbps <= 0 or multi_mbps <= 0:
+                # a failed iperf3 run reads 0.0 and would pull the mean down unseen
+                raise SystemExit(f'ERROR: a run with {parts[0]} streams measured 0 Mbps; rerun the sweep')
+            single, multi = runs.setdefault(int(parts[0]), ([], []))
+            single.append(single_mbps)
+            multi.append(multi_mbps)
+
+mean = lambda v: round(sum(v) / len(v), 1)
+results = [{'streams': n,
+            'single_path_mbps': mean(single), 'multipath_mbps': mean(multi),
+            'single_path_runs': single, 'multipath_runs': multi}
+           for n, (single, multi) in runs.items()]
 
 output = {
     'test': 'aggregate',
     'env': 'netns',
     'scheduler': '${BENCH_SCHEDULER}',
     'timestamp': '${TIMESTAMP}',
-    'netem': {
-        'path_a': {'one_way_delay_ms': 10, 'rtt_ms': 20, 'rate_mbit': 300},
-        'path_b': {'one_way_delay_ms': 30, 'rtt_ms': 60, 'rate_mbit': 80}
-    },
-    'theoretical_max_mbps': 380,
+    'netem': {'path_a': path_a, 'path_b': path_b},
+    'theoretical_max_mbps': path_a['rate_mbit'] + path_b['rate_mbit'],
     'results': results
 }
 
@@ -180,19 +205,6 @@ for r in results:
 "
 
 rm -f "$RESULTS_TMP"
-
-# Sanity check: fail if all results are zero (iperf3 silently failed)
-ZERO_COUNT=$(python3 -c "
-import json
-with open('${OUTPUT_FILE}') as f:
-    data = json.load(f)
-zeros = sum(1 for r in data['results'] if r['single_path_mbps'] == 0.0 and r['multipath_mbps'] == 0.0)
-print(zeros)
-")
-if [ "$ZERO_COUNT" -eq "${#STREAM_COUNTS[@]}" ]; then
-    echo "ERROR: all benchmark results are 0.0 — iperf3 likely failed"
-    exit 1
-fi
 
 echo ""
 echo "================================================================"

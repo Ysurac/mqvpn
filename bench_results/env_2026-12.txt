@@ -1,0 +1,51 @@
+Benchmark environment — netns benchmarks re-measured on mqvpn v0.23.0
+date: 2026-12-11
+source commit (binary built from): 104b81521c05e5cf257ee486af67fbb24ca83995 (v0.23.0-5-g104b8152)
+  bench script changes on top of it do not touch src/
+binary: mqvpn 0.23.0
+  CMAKE_BUILD_TYPE:STRING=Release
+  CMAKE_C_COMPILER:FILEPATH=/usr/bin/cc
+  CMAKE_C_FLAGS:STRING=
+  compiler: cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+  xquic: b1fbf64, BoringSSL Release (build.sh)
+cpu: AMD Ryzen 9 5950X 16-Core Processor, 32 threads
+kernel: 7.0.0-44-generic
+container: mqvpn-e2e:deps (Ubuntu 24.04), --privileged, own network namespace
+iperf3: iperf 3.16 (cJSON 1.7.15)
+hybrid symmetric:  NETEM="delay 25ms rate 100mbit limit 2000" on both paths (script default)
+hybrid asymmetric: NETEM="delay 10ms rate 300mbit limit 2000" NETEM_HI="delay 30ms rate 80mbit limit 2000"
+hybrid sweep: SCHEDULERS=wlb PVALUES="1 2 4 8 16 32 64" REPEAT=3 DURATION=15
+failover / aggregate / udp sweep: script defaults (path A 300 Mbit / 10 ms, path B 80 Mbit / 30 ms)
+
+Benchmark environment — netns benchmarks re-measured on main with the WLB path-return fix
+date: 2026-12-12
+source (binary built from): mqvpn main f32bf2ae (v0.23.0-10-gf32bf2ae), xquic 94eca5ae (mqvpn/xquic#164)
+  built from 86d78691, the branch commit that #616 squash-merged as f32bf2ae; the two trees are identical
+  bench scripts as in the measurement above (benchmarks/ is unchanged on main since)
+binary: mqvpn 0.23.0
+  CMAKE_BUILD_TYPE:STRING=Release
+  CMAKE_C_COMPILER:FILEPATH=/usr/bin/cc
+  CMAKE_C_FLAGS:STRING=
+  compiler: cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+  xquic: 94eca5a, BoringSSL Release (build.sh)
+cpu: AMD Ryzen 9 5950X 16-Core Processor, 32 threads
+kernel: 7.0.0-44-generic
+container: mqvpn-e2e:deps (Ubuntu 24.04), --privileged, own network namespace
+iperf3: iperf 3.16 (cJSON 1.7.15)
+conditions and sweeps: the same as in the measurement above
+
+Addition — aggregate sweep on the symmetric pair (same day, same binary, same container)
+date: 2026-12-12, 22:09-22:19 JST, load 0.8-1.4
+binary: the one of the measurement above (md5 17b45490aa72...)
+bench scripts: bench_aggregate.sh at 855d48e6 (path pair from NETEM_A / NETEM_B)
+aggregate symmetric: NETEM_A="delay 25ms rate 100mbit limit 2000" NETEM_B="delay 25ms rate 100mbit limit 2000", -s wlb then -s minrtt
+results: aggregate_netns_20261212_131428.json (wlb), aggregate_netns_20261212_131904.json (minrtt)
+
+Addition — aggregate sweep with three runs per stream count, both pairs (same binary, same container)
+date: 2026-12-12 23:07 - 2026-12-13 00:01 JST, load 0.7-1.4, 4/4 exit 0, 168 iperf3 runs, none zero, no rerun
+binary: the one of the measurement above (md5 17b45490aa72...)
+bench scripts: bench_aggregate.sh at a595b9a5 (REPEAT=3 by default; result = mean plus each run)
+asymmetric (script default pair): aggregate_netns_20261212_142035.json (wlb), aggregate_netns_20261212_143340.json (minrtt)
+symmetric (NETEM_A = NETEM_B = "delay 25ms rate 100mbit limit 2000"): aggregate_netns_20261212_144720.json (wlb), aggregate_netns_20261212_150100.json (minrtt)
+docs/benchmarks_netns.md section 2 and both aggregation charts use these four files. The single-run files of the same day
+(104107, 104531 asymmetric; 131428, 131904 symmetric) are kept as history and are not used in the report.

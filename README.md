@@ -707,35 +707,35 @@ print(ctrl(9090, {"cmd": "get_stats"}))    # {'ok': True, 'n_clients': 1, ...}
 
 ## Benchmarks
 
-Asymmetric dual-path (300M/10ms + 80M/30ms) via network namespaces. Full report: [`docs/benchmarks_netns.md`](docs/benchmarks_netns.md)
+Asymmetric dual-path (300M/10ms + 80M/30ms) via network namespaces, measured on `main` at `f32bf2ae`. Full report: [`docs/benchmarks_netns.md`](docs/benchmarks_netns.md)
 
 | Test | Result |
 |------|--------|
 | Failover | **0 downtime** |
-| Bandwidth aggregation (WLB, 16 streams) | **319 Mbps** (84% of 380 Mbps theoretical) |
-| WLB vs MinRTT | WLB **+21%** |
+| Bandwidth aggregation (WLB, 16 streams) | **325 Mbps** (86% of 380 Mbps theoretical) |
+| WLB vs MinRTT (8 or more streams) | WLB **+20% to +23%** |
 
-### Hybrid TCP-lane (v0.9.0)
+### Hybrid TCP-lane (v0.23.0)
 
-Symmetric 2×100 Mbit / 25 ms, TCP uplink, `iperf3 -P {1,2,4,8,16}`, 3 reps. The hybrid TCP **stream lane** terminates TCP at the client and relays it in-order over a QUIC STREAM, so even a single flow aggregates both paths — where raw multipath (datagram tunneling) makes one flow back off on cross-path reorder. Hybrid ON reaches **~187 Mbps** (≈93 % of the 200 Mbps aggregate) at *every* stream count:
+Symmetric 2×100 Mbit / 25 ms, TCP uplink, `iperf3 -P {1,2,4,8,16,32,64}`, 3 reps, measured on the same build. The hybrid TCP **stream lane** terminates TCP at the client and relays it in-order over a QUIC STREAM, so even a single flow aggregates both paths — where a single flow over raw multipath (datagram tunneling) gets no more than the single-path rate (90 Mbps). Hybrid ON reaches **~183 Mbps** (over 91 % of the 200 Mbps aggregate) at *every* stream count:
 
-| WLB, streams (`-P`) | 1 | 2 | 4 | 8 | 16 |
-|---|---|---|---|---|---|
-| hybrid OFF (raw) | 96 | 177 | 167 | 177 | 178 |
-| hybrid ON (lane) | **187** | 186 | 188 | 188 | 188 |
-| gain | **+95 %** | +5 % | +12 % | +6 % | +6 % |
+| WLB, streams (`-P`) | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
+|---|---|---|---|---|---|---|---|
+| single path | 90 | 90 | 88 | 89 | 88 | 88 | 88 |
+| hybrid OFF (raw) | 90 | 165 | 176 | 175 | 171 | 164 | 167 |
+| hybrid ON (lane) | **183** | 183 | 183 | 183 | 183 | 182 | 183 |
 
-Charts: [MinRTT](bench_results/hybrid_mode/hybrid_mode_minrtt_1783350878.png) · [WLB](bench_results/hybrid_mode/hybrid_mode_wlb_1783350878.png) — bench: [`benchmarks/bench_hybrid_scheduler.sh`](benchmarks/bench_hybrid_scheduler.sh) · data: [`bench_results/hybrid_mode/`](bench_results/hybrid_mode/)
+Bench: [`benchmarks/bench_hybrid_scheduler.sh`](benchmarks/bench_hybrid_scheduler.sh) · data: [`bench_results/hybrid_mode/`](bench_results/hybrid_mode/) · charts: [`docs/benchmarks_netns.md`](docs/benchmarks_netns.md#hybrid-mode)
 
-**Asymmetric paths** — same bench on the asymmetric pair (A = 300 Mbit / 10 ms + B = 80 Mbit / 30 ms, 380 Mbps aggregate). Hybrid ON saturates the aggregate (**350–356 Mbps** ≈ 93 % at `-P ≥ 2`) here too, while raw multipath never fully recovers: the cross-path reorder penalty (20 ms vs 60 ms RTT legs) caps it at 330 Mbps even at 16 streams — so unlike the symmetric case, raw multipath needs many parallel streams to close the gap:
+**Asymmetric paths** — same bench on the asymmetric pair (A = 300 Mbit / 10 ms + B = 80 Mbit / 30 ms, 380 Mbps aggregate). Hybrid ON reaches **347–349 Mbps** (over 91 % of the aggregate) at every stream count, a single flow included. Raw multipath needs many parallel streams to get close: a single flow reaches 61 Mbps, below path A alone (265 Mbps); raw multipath passes the single path from 4 streams (299 Mbps) and levels off near 330 Mbps:
 
-| WLB, streams (`-P`) | 1 | 2 | 4 | 8 | 16 |
-|---|---|---|---|---|---|
-| hybrid OFF (raw) | 261 | 271 | 314 | 317 | 330 |
-| hybrid ON (lane) | **327** | 350 | 354 | 356 | 354 |
-| gain | **+26 %** | +29 % | +13 % | +12 % | +7 % |
+| WLB, streams (`-P`) | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
+|---|---|---|---|---|---|---|---|
+| single path | 265 | 265 | 265 | 265 | 266 | 266 | 265 |
+| hybrid OFF (raw) | 61 | 218 | 299 | 323 | 328 | 330 | 331 |
+| hybrid ON (lane) | **349** | 347 | 347 | 347 | 347 | 347 | 347 |
 
-Charts: [MinRTT](bench_results/hybrid_mode/hybrid_mode_asym_minrtt_1785306660.png) · [WLB](bench_results/hybrid_mode/hybrid_mode_asym_wlb_1785306660.png) — data: [`bench_results/hybrid_mode/`](bench_results/hybrid_mode/)
+Data: [`bench_results/hybrid_mode/`](bench_results/hybrid_mode/) · charts: [`docs/benchmarks_netns.md`](docs/benchmarks_netns.md#hybrid-mode)
 
 ### SRT live streaming
 
