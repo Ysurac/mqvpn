@@ -14,7 +14,7 @@ on:
 # so the same risk is not there. Keep new actions in this workflow pinned;
 # dependabot updates the SHAs and keeps the comment in step.
 
-# Read-only by default; publish-release and publish-image declare the write scopes they need.
+# Read-only by default; publish-release, publish-image and publish-play declare the write scopes they need.
 # The build jobs run third-party code (Gradle plugins, native build scripts)
 # while actions/checkout keeps the job credential on disk, so they must not
 # hold a token that could create or edit a release and thereby sidestep the
@@ -878,8 +878,7 @@ jobs:
 
       # The .aab stays a workflow artifact and is deliberately NOT attached to
       # the GitHub release: it is not user-installable, and Play re-signs and
-      # re-packages it anyway. Download it from this run for the Play Console
-      # upload.
+      # re-packages it anyway. publish-play sends it to Google Play.
       - name: Upload Android artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
@@ -1163,3 +1162,70 @@ jobs:
             scripts/install.sh \
             LICENSE \
             NOTICE
+
+  publish-play:
+    # Sends the bundle build-android signed to the internal testing track on
+    # Google Play. It waits for publish-release, whose reproducibility gate
+    # covers the APK; the bundle comes out of the same Gradle run and is not
+    # compared with anything. Promoting it to production stays a manual step
+    # in the Play Console.
+    # Stable tags only: a -betaN tag sits on the same commit with the same
+    # versionCode, and Play accepts a versionCode once. For the same reason
+    # this job fails when a bundle with that versionCode was uploaded by hand,
+    # and when it is run again after a successful upload.
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+      && github.repository == 'mqvpn/mqvpn'
+    needs: [publish-release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    # No Google key is stored. Google Cloud trades this job's OIDC token for a
+    # token of the service account that the Play Console knows, and its
+    # provider admits only this repository's `release` environment, which in
+    # turn admits only v* tags.
+    environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download the bundle
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: release-android
+          path: artifacts
+
+      - name: Stage the release notes
+        # "What's new" on Play takes 500 characters. A longer changelog, or
+        # none, uploads the bundle without notes: write them in the Play
+        # Console when promoting the release.
+        run: |
+          set -euo pipefail
+          code=$(sed -n 's/^ *versionCode = \([0-9][0-9]*\).*/\1/p' android/app/build.gradle.kts)
+          notes="fastlane/metadata/android/en-US/changelogs/$code.txt"
+          mkdir whatsnew
+          if [ -f "$notes" ] && [ "$(wc -m < "$notes")" -le 500 ]; then
+            cp "$notes" whatsnew/whatsnew-en-US
+          else
+            echo "::warning::$notes is missing or over 500 characters; uploading without release notes"
+          fi
+
+      - name: Authenticate to Google Cloud
+        id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.PLAY_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.PLAY_SERVICE_ACCOUNT }}
+
+      - name: Upload to the internal testing track
+        uses: r0adkll/upload-google-play@e738b9dd8f2476ea806d921b64aacd24f34515a5 # v1.1.5
+        with:
+          serviceAccountJson: ${{ steps.auth.outputs.credentials_file_path }}
+          packageName: org.mqvpn.app
+          releaseFiles: artifacts/mqvpn_*_android.aab
+          # The action's default track is production. Keep the service
+          # account limited to testing tracks in the Play Console.
+          tracks: internal
+          status: completed
+          whatsNewDirectory: whatsnew
