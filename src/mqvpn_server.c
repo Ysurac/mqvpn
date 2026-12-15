@@ -1025,6 +1025,173 @@ svr_masque_send_409(xqc_h3_request_t *h3_request)
     return xqc_h3_request_send_headers(h3_request, &hdrs, 1) < 0 ? -1 : 0;
 }
 
+/* Encode one capsule and send it on the tunnel stream; `what` names it in the
+ * error logs. */
+static int
+svr_send_capsule(mqvpn_server_t *s, xqc_h3_request_t *h3_request, uint64_t type,
+                 const uint8_t *payload, size_t len, const char *what)
+{
+    uint8_t buf[128];
+    size_t written = 0;
+    xqc_int_t xret =
+        xqc_h3_ext_capsule_encode(buf, sizeof(buf), &written, type, payload, len);
+    if (xret != XQC_OK) {
+        LOG_E(s, "capsule encode %s: %d", what, xret);
+        return -1;
+    }
+    ssize_t ret = xqc_h3_request_send_body(h3_request, buf, written, 0);
+    if (ret < 0) {
+        LOG_E(s, "send %s: %zd", what, ret);
+        return -1;
+    }
+    return 0;
+}
+
+/* Write one Assigned Address (RFC 9484 §4.7.1) with request ID 0; returns its
+ * length. */
+static size_t
+svr_put_assigned_addr(uint8_t *p, uint8_t ip_ver, const void *addr, uint8_t prefix)
+{
+    const size_t alen = ip_ver == 4 ? 4 : 16;
+    p[0] = 0x00; /* request_id=0 */
+    p[1] = ip_ver;
+    memcpy(p + 2, addr, alen);
+    p[2 + alen] = prefix;
+    return alen + 3;
+}
+
+/* Write the IP Address Range (RFC 9484 §4.7.3) that covers every address of
+ * one IP version, any protocol; returns its length. */
+static size_t
+svr_put_route_all(uint8_t *p, uint8_t ip_ver)
+{
+    const size_t alen = ip_ver == 4 ? 4 : 16;
+    p[0] = ip_ver;
+    memset(p + 1, 0x00, alen);
+    memset(p + 1 + alen, 0xFF, alen);
+    p[1 + 2 * alen] = 0;
+    return 2 * alen + 2;
+}
+
+/* Take the session's IPv4 address from the pool: the user's reserved one, or
+ * the next free one. */
+static int
+svr_assign_client_ip(mqvpn_server_t *s, svr_conn_t *conn)
+{
+    uint32_t fixed_ip = svr_user_fixed_ip(s, conn->username);
+    if (fixed_ip) {
+        struct in_addr fa = {.s_addr = fixed_ip};
+        char fstr[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &fa, fstr, sizeof(fstr));
+        if (mqvpn_addr_pool_claim(&s->pool, &fa) < 0) {
+            LOG_E(s, "fixed IP %s of user %s is in use", fstr, conn->username);
+            return -1;
+        }
+        conn->assigned_ip = fa;
+        LOG_I(s, "assigned fixed IP %s to user %s", fstr, conn->username);
+    } else if (mqvpn_addr_pool_alloc(&s->pool, &conn->assigned_ip) < 0) {
+        LOG_E(s, "IP pool exhausted");
+        return -1;
+    }
+    return 0;
+}
+
+/* Send the session's ADDRESS_ASSIGN and ROUTE_ADVERTISEMENT capsules. A
+ * failure is fatal for the tunnel (the stream that carried the 200 is broken),
+ * and the caller releases the IPv4 address. has_v6 is set only once the IPv6
+ * address was sent. */
+static int
+svr_send_tunnel_capsules(mqvpn_server_t *s, svr_conn_t *conn,
+                         xqc_h3_request_t *h3_request)
+{
+    uint8_t payload[48];
+    size_t n = svr_put_assigned_addr(payload, 4, &conn->assigned_ip.s_addr, 32);
+    if (svr_send_capsule(s, h3_request, XQC_H3_CAPSULE_ADDRESS_ASSIGN, payload, n,
+                         "ADDRESS_ASSIGN") < 0)
+        return -1;
+
+    char ip_str[INET_ADDRSTRLEN];
+    inet_ntop(AF_INET, &conn->assigned_ip, ip_str, sizeof(ip_str));
+    LOG_I(s, "ADDRESS_ASSIGN: client=%s/32", ip_str);
+
+    if (s->pool.has_v6) {
+        struct in6_addr v6;
+        uint32_t ip_offset = ntohl(conn->assigned_ip.s_addr) - ntohl(s->pool.base.s_addr);
+        mqvpn_addr_pool_get6(&s->pool, ip_offset, &v6);
+
+        /* /128 = this client's own address. A shorter prefix would need zero host
+         * bits and would permit the whole prefix as sources — more than
+         * svr_src_allowed's exact match (RFC 9484 §4.7.1). The client widens its
+         * interface width locally (mqvpn_tunnel_prefix6_effective). */
+        n = svr_put_assigned_addr(payload, 6, &v6, 128);
+        if (svr_send_capsule(s, h3_request, XQC_H3_CAPSULE_ADDRESS_ASSIGN, payload, n,
+                             "ADDRESS_ASSIGN (IPv6)") < 0)
+            return -1;
+
+        conn->assigned_ip6 = v6;
+        conn->has_v6 = 1;
+
+        char v6str[INET6_ADDRSTRLEN];
+        inet_ntop(AF_INET6, &conn->assigned_ip6, v6str, sizeof(v6str));
+        LOG_I(s, "ADDRESS_ASSIGN: client=%s/128", v6str);
+    }
+
+    /* 0.0.0.0 — 255.255.255.255 */
+    n = svr_put_route_all(payload, 4);
+    if (svr_send_capsule(s, h3_request, XQC_H3_CAPSULE_ROUTE_ADVERTISEMENT, payload, n,
+                         "ROUTE_ADVERTISEMENT") < 0)
+        return -1;
+
+    /* IPv6 only when its ADDRESS_ASSIGN was sent */
+    if (conn->has_v6) {
+        n = svr_put_route_all(payload, 6);
+        if (svr_send_capsule(s, h3_request, XQC_H3_CAPSULE_ROUTE_ADVERTISEMENT, payload,
+                             n, "ROUTE_ADVERTISEMENT (IPv6)") < 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* Tell the platform about an established session: its addresses and the
+ * inner MTU it can use. */
+static void
+svr_notify_client_connected(mqvpn_server_t *s, svr_conn_t *conn, uint32_t ip_off)
+{
+    if (!s->cbs.on_client_connected) return;
+    mqvpn_tunnel_info_t client_info = {0};
+    client_info.struct_size = sizeof(client_info);
+    memcpy(client_info.assigned_ip, &conn->assigned_ip.s_addr, 4);
+    client_info.assigned_prefix = 32;
+    memcpy(client_info.server_ip, &s->pool.base.s_addr, 4);
+    client_info.server_prefix = (uint8_t)s->pool.prefix_len;
+    int client_mtu = IPV6_MIN_MTU;
+    if (conn->dgram_mss > 0) {
+        size_t udp_mss = xqc_h3_ext_masque_udp_mss(conn->dgram_mss,
+                                                   conn->masque_stream_id, MQVPN_CTX_IP);
+        if (udp_mss >= 68) client_mtu = (int)udp_mss;
+    }
+    if (s->tun_mtu > 0 && client_mtu > s->tun_mtu) {
+        LOG_D(s, "capping client MTU %d to TUN MTU %d", client_mtu, s->tun_mtu);
+        client_mtu = s->tun_mtu;
+    }
+    /* §9: when the reorder shim is in use, each stamped inner packet
+     * carries the reorder header, so the usable inner MTU shrinks by its length.
+     * Apply ONCE to the resolved inner MTU (after auto-MSS and TUN-MTU cap), and only
+     * when this client negotiated the shim (the mqvpn-reorder echo). */
+    if (mqvpn_reorder_should_advertise(s->config.reorder.mode, conn->reorder_rx) &&
+        conn->peer_reorder_supported) {
+        client_mtu -= (int)mqvpn_dgram_ext_overhead(1, 0);
+        if (conn->has_v6 && client_mtu < IPV6_MIN_MTU) client_mtu = IPV6_MIN_MTU;
+    }
+    client_info.mtu = client_mtu;
+    if (conn->has_v6) {
+        memcpy(client_info.assigned_ip6, &conn->assigned_ip6, 16);
+        client_info.assigned_prefix6 = (uint8_t)s->pool.prefix6;
+        client_info.has_v6 = 1;
+    }
+    s->cbs.on_client_connected(&client_info, ip_off, s->user_ctx);
+}
+
 static void svr_negotiate_scheduler(mqvpn_server_t *s, svr_conn_t *conn,
                                     const svr_req_headers_t *hdrs);
 
@@ -1106,151 +1273,10 @@ svr_masque_send_response(xqc_h3_request_t *h3_request, svr_stream_t *stream,
     conn->masque_stream_id = xqc_h3_stream_id(h3_request);
 
     /* 2. Allocate client IP (a reserved user gets its own address) */
-    uint32_t fixed_ip = svr_user_fixed_ip(s, conn->username);
-    if (fixed_ip) {
-        struct in_addr fa = {.s_addr = fixed_ip};
-        char fstr[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &fa, fstr, sizeof(fstr));
-        if (mqvpn_addr_pool_claim(&s->pool, &fa) < 0) {
-            LOG_E(s, "fixed IP %s of user %s is in use", fstr, conn->username);
-            return -1;
-        }
-        conn->assigned_ip = fa;
-        LOG_I(s, "assigned fixed IP %s to user %s", fstr, conn->username);
-    } else if (mqvpn_addr_pool_alloc(&s->pool, &conn->assigned_ip) < 0) {
-        LOG_E(s, "IP pool exhausted");
-        return -1;
-    }
+    if (svr_assign_client_ip(s, conn) < 0) return -1;
 
-    /* 3. ADDRESS_ASSIGN capsule */
-    uint8_t addr_payload[64];
-    uint8_t ip_bytes[4];
-    memcpy(ip_bytes, &conn->assigned_ip.s_addr, 4);
-    addr_payload[0] = 0x00; /* request_id=0 */
-    addr_payload[1] = 4;    /* IPv4 */
-    memcpy(addr_payload + 2, ip_bytes, 4);
-    addr_payload[6] = 32; /* /32 */
-    size_t addr_written = 7;
-
-    uint8_t capsule_buf[128];
-    size_t cap_written = 0;
-    xqc_int_t xret = xqc_h3_ext_capsule_encode(
-        capsule_buf, sizeof(capsule_buf), &cap_written, XQC_H3_CAPSULE_ADDRESS_ASSIGN,
-        addr_payload, addr_written);
-    if (xret != XQC_OK) {
-        LOG_E(s, "capsule encode ADDRESS_ASSIGN: %d", xret);
-        goto fail_release_ip;
-    }
-    ret = xqc_h3_request_send_body(h3_request, capsule_buf, cap_written, 0);
-    if (ret < 0) {
-        LOG_E(s, "send ADDRESS_ASSIGN: %zd", ret);
-        goto fail_release_ip;
-    }
-
-    char ip_str[INET_ADDRSTRLEN];
-    inet_ntop(AF_INET, &conn->assigned_ip, ip_str, sizeof(ip_str));
-    LOG_I(s, "ADDRESS_ASSIGN: client=%s/32", ip_str);
-
-    /* 3b. IPv6 ADDRESS_ASSIGN
-     *
-     * Treat encode/send failure as fatal (matching IPv4 above): a send_body
-     * failure here means the same H3 stream that just succeeded for v4 is
-     * now broken, so "fall back to v4-only" isn't reachable — the next
-     * ROUTE_ADV v4 send would also fail. has_v6 is assigned only AFTER the
-     * capsule is successfully sent so fail_release_ip doesn't have to
-     * reason about half-set v6 state. */
-    if (s->pool.has_v6) {
-        struct in6_addr v6;
-        uint32_t ip_offset = ntohl(conn->assigned_ip.s_addr) - ntohl(s->pool.base.s_addr);
-        mqvpn_addr_pool_get6(&s->pool, ip_offset, &v6);
-
-        uint8_t a6_payload[32];
-        size_t a6_off = 0;
-        a6_payload[a6_off++] = 0x00;
-        a6_payload[a6_off++] = 6;
-        memcpy(a6_payload + a6_off, &v6, 16);
-        a6_off += 16;
-        /* /128 = this client's own address. A shorter prefix would need zero host
-         * bits and would permit the whole prefix as sources — more than
-         * forward_inner_ip's exact match (RFC 9484 §4.7.1). The client widens its
-         * interface width locally (mqvpn_tunnel_prefix6_effective). */
-        a6_payload[a6_off++] = 128;
-
-        uint8_t cap6_buf[64];
-        size_t cap6_written = 0;
-        xret =
-            xqc_h3_ext_capsule_encode(cap6_buf, sizeof(cap6_buf), &cap6_written,
-                                      XQC_H3_CAPSULE_ADDRESS_ASSIGN, a6_payload, a6_off);
-        if (xret != XQC_OK) {
-            LOG_E(s, "capsule encode ADDRESS_ASSIGN (IPv6): %d", xret);
-            goto fail_release_ip;
-        }
-        ret = xqc_h3_request_send_body(h3_request, cap6_buf, cap6_written, 0);
-        if (ret < 0) {
-            LOG_E(s, "send ADDRESS_ASSIGN (IPv6): %zd", ret);
-            goto fail_release_ip;
-        }
-
-        conn->assigned_ip6 = v6;
-        conn->has_v6 = 1;
-
-        char v6str[INET6_ADDRSTRLEN];
-        inet_ntop(AF_INET6, &conn->assigned_ip6, v6str, sizeof(v6str));
-        LOG_I(s, "ADDRESS_ASSIGN: client=%s/128", v6str);
-    }
-
-    /* 4. ROUTE_ADVERTISEMENT (0.0.0.0 — 255.255.255.255) */
-    uint8_t route_payload[32];
-    size_t rp_off = 0;
-    route_payload[rp_off++] = 4;
-    memset(route_payload + rp_off, 0, 4);
-    rp_off += 4;
-    memset(route_payload + rp_off, 0xFF, 4);
-    rp_off += 4;
-    route_payload[rp_off++] = 0;
-
-    uint8_t route_capsule[64];
-    size_t rc_written = 0;
-    xret = xqc_h3_ext_capsule_encode(route_capsule, sizeof(route_capsule), &rc_written,
-                                     XQC_H3_CAPSULE_ROUTE_ADVERTISEMENT, route_payload,
-                                     rp_off);
-    if (xret != XQC_OK) {
-        LOG_E(s, "capsule encode ROUTE_ADVERTISEMENT: %d", xret);
-        goto fail_release_ip;
-    }
-    ret = xqc_h3_request_send_body(h3_request, route_capsule, rc_written, 0);
-    if (ret < 0) {
-        LOG_E(s, "send ROUTE_ADVERTISEMENT: %zd", ret);
-        goto fail_release_ip;
-    }
-
-    /* 4b. IPv6 ROUTE_ADVERTISEMENT — only sent if v6 ADDRESS_ASSIGN succeeded,
-     * so guard on conn->has_v6 (not s->pool.has_v6) for consistency. */
-    if (conn->has_v6) {
-        uint8_t r6_payload[48];
-        size_t r6_off = 0;
-        r6_payload[r6_off++] = 6;
-        memset(r6_payload + r6_off, 0x00, 16);
-        r6_off += 16;
-        memset(r6_payload + r6_off, 0xFF, 16);
-        r6_off += 16;
-        r6_payload[r6_off++] = 0;
-
-        uint8_t r6_capsule[80];
-        size_t r6c_written = 0;
-        xret = xqc_h3_ext_capsule_encode(r6_capsule, sizeof(r6_capsule), &r6c_written,
-                                         XQC_H3_CAPSULE_ROUTE_ADVERTISEMENT, r6_payload,
-                                         r6_off);
-        if (xret != XQC_OK) {
-            LOG_E(s, "capsule encode ROUTE_ADVERTISEMENT (IPv6): %d", xret);
-            goto fail_release_ip;
-        }
-        ret = xqc_h3_request_send_body(h3_request, r6_capsule, r6c_written, 0);
-        if (ret < 0) {
-            LOG_E(s, "send ROUTE_ADVERTISEMENT (IPv6): %zd", ret);
-            goto fail_release_ip;
-        }
-    }
+    /* 3-4. ADDRESS_ASSIGN and ROUTE_ADVERTISEMENT capsules */
+    if (svr_send_tunnel_capsules(s, conn, h3_request) < 0) goto fail_release_ip;
 
     conn->tunnel_established = 1;
 
@@ -1264,41 +1290,7 @@ svr_masque_send_response(xqc_h3_request_t *h3_request, svr_stream_t *stream,
     LOG_I(s, "MASQUE tunnel established (stream_id=%" PRIu64 ", clients=%d)",
           conn->masque_stream_id, s->n_sessions);
 
-    /* Notify platform of client connection */
-    if (s->cbs.on_client_connected) {
-        mqvpn_tunnel_info_t client_info = {0};
-        client_info.struct_size = sizeof(client_info);
-        memcpy(client_info.assigned_ip, &conn->assigned_ip.s_addr, 4);
-        client_info.assigned_prefix = 32;
-        memcpy(client_info.server_ip, &s->pool.base.s_addr, 4);
-        client_info.server_prefix = (uint8_t)s->pool.prefix_len;
-        int client_mtu = IPV6_MIN_MTU;
-        if (conn->dgram_mss > 0) {
-            size_t udp_mss = xqc_h3_ext_masque_udp_mss(
-                conn->dgram_mss, conn->masque_stream_id, MQVPN_CTX_IP);
-            if (udp_mss >= 68) client_mtu = (int)udp_mss;
-        }
-        if (s->tun_mtu > 0 && client_mtu > s->tun_mtu) {
-            LOG_D(s, "capping client MTU %d to TUN MTU %d", client_mtu, s->tun_mtu);
-            client_mtu = s->tun_mtu;
-        }
-        /* §9: when the reorder shim is in use, each stamped inner packet
-         * carries the reorder header, so the usable inner MTU shrinks by its length.
-         * Apply ONCE to the resolved inner MTU (after auto-MSS and TUN-MTU cap), and only
-         * when this client negotiated the shim (the echo above). */
-        if (mqvpn_reorder_should_advertise(s->config.reorder.mode, conn->reorder_rx) &&
-            conn->peer_reorder_supported) {
-            client_mtu -= (int)mqvpn_dgram_ext_overhead(1, 0);
-            if (conn->has_v6 && client_mtu < IPV6_MIN_MTU) client_mtu = IPV6_MIN_MTU;
-        }
-        client_info.mtu = client_mtu;
-        if (conn->has_v6) {
-            memcpy(client_info.assigned_ip6, &conn->assigned_ip6, 16);
-            client_info.assigned_prefix6 = (uint8_t)s->pool.prefix6;
-            client_info.has_v6 = 1;
-        }
-        s->cbs.on_client_connected(&client_info, ip_off, s->user_ctx);
-    }
+    svr_notify_client_connected(s, conn, ip_off);
     return 0;
 
 fail_release_ip:
@@ -2135,6 +2127,16 @@ cb_request_closing_notify(xqc_h3_request_t *h3_request, xqc_int_t err,
  *  Datagram callbacks
  * ================================================================ */
 
+/* Whether the session may send from the packet's source address (RFC 9484
+ * §4.7.1): only the address it was assigned. The caller has checked that the
+ * IP header is whole. */
+static int
+svr_src_allowed(const svr_conn_t *conn, const uint8_t *pkt, uint8_t ip_ver)
+{
+    if (ip_ver == 4) return memcmp(pkt + 12, &conn->assigned_ip.s_addr, 4) == 0;
+    return conn->has_v6 && memcmp(pkt + 8, &conn->assigned_ip6, 16) == 0;
+}
+
 /*
  * forward_inner_ip — post-process one de-stamped inner IP packet received from a
  * client and hand it to TUN. Shared by the RAW dispatch in cb_dgram_read AND the
@@ -2157,7 +2159,7 @@ forward_inner_ip(svr_conn_t *conn, const uint8_t *pkt, size_t len)
 
     if (ip_ver == 4) {
         if (len < 20) return;
-        if (memcmp(pkt + 12, &conn->assigned_ip.s_addr, 4) != 0) {
+        if (!svr_src_allowed(conn, pkt, 4)) {
             /* Rate-limited: a modified client can send these at packet rate. */
             conn->src_mismatch_cnt++;
             if ((conn->src_mismatch_cnt % 1024) == 1) {
@@ -2173,7 +2175,7 @@ forward_inner_ip(svr_conn_t *conn, const uint8_t *pkt, size_t len)
         }
     } else if (ip_ver == 6) {
         if (len < 40) return;
-        if (!conn->has_v6 || memcmp(pkt + 8, &conn->assigned_ip6, 16) != 0) {
+        if (!svr_src_allowed(conn, pkt, 6)) {
             conn->src_mismatch_cnt++;
             if ((conn->src_mismatch_cnt % 1024) == 1) {
                 LOG_W(s, "dropping IPv6 packet: src IP mismatch (dropped=%" PRIu64 ")",
@@ -2887,6 +2889,31 @@ mqvpn_server_egress_fd_budget(mqvpn_server_t *s)
     return s->egress_fd_budget;
 }
 
+/* The session a packet from the TUN is addressed to. Returns 0 for a packet
+ * that is no client's (the caller drops it silently); 1 otherwise, with *out
+ * NULL when the address has no session. */
+static int
+svr_conn_for_dst(const mqvpn_server_t *s, const uint8_t *pkt, size_t len,
+                 svr_conn_t **out)
+{
+    uint8_t ip_ver = pkt[0] >> 4;
+    uint32_t offset;
+    if (ip_ver == 4 && len >= 20) {
+        struct in_addr dst_ip;
+        memcpy(&dst_ip.s_addr, pkt + 16, 4);
+        offset = ntohl(dst_ip.s_addr) - ntohl(s->pool.base.s_addr);
+    } else if (ip_ver == 6 && len >= 40 && s->pool.has_v6) {
+        struct in6_addr dst_ip6;
+        memcpy(&dst_ip6, pkt + 24, 16);
+        offset = mqvpn_addr_pool_offset6(&s->pool, &dst_ip6);
+    } else {
+        return 0;
+    }
+    if (offset == 0 || offset > MQVPN_ADDR_POOL_MAX) return 0;
+    *out = s->sessions[offset];
+    return 1;
+}
+
 int
 mqvpn_server_on_tun_packet(mqvpn_server_t *s, const uint8_t *pkt, size_t len)
 {
@@ -2896,22 +2923,7 @@ mqvpn_server_on_tun_packet(mqvpn_server_t *s, const uint8_t *pkt, size_t len)
     if (s->n_sessions == 0) return MQVPN_OK;
     uint8_t ip_ver = pkt[0] >> 4;
     svr_conn_t *target = NULL;
-
-    if (ip_ver == 4 && len >= 20) {
-        struct in_addr dst_ip;
-        memcpy(&dst_ip.s_addr, pkt + 16, 4);
-        uint32_t offset = ntohl(dst_ip.s_addr) - ntohl(s->pool.base.s_addr);
-        if (offset == 0 || offset > MQVPN_ADDR_POOL_MAX) return MQVPN_OK;
-        target = s->sessions[offset];
-    } else if (ip_ver == 6 && len >= 40 && s->pool.has_v6) {
-        struct in6_addr dst_ip6;
-        memcpy(&dst_ip6, pkt + 24, 16);
-        uint32_t offset = mqvpn_addr_pool_offset6(&s->pool, &dst_ip6);
-        if (offset == 0 || offset > MQVPN_ADDR_POOL_MAX) return MQVPN_OK;
-        target = s->sessions[offset];
-    } else {
-        return MQVPN_OK;
-    }
+    if (!svr_conn_for_dst(s, pkt, len, &target)) return MQVPN_OK;
 
     if (!target || !target->tunnel_established) {
         /* §7.3: ICMP Dest Unreachable for unknown destination (rate limited) */
