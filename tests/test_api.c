@@ -4477,9 +4477,7 @@ TEST(send_failure_names_only_its_attempt)
     ASSERT_EQ(mqvpn_client_connect(c), MQVPN_OK);
     ASSERT_EQ(path_fail_of(c, h), MQVPN_PATH_FAIL_SEND);
     g_recovery_fake_now_us += STALL_THRESHOLD_US;
-    mqvpn_client_tick(c); /* attempt 1 times out */
-    g_recovery_fake_now_us += 10 * 1000000;
-    mqvpn_client_tick(c);
+    mqvpn_client_tick(c); /* attempt 1 times out; its CLOSE cannot go out, so it ends */
     ASSERT_EQ(mqvpn_client_get_state(c), MQVPN_STATE_RECONNECTING);
     ASSERT_EQ(path_fail_of(c, h), MQVPN_PATH_FAIL_SEND);
 

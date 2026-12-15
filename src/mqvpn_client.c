@@ -144,6 +144,7 @@ struct cli_conn_s {
     int backpressure;
     int tunnel_notified; /* one-shot: a tunnel_closed already fired for this conn */
     mqvpn_error_t notified_reason; /* the reason it fired with */
+    int close_requested; /* we closed it to move on: a failed send now ends it */
     int addr_assigned;
     uint8_t assigned_ip[4];
     uint8_t assigned_prefix;
@@ -1260,11 +1261,21 @@ cb_xqc_log_write(xqc_log_level_t lvl, const void *buf, size_t size, void *user_d
  * single-path case too — do NOT "tighten" this guard to exclude the failing
  * path itself; that reintroduces the ~5s full reconnect (new tunnel IP) on
  * transient flux. Other platforms' sockets do not fail this way, so this
- * branch rarely fires there. */
+ * branch rarely fires there.
+ *
+ * A connection we close to move on (the handshake watchdog, an unusable
+ * CONNECT-IP response) has nothing left to keep, so a failed send ends it.
+ * Downgraded to EAGAIN, its CONNECTION_CLOSE would wait to go out, and from
+ * alibaba/xquic#1307 on xquic keeps such a connection until its idle timeout
+ * (120 s), holding the next attempt back that long. Per RFC 9000 §10.2 the
+ * closing state starts only once the CONNECTION_CLOSE is sent. disconnect()
+ * reaches CLOSED at once, so nothing waits on its connection and it keeps
+ * the downgrade. */
 static ssize_t
-path_send_dead_retcode(const mqvpn_client_t *c)
+path_send_dead_retcode(const cli_conn_t *conn)
 {
-    return (first_active_idx(c) >= 0) ? XQC_SOCKET_EAGAIN : XQC_SOCKET_ERROR;
+    if (conn->close_requested) return XQC_SOCKET_ERROR;
+    return (first_active_idx(conn->client) >= 0) ? XQC_SOCKET_EAGAIN : XQC_SOCKET_ERROR;
 }
 
 /* A failing path is offered every burst xquic sends (it gets EAGAIN from
@@ -1359,7 +1370,7 @@ cb_write_socket(const unsigned char *buf, size_t size, const struct sockaddr *pe
     int k = path_transport_send(c, &c->paths[idx], &d, 1, peer, peerlen);
     if (k >= 1) return (ssize_t)size;
     if (k == MQVPN_TX_WOULD_BLOCK) return XQC_SOCKET_EAGAIN;
-    return path_send_dead_retcode(c);
+    return path_send_dead_retcode(conn);
 }
 
 static ssize_t
@@ -1371,13 +1382,13 @@ cb_write_socket_ex(uint64_t path_id, const unsigned char *buf, size_t size,
     path_entry_t *p = get_path_entry_for_send(c, path_id);
     /* A dropped slot bound to this path_id is returned deliberately and
      * refused here (drop-window semantics: never fall through to a sibling). */
-    if (!p || !p->transport_attached) return path_send_dead_retcode(c);
+    if (!p || !p->transport_attached) return path_send_dead_retcode(conn);
 
     mqvpn_datagram_t d = {buf, size};
     int k = path_transport_send(c, p, &d, 1, peer, peerlen);
     if (k >= 1) return (ssize_t)size;
     if (k == MQVPN_TX_WOULD_BLOCK) return XQC_SOCKET_EAGAIN;
-    return path_send_dead_retcode(c);
+    return path_send_dead_retcode(conn);
 }
 
 #if defined(__linux__)
@@ -1400,7 +1411,7 @@ cb_write_mmsg_ex(uint64_t path_id, const struct iovec *msg_iov, unsigned int vle
     cli_conn_t *conn = (cli_conn_t *)conn_user_data;
     mqvpn_client_t *c = conn->client;
     path_entry_t *p = get_path_entry_for_send(c, path_id);
-    if (!p || !p->transport_attached) return path_send_dead_retcode(c);
+    if (!p || !p->transport_attached) return path_send_dead_retcode(conn);
     if (vlen == 0) return 0;
     if (vlen > XQC_MAX_SEND_MSG_ONCE) vlen = XQC_MAX_SEND_MSG_ONCE;
 
@@ -1412,7 +1423,7 @@ cb_write_mmsg_ex(uint64_t path_id, const struct iovec *msg_iov, unsigned int vle
     int k = path_transport_send(c, p, bufs, vlen, peer, peerlen);
     if (k >= 1) return (ssize_t)k;
     if (k == MQVPN_TX_WOULD_BLOCK) return XQC_SOCKET_EAGAIN;
-    return path_send_dead_retcode(c);
+    return path_send_dead_retcode(conn);
 }
 #endif
 
@@ -2327,6 +2338,7 @@ static void
 cli_fail_conn(cli_conn_t *conn, mqvpn_error_t reason)
 {
     conn->tunnel_ok = 0;
+    conn->close_requested = 1;
     xqc_conn_close(conn->client->engine, &conn->cid);
     cli_signal_connect_fail(conn, reason, 0);
 }
@@ -5031,6 +5043,7 @@ tick_handshake_watchdog(mqvpn_client_t *c)
          * this watchdog) and fires cb_h3_conn_close, which arms the reconnect
          * timer; tick_reconnect → client_reset_paths_for_reconnect rotates
          * primary_path_idx so the dead first path is skipped. */
+        c->conn->close_requested = 1;
         xqc_h3_conn_close(c->engine, &c->conn->cid);
     } else {
         /* No live conn (cli_start_connection failed earlier) — shortcut to
