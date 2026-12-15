@@ -169,7 +169,7 @@ mqvpn_config_add_user_ip(mqvpn_config_t *cfg, const char *username, const char *
                          const char *ip)
 {
     if (!cfg || !username || !key || username[0] == '\0' || key[0] == '\0' ||
-        strlen(username) >= sizeof(cfg->user_names[0])) {
+        strlen(username) >= sizeof(cfg->users[0].name)) {
         return MQVPN_ERR_INVALID_ARG;
     }
 
@@ -191,22 +191,22 @@ mqvpn_config_add_user_ip(mqvpn_config_t *cfg, const char *username, const char *
 
     int idx = -1;
     for (int i = 0; i < cfg->n_users; i++) {
-        if (strcmp(cfg->user_names[i], username) == 0) idx = i;
+        if (strcmp(cfg->users[i].name, username) == 0) idx = i;
     }
     if (ip4) {
         for (int i = 0; i < cfg->n_users; i++) {
-            if (i != idx && cfg->user_ip4[i] == ip4) return MQVPN_ERR_INVALID_ARG;
+            if (i != idx && cfg->users[i].ip4 == ip4) return MQVPN_ERR_INVALID_ARG;
         }
     }
 
     if (idx < 0) {
         if (cfg->n_users >= MQVPN_MAX_USERS) return MQVPN_ERR_MAX_CLIENTS;
         idx = cfg->n_users++;
-        snprintf(cfg->user_names[idx], sizeof(cfg->user_names[idx]), "%s", username);
-        cfg->user_ip4[idx] = 0;
+        snprintf(cfg->users[idx].name, sizeof(cfg->users[idx].name), "%s", username);
+        cfg->users[idx].ip4 = 0;
     }
-    snprintf(cfg->user_keys[idx], sizeof(cfg->user_keys[idx]), "%s", key);
-    if (ip4) cfg->user_ip4[idx] = ip4;
+    snprintf(cfg->users[idx].key, sizeof(cfg->users[idx].key), "%s", key);
+    if (ip4) cfg->users[idx].ip4 = ip4;
     return MQVPN_OK;
 }
 
@@ -218,15 +218,10 @@ mqvpn_config_remove_user(mqvpn_config_t *cfg, const char *username)
     }
 
     for (int i = 0; i < cfg->n_users; i++) {
-        if (strcmp(cfg->user_names[i], username) == 0) {
-            for (int j = i + 1; j < cfg->n_users; j++) {
-                memcpy(cfg->user_names[j - 1], cfg->user_names[j],
-                       sizeof(cfg->user_names[j - 1]));
-                memcpy(cfg->user_keys[j - 1], cfg->user_keys[j],
-                       sizeof(cfg->user_keys[j - 1]));
-                cfg->user_ip4[j - 1] = cfg->user_ip4[j];
-            }
+        if (strcmp(cfg->users[i].name, username) == 0) {
             cfg->n_users--;
+            memmove(&cfg->users[i], &cfg->users[i + 1],
+                    (size_t)(cfg->n_users - i) * sizeof(cfg->users[0]));
             return MQVPN_OK;
         }
     }

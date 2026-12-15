@@ -15,6 +15,7 @@
 #include <stddef.h> /* size_t */
 
 #include "libmqvpn.h"          /* for MQVPN_MAX_PATHS, MQVPN_MAX_USERS */
+#include "user_spec.h"         /* mqvpn_user_spec_t */
 #include "mqvpn_pin.h"         /* MQVPN_PIN_STR_LEN */
 #include "reorder.h"           /* for embedded mqvpn_reorder_config_t (§16.1 INI) */
 #include "hybrid/classifier.h" /* for embedded mqvpn_hybrid_config_t ([Hybrid]) */
@@ -59,9 +60,7 @@ typedef struct mqvpn_file_config_s {
 
     /* [Auth] — server */
     char server_auth_key[256];
-    char user_names[MQVPN_CONFIG_MAX_USERS][64];
-    char user_keys[MQVPN_CONFIG_MAX_USERS][256];
-    char user_ips[MQVPN_CONFIG_MAX_USERS][16]; /* "" = from the pool */
+    mqvpn_user_spec_t users[MQVPN_CONFIG_MAX_USERS];
     int n_users;
     int max_clients;
 

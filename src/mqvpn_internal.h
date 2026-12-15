@@ -121,10 +121,11 @@ struct mqvpn_config_s {
     char tls_server_name[256];
     int server_port;
     char auth_key[256];
-    char user_names[MQVPN_MAX_USERS][64];
-    char user_keys[MQVPN_MAX_USERS][256];
-    uint32_t user_ip4[MQVPN_MAX_USERS]; /* fixed tunnel IPv4, network order; 0 = from the
-                                           pool */
+    struct {
+        char name[64];
+        char key[256];
+        uint32_t ip4; /* fixed tunnel IPv4, network order; 0 = from the pool */
+    } users[MQVPN_MAX_USERS];
     int n_users;
     int insecure;
 

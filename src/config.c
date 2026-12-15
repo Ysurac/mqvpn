@@ -202,9 +202,9 @@ add_user_entry(mqvpn_file_config_t *cfg, const char *name, const char *key,
         LOG_WRN("%s:%d: invalid user entry", path, lineno);
         return;
     }
-    if (strlen(name) >= sizeof(cfg->user_names[0])) {
+    if (strlen(name) >= sizeof(cfg->users[0].name)) {
         LOG_WRN("%s:%d: username exceeds %zu bytes; ignoring", path, lineno,
-                sizeof(cfg->user_names[0]) - 1);
+                sizeof(cfg->users[0].name) - 1);
         return;
     }
 
@@ -217,9 +217,9 @@ add_user_entry(mqvpn_file_config_t *cfg, const char *name, const char *key,
     }
 
     for (int i = 0; i < cfg->n_users; i++) {
-        if (strcmp(cfg->user_names[i], name) == 0) {
-            snprintf(cfg->user_keys[i], sizeof(cfg->user_keys[i]), "%s", key);
-            if (ip) snprintf(cfg->user_ips[i], sizeof(cfg->user_ips[i]), "%s", ip);
+        if (strcmp(cfg->users[i].name, name) == 0) {
+            snprintf(cfg->users[i].key, sizeof(cfg->users[i].key), "%s", key);
+            if (ip) snprintf(cfg->users[i].ip, sizeof(cfg->users[i].ip), "%s", ip);
             return;
         }
     }
@@ -230,11 +230,11 @@ add_user_entry(mqvpn_file_config_t *cfg, const char *name, const char *key,
         return;
     }
 
-    snprintf(cfg->user_names[cfg->n_users], sizeof(cfg->user_names[cfg->n_users]), "%s",
+    snprintf(cfg->users[cfg->n_users].name, sizeof(cfg->users[cfg->n_users].name), "%s",
              name);
-    snprintf(cfg->user_keys[cfg->n_users], sizeof(cfg->user_keys[cfg->n_users]), "%s",
+    snprintf(cfg->users[cfg->n_users].key, sizeof(cfg->users[cfg->n_users].key), "%s",
              key);
-    snprintf(cfg->user_ips[cfg->n_users], sizeof(cfg->user_ips[cfg->n_users]), "%s",
+    snprintf(cfg->users[cfg->n_users].ip, sizeof(cfg->users[cfg->n_users].ip), "%s",
              ip ? ip : "");
     cfg->n_users++;
 }

@@ -200,9 +200,7 @@ struct cli_args {
     int show_link;
     const char *host_str;
     const char *link_user;
-    char user_names[MQVPN_CONFIG_MAX_USERS][64];
-    char user_keys[MQVPN_CONFIG_MAX_USERS][256];
-    char user_ips[MQVPN_CONFIG_MAX_USERS][16];
+    mqvpn_user_spec_t users[MQVPN_CONFIG_MAX_USERS];
     int n_users;
     int genkey;
     const char *log_level_str;
@@ -362,16 +360,16 @@ parse_args(int argc, char *argv[], struct cli_args *cli)
                 fprintf(stderr, "error: --user must be NAME:KEY or NAME:KEY:IP\n");
                 return 1;
             }
-            if (strlen(uname) >= sizeof(cli->user_names[0])) {
+            if (strlen(uname) >= sizeof(cli->users[0].name)) {
                 fprintf(stderr, "error: --user name exceeds %zu bytes\n",
-                        sizeof(cli->user_names[0]) - 1);
+                        sizeof(cli->users[0].name) - 1);
                 return 1;
             }
-            snprintf(cli->user_names[cli->n_users], sizeof(cli->user_names[cli->n_users]),
+            snprintf(cli->users[cli->n_users].name, sizeof(cli->users[cli->n_users].name),
                      "%s", uname);
-            snprintf(cli->user_keys[cli->n_users], sizeof(cli->user_keys[cli->n_users]),
-                     "%.*s", (int)(sizeof(cli->user_keys[cli->n_users]) - 1), ukey);
-            snprintf(cli->user_ips[cli->n_users], sizeof(cli->user_ips[cli->n_users]),
+            snprintf(cli->users[cli->n_users].key, sizeof(cli->users[cli->n_users].key),
+                     "%.*s", (int)(sizeof(cli->users[cli->n_users].key) - 1), ukey);
+            snprintf(cli->users[cli->n_users].ip, sizeof(cli->users[cli->n_users].ip),
                      "%s", uip ? uip : "");
             cli->n_users++;
             break;
@@ -553,9 +551,8 @@ struct eff_settings {
     const char *cert;
     const char *key;
     const char *auth_key; /* NULL = none */
-    const char *user_names[MQVPN_CONFIG_MAX_USERS];
-    const char *user_keys[MQVPN_CONFIG_MAX_USERS];
-    const char *user_ips[MQVPN_CONFIG_MAX_USERS]; /* NULL = from the pool */
+    /* the CLI's users when it names any, else the file's */
+    const mqvpn_user_spec_t *users;
     int n_users;
     int insecure;
     int allow_client_sched;
@@ -646,19 +643,11 @@ merge_settings(const struct cli_args *cli, const mqvpn_file_config_t *f,
                                                  : (f->auth_key[0] ? f->auth_key : NULL));
 
     if (cli->n_users > 0) {
+        eff->users = cli->users;
         eff->n_users = cli->n_users;
-        for (int i = 0; i < eff->n_users; i++) {
-            eff->user_names[i] = cli->user_names[i];
-            eff->user_keys[i] = cli->user_keys[i];
-            eff->user_ips[i] = cli->user_ips[i][0] ? cli->user_ips[i] : NULL;
-        }
-    } else if (f->n_users > 0) {
+    } else {
+        eff->users = f->users;
         eff->n_users = f->n_users;
-        for (int i = 0; i < eff->n_users; i++) {
-            eff->user_names[i] = f->user_names[i];
-            eff->user_keys[i] = f->user_keys[i];
-            eff->user_ips[i] = f->user_ips[i][0] ? f->user_ips[i] : NULL;
-        }
     }
 
     /* Server address: CLI > config */
@@ -727,8 +716,8 @@ show_server_link(const struct cli_args *cli, const struct eff_settings *eff)
         link_key = NULL;
         for (int i = 0; i < eff->n_users; i++) {
             /* no break: a repeated name keeps its last key, as the server does */
-            if (strcmp(eff->user_names[i], cli->link_user) == 0)
-                link_key = eff->user_keys[i];
+            if (strcmp(eff->users[i].name, cli->link_user) == 0)
+                link_key = eff->users[i].key;
         }
         if (!link_key) {
             /* the name is not echoed: NAME:KEY typed here would leak the key */
@@ -1197,6 +1186,7 @@ build_server_cfg(const mqvpn_file_config_t *f, const struct eff_settings *eff,
         .scheduler = eff->scheduler,
         .allow_client_scheduler = eff->allow_client_sched,
         .auth_key = eff->auth_key,
+        .users = eff->users,
         .n_users = eff->n_users,
         .max_clients = eff->max_clients,
         .control_addr = eff->control_addr,
@@ -1227,11 +1217,6 @@ build_server_cfg(const mqvpn_file_config_t *f, const struct eff_settings *eff,
         .tun_offload = f->tun_offload,
         .tun_gro = f->tun_gro,
     };
-    for (int i = 0; i < eff->n_users; i++) {
-        cfg->user_names[i] = eff->user_names[i];
-        cfg->user_keys[i] = eff->user_keys[i];
-        cfg->user_ips[i] = eff->user_ips[i];
-    }
 }
 
 /* Checks the server settings and runs the server. Returns the exit code. */

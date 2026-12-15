@@ -1444,9 +1444,9 @@ test_auth_users_ini(void)
 
     ASSERT_EQ_INT(rc, 0, "auth users ini parse ok");
     ASSERT_EQ_INT(cfg.n_users, 2, "2 users parsed");
-    ASSERT_EQ_STR(cfg.user_names[0], "alice", "user[0] name");
-    ASSERT_EQ_STR(cfg.user_keys[0], "alice-key-v2", "user[0] updated key");
-    ASSERT_EQ_STR(cfg.user_names[1], "bob", "user[1] name");
+    ASSERT_EQ_STR(cfg.users[0].name, "alice", "user[0] name");
+    ASSERT_EQ_STR(cfg.users[0].key, "alice-key-v2", "user[0] updated key");
+    ASSERT_EQ_STR(cfg.users[1].name, "bob", "user[1] name");
 }
 
 static void
@@ -1463,8 +1463,8 @@ test_auth_users_key_update_keeps_ip(void)
 
     ASSERT_EQ_INT(rc, 0, "key update parse ok");
     ASSERT_EQ_INT(cfg.n_users, 1, "one user");
-    ASSERT_EQ_STR(cfg.user_keys[0], "k2", "key updated");
-    ASSERT_EQ_STR(cfg.user_ips[0], "10.0.0.10", "ip kept on key-only update");
+    ASSERT_EQ_STR(cfg.users[0].key, "k2", "key updated");
+    ASSERT_EQ_STR(cfg.users[0].ip, "10.0.0.10", "ip kept on key-only update");
 }
 
 static void
@@ -1475,9 +1475,9 @@ check_fixed_ip_users(const mqvpn_file_config_t *cfg, const char *what)
     static const char *ips[] = {"10.0.0.10", "", "", "10.0.0.11"};
     ASSERT_EQ_INT(cfg->n_users, 4, what);
     for (int i = 0; i < 4 && i < cfg->n_users; i++) {
-        ASSERT_EQ_STR(cfg->user_names[i], names[i], what);
-        ASSERT_EQ_STR(cfg->user_keys[i], keys[i], what);
-        ASSERT_EQ_STR(cfg->user_ips[i], ips[i], what);
+        ASSERT_EQ_STR(cfg->users[i].name, names[i], what);
+        ASSERT_EQ_STR(cfg->users[i].key, keys[i], what);
+        ASSERT_EQ_STR(cfg->users[i].ip, ips[i], what);
     }
 }
 
@@ -1543,8 +1543,8 @@ test_auth_users_long_name_ini(void)
     unlink(path);
     ASSERT_EQ_INT(rc, 0, "long name ini parse ok");
     ASSERT_EQ_INT(cfg.n_users, 1, "64-byte name ignored");
-    ASSERT_EQ_STR(cfg.user_keys[0], "k1", "first user key kept");
-    ASSERT_EQ_STR(cfg.user_ips[0], "10.0.0.10", "first user ip kept");
+    ASSERT_EQ_STR(cfg.users[0].key, "k1", "first user key kept");
+    ASSERT_EQ_STR(cfg.users[0].ip, "10.0.0.10", "first user ip kept");
 
     char json[512];
     snprintf(json, sizeof(json), "{\"users\":[\"%s:k1:10.0.0.10\",\"%sx:k2\"]}", p63,
@@ -1571,7 +1571,7 @@ test_auth_users_ini_invalid_ignored(void)
 
     ASSERT_EQ_INT(rc, 0, "invalid auth user ignored");
     ASSERT_EQ_INT(cfg.n_users, 1, "only valid user parsed");
-    ASSERT_EQ_STR(cfg.user_names[0], "alice", "valid user kept");
+    ASSERT_EQ_STR(cfg.users[0].name, "alice", "valid user kept");
 }
 
 static void
@@ -1590,7 +1590,7 @@ test_username_length(void)
     ASSERT_EQ_INT(mqvpn_config_load(&cfg, path), 0, "long INI usernames skipped");
     unlink(path);
     ASSERT_EQ_INT(cfg.n_users, 1, "only 63-byte username accepted");
-    ASSERT_EQ_STR(cfg.user_keys[0], "original", "long name cannot overwrite prefix");
+    ASSERT_EQ_STR(cfg.users[0].key, "original", "long name cannot overwrite prefix");
 
     const char *forms[] = {"{\"users\":[\"%s:original\",\"%sX:wrong\"]}",
                            "{\"users\":[{\"name\":\"%s\",\"key\":\"original\"},"
@@ -1601,7 +1601,7 @@ test_username_length(void)
         ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(&cfg, json), -1,
                       "long JSON username rejected");
         ASSERT_EQ_INT(cfg.n_users, 1, "JSON only applied valid prefix entry");
-        ASSERT_EQ_STR(cfg.user_keys[0], "original", "JSON prefix key retained");
+        ASSERT_EQ_STR(cfg.users[0].key, "original", "JSON prefix key retained");
     }
 }
 
@@ -1634,7 +1634,7 @@ test_json_config_load(void)
     ASSERT_EQ_STR(cfg.paths[1], "wlan0", "json path[1]");
     ASSERT_EQ_INT(cfg.n_dns, 2, "json dns");
     ASSERT_EQ_INT(cfg.n_users, 2, "json users");
-    ASSERT_EQ_STR(cfg.user_names[0], "alice", "json user[0]");
+    ASSERT_EQ_STR(cfg.users[0].name, "alice", "json user[0]");
 }
 
 static void
@@ -1718,7 +1718,7 @@ test_json_duplicate_users_last_wins(void)
 
     ASSERT_EQ_INT(rc, 0, "json duplicate users parse ok");
     ASSERT_EQ_INT(cfg.n_users, 1, "json duplicate users collapsed");
-    ASSERT_EQ_STR(cfg.user_keys[0], "new", "json duplicate user last wins");
+    ASSERT_EQ_STR(cfg.users[0].key, "new", "json duplicate user last wins");
 }
 
 static void
@@ -1763,10 +1763,10 @@ test_json_users_brace_in_string_value(void)
 
     ASSERT_EQ_INT(rc, 0, "json users brace-in-string parse ok");
     ASSERT_EQ_INT(cfg.n_users, 2, "json users brace-in-string count");
-    ASSERT_EQ_STR(cfg.user_names[0], "a}b", "json users brace-in-string name");
-    ASSERT_EQ_STR(cfg.user_keys[0], "k1", "json users brace-in-string key");
-    ASSERT_EQ_STR(cfg.user_names[1], "carol", "json users string-form name after object");
-    ASSERT_EQ_STR(cfg.user_keys[1], "c3", "json users string-form key after object");
+    ASSERT_EQ_STR(cfg.users[0].name, "a}b", "json users brace-in-string name");
+    ASSERT_EQ_STR(cfg.users[0].key, "k1", "json users brace-in-string key");
+    ASSERT_EQ_STR(cfg.users[1].name, "carol", "json users string-form name after object");
+    ASSERT_EQ_STR(cfg.users[1].key, "c3", "json users string-form key after object");
 }
 
 static void
@@ -1787,8 +1787,8 @@ test_json_users_escaped_quote_in_value(void)
 
     ASSERT_EQ_INT(rc, 0, "json users escaped-quote parse ok");
     ASSERT_EQ_INT(cfg.n_users, 1, "json users escaped-quote count");
-    ASSERT_EQ_STR(cfg.user_names[0], "dave", "json users escaped-quote name");
-    ASSERT_EQ_STR(cfg.user_keys[0], "k\"2", "json users escaped-quote key");
+    ASSERT_EQ_STR(cfg.users[0].name, "dave", "json users escaped-quote name");
+    ASSERT_EQ_STR(cfg.users[0].key, "k\"2", "json users escaped-quote key");
 }
 
 /* ================================================================
@@ -2000,8 +2000,8 @@ test_json_users_shapes(void)
     ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(&cfg, "{\"users\":\"x\"}"), -1,
                   "non-array users");
     ASSERT_EQ_INT(cfg.n_users, 2, "non-array users: n_users kept");
-    ASSERT_EQ_STR(cfg.user_names[0], "alice", "non-array users: name[0] kept");
-    ASSERT_EQ_STR(cfg.user_names[1], "bob", "non-array users: name[1] kept");
+    ASSERT_EQ_STR(cfg.users[0].name, "alice", "non-array users: name[0] kept");
+    ASSERT_EQ_STR(cfg.users[1].name, "bob", "non-array users: name[1] kept");
 
     static const char *unterminated = "{\"users\":[\"zed:1\",";
     mqvpn_config_defaults(&cfg);
@@ -2009,8 +2009,8 @@ test_json_users_shapes(void)
     ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(&cfg, unterminated), -1,
                   "unterminated users");
     ASSERT_EQ_INT(cfg.n_users, 2, "unterminated users: n_users kept");
-    ASSERT_EQ_STR(cfg.user_names[0], "alice", "unterminated users: name[0] kept");
-    ASSERT_EQ_STR(cfg.user_names[1], "bob", "unterminated users: name[1] kept");
+    ASSERT_EQ_STR(cfg.users[0].name, "alice", "unterminated users: name[0] kept");
+    ASSERT_EQ_STR(cfg.users[1].name, "bob", "unterminated users: name[1] kept");
 
     char *path = write_tmp(unterminated);
     mqvpn_config_defaults(&cfg);
@@ -2018,8 +2018,8 @@ test_json_users_shapes(void)
     ASSERT_EQ_INT(mqvpn_config_load(&cfg, path), -1, "unterminated users via file");
     unlink(path);
     ASSERT_EQ_INT(cfg.n_users, 2, "unterminated users via file: n_users kept");
-    ASSERT_EQ_STR(cfg.user_names[0], "alice", "unterminated users via file: name[0]");
-    ASSERT_EQ_STR(cfg.user_names[1], "bob", "unterminated users via file: name[1]");
+    ASSERT_EQ_STR(cfg.users[0].name, "alice", "unterminated users via file: name[0]");
+    ASSERT_EQ_STR(cfg.users[1].name, "bob", "unterminated users via file: name[1]");
 }
 
 static void
@@ -3385,7 +3385,7 @@ test_user_spec_mistyped_ip_fails_load(void)
     ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(
                       &cfg, "{\"users\":[{\"name\":\"alice\",\"key\":\"a:b\"}]}"),
                   0, "JSON object key with ':'");
-    ASSERT_EQ_STR(cfg.user_keys[0], "a:b", "JSON object key with ':' kept whole");
+    ASSERT_EQ_STR(cfg.users[0].key, "a:b", "JSON object key with ':' kept whole");
     mqvpn_config_defaults(&cfg);
     ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(&cfg, "{\"users\":[\"alice:a:b\"]}"), -1,
                   "JSON string key with ':'");
@@ -3399,9 +3399,9 @@ test_user_spec_mistyped_ip_fails_load(void)
     ASSERT_EQ_INT(
         mqvpn_config_load_json_filecfg(&cfg, "{\"users\":[\" bob : k : 10.0.0.9 \"]}"), 0,
         "JSON string spaces around ':'");
-    ASSERT_EQ_STR(cfg.user_names[0], "bob", "JSON spaced name");
-    ASSERT_EQ_STR(cfg.user_keys[0], "k", "JSON spaced key");
-    ASSERT_EQ_STR(cfg.user_ips[0], "10.0.0.9", "JSON spaced fixed IP");
+    ASSERT_EQ_STR(cfg.users[0].name, "bob", "JSON spaced name");
+    ASSERT_EQ_STR(cfg.users[0].key, "k", "JSON spaced key");
+    ASSERT_EQ_STR(cfg.users[0].ip, "10.0.0.9", "JSON spaced fixed IP");
 
     path = write_tmp("[Auth]\nUser = alice : k : 10.0.0.9/24\n");
     mqvpn_config_defaults(&cfg);
@@ -3413,9 +3413,9 @@ test_user_spec_mistyped_ip_fails_load(void)
     ASSERT_EQ_INT(mqvpn_config_load(&cfg, path), 0, "INI spaces around ':'");
     unlink(path);
     ASSERT_EQ_INT(cfg.n_users, 1, "INI spaces around ':' adds the user");
-    ASSERT_EQ_STR(cfg.user_names[0], "alice", "INI spaced name");
-    ASSERT_EQ_STR(cfg.user_keys[0], "k", "INI spaced key");
-    ASSERT_EQ_STR(cfg.user_ips[0], "10.0.0.9", "INI spaced fixed IP");
+    ASSERT_EQ_STR(cfg.users[0].name, "alice", "INI spaced name");
+    ASSERT_EQ_STR(cfg.users[0].key, "k", "INI spaced key");
+    ASSERT_EQ_STR(cfg.users[0].ip, "10.0.0.9", "INI spaced fixed IP");
 }
 
 /* Table-driven round-trip test over MQVPN_SCHED_LIST / MQVPN_CC_LIST

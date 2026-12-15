@@ -910,7 +910,7 @@ svr_user_fixed_ip(const mqvpn_server_t *s, const char *username)
 {
     if (!username || username[0] == '\0') return 0;
     for (int i = 0; i < s->config.n_users; i++) {
-        if (strcmp(s->config.user_names[i], username) == 0) return s->config.user_ip4[i];
+        if (strcmp(s->config.users[i].name, username) == 0) return s->config.users[i].ip4;
     }
     return 0;
 }
@@ -931,15 +931,15 @@ static void
 svr_warn_shared_keys(mqvpn_server_t *s)
 {
     for (int i = 0; i < s->config.n_users; i++) {
-        if (s->config.user_keys[i][0] == '\0') continue;
+        if (s->config.users[i].key[0] == '\0') continue;
         for (int j = i + 1; j < s->config.n_users; j++) {
-            if (strcmp(s->config.user_keys[i], s->config.user_keys[j]) != 0) continue;
-            if (!s->config.user_ip4[i] && !s->config.user_ip4[j]) continue;
+            if (strcmp(s->config.users[i].key, s->config.users[j].key) != 0) continue;
+            if (!s->config.users[i].ip4 && !s->config.users[j].ip4) continue;
             LOG_W(s,
                   "users %s and %s share a key: logins are matched to %s, so %s's "
                   "settings are never used",
-                  s->config.user_names[i], s->config.user_names[j],
-                  s->config.user_names[i], s->config.user_names[j]);
+                  s->config.users[i].name, s->config.users[j].name,
+                  s->config.users[i].name, s->config.users[j].name);
         }
     }
 }
@@ -1493,7 +1493,7 @@ svr_auth_check(const mqvpn_server_t *s, const char *auth_token, size_t auth_toke
 
         /* Always iterate all users to keep timing constant */
         for (int i = 0; i < s->config.n_users; i++) {
-            const char *expected_key = s->config.user_keys[i];
+            const char *expected_key = s->config.users[i].key;
             if (expected_key[0] == '\0') continue;
             authed |= (mqvpn_auth_ct_compare(auth_token, auth_token_len, expected_key,
                                              strlen(expected_key)) == 0);
@@ -1509,10 +1509,10 @@ svr_auth_check(const mqvpn_server_t *s, const char *auth_token, size_t auth_toke
         snprintf(out_username, username_cap, "(global)");
     } else {
         for (int i = 0; i < s->config.n_users; i++) {
-            const char *ek = s->config.user_keys[i];
+            const char *ek = s->config.users[i].key;
             if (ek[0] != '\0' &&
                 mqvpn_auth_ct_compare(auth_token, auth_token_len, ek, strlen(ek)) == 0) {
-                snprintf(out_username, username_cap, "%s", s->config.user_names[i]);
+                snprintf(out_username, username_cap, "%s", s->config.users[i].name);
                 break;
             }
         }
@@ -2469,13 +2469,13 @@ mqvpn_server_new(const mqvpn_config_t *cfg, const mqvpn_server_callbacks_t *cbs,
     }
 
     for (int i = 0; i < s->config.n_users; i++) {
-        if (!s->config.user_ip4[i]) continue;
-        struct in_addr ua = {.s_addr = s->config.user_ip4[i]};
+        if (!s->config.users[i].ip4) continue;
+        struct in_addr ua = {.s_addr = s->config.users[i].ip4};
         if (mqvpn_addr_pool_reserve(&s->pool, &ua) < 0) {
             char ustr[INET_ADDRSTRLEN];
             inet_ntop(AF_INET, &ua, ustr, sizeof(ustr));
             LOG_E(s, "user %s: fixed IP %s is not a free client address of %s",
-                  s->config.user_names[i], ustr, cfg->subnet);
+                  s->config.users[i].name, ustr, cfg->subnet);
             goto cleanup;
         }
     }
@@ -3360,7 +3360,7 @@ mqvpn_server_list_users(const mqvpn_server_t *s, char names[][64], int max)
     if (!s || !names || max <= 0) return 0;
     int n = s->config.n_users < max ? s->config.n_users : max;
     for (int i = 0; i < n; i++)
-        snprintf(names[i], 64, "%s", s->config.user_names[i]);
+        snprintf(names[i], 64, "%s", s->config.users[i].name);
     return n;
 }
 

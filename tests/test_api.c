@@ -165,18 +165,18 @@ TEST(config_add_remove_user)
     mqvpn_config_t *cfg = mqvpn_config_new();
     ASSERT_EQ(mqvpn_config_add_user(cfg, "alice", "alice-key"), MQVPN_OK);
     ASSERT_EQ(cfg->n_users, 1);
-    ASSERT_STR_EQ(cfg->user_names[0], "alice");
-    ASSERT_STR_EQ(cfg->user_keys[0], "alice-key");
+    ASSERT_STR_EQ(cfg->users[0].name, "alice");
+    ASSERT_STR_EQ(cfg->users[0].key, "alice-key");
 
     ASSERT_EQ(mqvpn_config_add_user(cfg, "bob", "bob-key"), MQVPN_OK);
     ASSERT_EQ(cfg->n_users, 2);
     /* update existing */
     ASSERT_EQ(mqvpn_config_add_user(cfg, "alice", "alice-key-2"), MQVPN_OK);
     ASSERT_EQ(cfg->n_users, 2);
-    ASSERT_STR_EQ(cfg->user_keys[0], "alice-key-2");
+    ASSERT_STR_EQ(cfg->users[0].key, "alice-key-2");
     ASSERT_EQ(mqvpn_config_remove_user(cfg, "bob"), MQVPN_OK);
     ASSERT_EQ(cfg->n_users, 1);
-    ASSERT_STR_EQ(cfg->user_names[0], "alice");
+    ASSERT_STR_EQ(cfg->users[0].name, "alice");
     ASSERT_EQ(mqvpn_config_remove_user(cfg, "missing"), MQVPN_ERR_INVALID_ARG);
     ASSERT_EQ(mqvpn_config_add_user(NULL, "alice", "k"), MQVPN_ERR_INVALID_ARG);
     ASSERT_EQ(mqvpn_config_add_user(cfg, "", "k"), MQVPN_ERR_INVALID_ARG);
@@ -299,7 +299,7 @@ TEST(config_username_length)
     name[64] = '\0';
     ASSERT_EQ(mqvpn_config_add_user(cfg, name, "wrong"), MQVPN_ERR_INVALID_ARG);
     ASSERT_EQ(cfg->n_users, 1);
-    ASSERT_STR_EQ(cfg->user_keys[0], "original");
+    ASSERT_STR_EQ(cfg->users[0].key, "original");
     char json[256];
     snprintf(json, sizeof(json), "{\"users\":[{\"name\":\"%s\",\"key\":\"wrong\"}]}",
              name);
@@ -358,10 +358,10 @@ TEST(config_load_json)
     ASSERT_STR_EQ(cfg->tls_key, "/tmp/key.pem");
     ASSERT_EQ(cfg->max_clients, 99);
     ASSERT_EQ(cfg->n_users, 2);
-    ASSERT_STR_EQ(cfg->user_names[0], "alice");
-    ASSERT_STR_EQ(cfg->user_keys[0], "a1");
-    ASSERT_STR_EQ(cfg->user_names[1], "bob");
-    ASSERT_STR_EQ(cfg->user_keys[1], "b1");
+    ASSERT_STR_EQ(cfg->users[0].name, "alice");
+    ASSERT_STR_EQ(cfg->users[0].key, "a1");
+    ASSERT_STR_EQ(cfg->users[1].name, "bob");
+    ASSERT_STR_EQ(cfg->users[1].key, "b1");
     ASSERT_EQ(mqvpn_config_load_json(NULL, json), MQVPN_ERR_INVALID_ARG);
     ASSERT_EQ(mqvpn_config_load_json(cfg, NULL), MQVPN_ERR_INVALID_ARG);
     mqvpn_config_free(cfg);
@@ -396,8 +396,8 @@ TEST(config_load_json_duplicate_users_last_wins)
     mqvpn_config_t *cfg = mqvpn_config_new();
     ASSERT_EQ(mqvpn_config_load_json(cfg, json), MQVPN_OK);
     ASSERT_EQ(cfg->n_users, 1);
-    ASSERT_STR_EQ(cfg->user_names[0], "alice");
-    ASSERT_STR_EQ(cfg->user_keys[0], "new");
+    ASSERT_STR_EQ(cfg->users[0].name, "alice");
+    ASSERT_STR_EQ(cfg->users[0].key, "new");
     mqvpn_config_free(cfg);
 }
 
@@ -423,10 +423,10 @@ TEST(config_load_json_users_brace_in_string_value)
     mqvpn_config_t *cfg = mqvpn_config_new();
     ASSERT_EQ(mqvpn_config_load_json(cfg, json), MQVPN_OK);
     ASSERT_EQ(cfg->n_users, 2);
-    ASSERT_STR_EQ(cfg->user_names[0], "a}b");
-    ASSERT_STR_EQ(cfg->user_keys[0], "k1");
-    ASSERT_STR_EQ(cfg->user_names[1], "carol");
-    ASSERT_STR_EQ(cfg->user_keys[1], "c3");
+    ASSERT_STR_EQ(cfg->users[0].name, "a}b");
+    ASSERT_STR_EQ(cfg->users[0].key, "k1");
+    ASSERT_STR_EQ(cfg->users[1].name, "carol");
+    ASSERT_STR_EQ(cfg->users[1].key, "c3");
     mqvpn_config_free(cfg);
 }
 
@@ -552,21 +552,21 @@ TEST(api_json_users_reset_and_partial)
     ASSERT_EQ(mqvpn_config_add_user(cfg, "bob", "b2"), MQVPN_OK);
     ASSERT_EQ(mqvpn_config_load_json(cfg, "{\"users\":\"x\"}"), MQVPN_ERR_INVALID_ARG);
     ASSERT_EQ(cfg->n_users, 2);
-    ASSERT_STR_EQ(cfg->user_names[0], "alice");
-    ASSERT_STR_EQ(cfg->user_names[1], "bob");
+    ASSERT_STR_EQ(cfg->users[0].name, "alice");
+    ASSERT_STR_EQ(cfg->users[1].name, "bob");
 
     /* a syntax error leaves the config untouched */
     ASSERT_EQ(mqvpn_config_load_json(cfg, "{\"users\":[\"zed:1\","),
               MQVPN_ERR_INVALID_ARG);
     ASSERT_EQ(cfg->n_users, 2);
-    ASSERT_STR_EQ(cfg->user_names[0], "alice");
-    ASSERT_STR_EQ(cfg->user_names[1], "bob");
+    ASSERT_STR_EQ(cfg->users[0].name, "alice");
+    ASSERT_STR_EQ(cfg->users[1].name, "bob");
 
     /* a bad element in valid JSON keeps the elements before it */
     ASSERT_EQ(mqvpn_config_load_json(cfg, "{\"users\":[\"a:1\",5]}"),
               MQVPN_ERR_INVALID_ARG);
     ASSERT_EQ(cfg->n_users, 1);
-    ASSERT_STR_EQ(cfg->user_names[0], "a");
+    ASSERT_STR_EQ(cfg->users[0].name, "a");
 
     /* Long usernames must not turn into a different, truncated identity. */
     char name[201], key[201], longa[361], json[600];
