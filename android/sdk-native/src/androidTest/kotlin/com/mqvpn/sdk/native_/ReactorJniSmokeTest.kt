@@ -20,8 +20,9 @@ import java.net.InetSocketAddress
 /**
  * Every reactor entry point through the real JNI marshalling, on a device or
  * emulator: wait / wake / add / remove / release / destroy on a loopback
- * socket added before connect (the production order). Behaviour is covered
- * on the Linux host by tests/test_android_reactor.c; this proves the bridge.
+ * socket added before connect (the production order), and set_tun on a
+ * socket pair standing in for the TUN. Behaviour is covered on the Linux
+ * host by tests/test_android_reactor.c; this proves the bridge.
  * Also covers [NativeBridge.closeFd], the close PathManager uses on path fds.
  */
 @RunWith(AndroidJUnit4::class)
@@ -84,6 +85,33 @@ class ReactorJniSmokeTest {
                 if (fd >= 0) NativeBridge.closeFd(fd)
             }
         } finally {
+            NativeBridge.reactorFree(r)
+        }
+    }
+
+    @Test
+    fun reactorSetTun_readsTheTunInsideWait() {
+        val r = NativeBridge.reactorNew()
+        assertTrue(r != 0L)
+        val cfg = NativeBridge.configNew()
+        val client = NativeBridge.clientNew(cfg, NoopCallbacks())
+        // Stands in for the TUN (one write below, so one read); [0] is the reactor's end.
+        val tun = ParcelFileDescriptor.createSocketPair()
+        try {
+            assertTrue(client != 0L)
+            assertEquals(0, NativeBridge.reactorSetTun(r, client, tun[0].fd))
+            // A packet on the device side: the wait reads it into the client
+            // (which refuses it, having no tunnel) and reports one drain.
+            assertEquals(40, Os.write(tun[1].fileDescriptor, ByteArray(40) { 0x45 }, 0, 40))
+            assertEquals(1, NativeBridge.reactorWait(r, client, 1_000))
+            // Nothing left to read: the next wait runs to its timeout.
+            assertEquals(0, NativeBridge.reactorWait(r, client, 10))
+            // A fd that is not one is refused; the TUN stays.
+            assertEquals(-1, NativeBridge.reactorSetTun(r, client, -1))
+        } finally {
+            if (client != 0L) NativeBridge.reactorClientDestroy(r, client)
+            NativeBridge.configFree(cfg)
+            tun.forEach { it.close() } // after the destroy, as the session closes its TUN
             NativeBridge.reactorFree(r)
         }
     }

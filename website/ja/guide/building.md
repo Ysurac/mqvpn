@@ -209,7 +209,7 @@ android/
 ├── sdk-native/    # JNI ブリッジ → libmqvpn_jni.so
 ├── sdk-runtime/   # MqvpnPoller（tick ループ）
 ├── sdk-network/   # NetworkMonitor、PathBinder
-├── sdk-core/      # MqvpnVpnService、MqvpnManager、TunnelBridge
+├── sdk-core/      # MqvpnVpnService、MqvpnManager
 └── app/           # デモアプリ（Jetpack Compose）
 ```
 

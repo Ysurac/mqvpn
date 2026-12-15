@@ -10,11 +10,18 @@
  * it drops but counts the bytes on the path first — so the public
  * mqvpn_client_get_paths().bytes_rx is the delivery evidence, without any
  * accessor into the bind ctx. gro_policy is 0 everywhere a count matters
- * (one receive = one datagram, so the 64-unit drain budget is exact). */
+ * (one receive = one datagram, so the 64-unit drain budget is exact).
+ *
+ * The TUN cases use a SOCK_SEQPACKET pair for the TUN (one read = one packet,
+ * and a closed peer reads as end of file) and three link-time wrappers
+ * (-Wl,--wrap in CMakeLists.txt) for what an unconnected client cannot
+ * produce: backpressure, and a callback fired from inside a path drain. Each
+ * wrapper is the real function unless a case arms it. */
 
 #include "reactor.h"
 
 #include "log.h"
+#include "mqvpn_bind_posix.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -23,6 +30,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -171,6 +179,115 @@ path_bytes_rx(mqvpn_client_t *c, mqvpn_path_handle_t h)
         if (out[i].handle == h) return out[i].bytes_rx;
     CHECK(!"handle not listed by get_paths");
     return 0;
+}
+
+/* ── link-time wrappers (TUN cases) ── */
+
+int __real_mqvpn_client_get_interest(const mqvpn_client_t *c, mqvpn_interest_t *out);
+int __real_mqvpn_client_on_tun_packet(mqvpn_client_t *c, const uint8_t *pkt, size_t len);
+int __real_mqvpn_bind_posix_path_drain(void *ctx, mqvpn_client_t *client,
+                                       mqvpn_path_handle_t handle, int budget);
+
+#define SEAM_FED_MAX 128
+static struct {
+    int backpressure; /* get_interest reports tun_readable = 0 */
+    int again_at;     /* the on_tun_packet call (1-based) answered ERR_AGAIN; 0 = none */
+    int fed;          /* on_tun_packet calls */
+    size_t fed_len[SEAM_FED_MAX];
+    uint8_t fed_first[SEAM_FED_MAX];
+    void (*in_drain)(void); /* run once, inside the next path drain */
+} g_seam;
+
+static void
+seam_reset(void)
+{
+    memset(&g_seam, 0, sizeof(g_seam));
+}
+
+int
+__wrap_mqvpn_client_get_interest(const mqvpn_client_t *c, mqvpn_interest_t *out)
+{
+    int rc = __real_mqvpn_client_get_interest(c, out);
+    if (rc == MQVPN_OK && g_seam.backpressure) out->tun_readable = 0;
+    return rc;
+}
+
+int
+__wrap_mqvpn_client_on_tun_packet(mqvpn_client_t *c, const uint8_t *pkt, size_t len)
+{
+    CHECK(g_seam.fed < SEAM_FED_MAX);
+    g_seam.fed_len[g_seam.fed] = len;
+    g_seam.fed_first[g_seam.fed] = pkt[0];
+    g_seam.fed++;
+    if (g_seam.fed == g_seam.again_at) return MQVPN_ERR_AGAIN;
+    /* The unconnected client refuses the packet (no tunnel): any code but
+     * ERR_AGAIN, which is what the reactor must read on through. */
+    return __real_mqvpn_client_on_tun_packet(c, pkt, len);
+}
+
+int
+__wrap_mqvpn_bind_posix_path_drain(void *ctx, mqvpn_client_t *client,
+                                   mqvpn_path_handle_t handle, int budget)
+{
+    int rc = __real_mqvpn_bind_posix_path_drain(ctx, client, handle, budget);
+    if (g_seam.in_drain) {
+        void (*fn)(void) = g_seam.in_drain;
+        g_seam.in_drain = NULL;
+        fn();
+    }
+    return rc;
+}
+
+/* ── TUN helpers ── */
+
+/* tun[0] is the fd the reactor gets; tun[1] is the device side, where a
+ * test writes what the apps send and reads what the tunnel delivers. Both
+ * blocking: set_tun switches its end itself. */
+static void
+tun_pair(int tun[2])
+{
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, tun) == 0);
+}
+
+/* One packet of len bytes whose first byte is tag. */
+static void
+tun_send(int dev, uint8_t tag, size_t len)
+{
+    uint8_t buf[256];
+    CHECK(len <= sizeof(buf));
+    memset(buf, tag, len);
+    CHECK(write(dev, buf, len) == (ssize_t)len);
+}
+
+/* Packets queued on fd, read off it. */
+static int
+tun_pending(int fd)
+{
+    uint8_t buf[256];
+    int n = 0;
+    while (recv(fd, buf, sizeof(buf), MSG_DONTWAIT | MSG_PEEK) > 0) {
+        CHECK(recv(fd, buf, sizeof(buf), MSG_DONTWAIT) > 0);
+        n++;
+    }
+    return n;
+}
+
+static int
+real_tun_readable(mqvpn_client_t *c)
+{
+    mqvpn_interest_t in;
+    CHECK(__real_mqvpn_client_get_interest(c, &in) == MQVPN_OK);
+    return in.tun_readable;
+}
+
+/* A wait with nothing to do runs to its timeout: nothing is left readable
+ * in the poll set (a spin would return at once). */
+static void
+check_wait_times_out(mqvpn_android_reactor_t *r, mqvpn_client_t *c)
+{
+    int64_t t0 = now_ms();
+    CHECK(mqvpn_android_reactor_wait(r, c, 50) == 0);
+    CHECK(now_ms() - t0 >= 30);
 }
 
 /* ── tests ── */
@@ -567,6 +684,282 @@ test_error_branches(void)
     printf("  test_error_branches: OK\n");
 }
 
+static void
+test_tun_read_write_and_budget(void)
+{
+    sink_reset();
+    seam_reset();
+    mqvpn_android_reactor_t *r = mqvpn_android_reactor_new();
+    CHECK(r);
+    mqvpn_client_t *c = make_client();
+    int tun[2];
+    tun_pair(tun);
+
+    /* No TUN yet: the library reports nothing to read, a write goes nowhere. */
+    CHECK(real_tun_readable(c) == 0);
+    uint8_t out[60];
+    memset(out, 0x77, sizeof(out));
+    mqvpn_android_reactor_tun_write(r, out, sizeof(out));
+
+    /* set_tun: non-blocking from here, and the library is told. */
+    CHECK((fcntl(tun[0], F_GETFL) & O_NONBLOCK) == 0);
+    CHECK(mqvpn_android_reactor_set_tun(r, c, tun[0]) == MQVPN_OK);
+    CHECK((fcntl(tun[0], F_GETFL) & O_NONBLOCK) != 0);
+    CHECK(real_tun_readable(c) == 1);
+    CHECK(sink_count("android-reactor: tun: fd") == 1);
+
+    /* Three packets -> one wait -> all three reach the client, whole and in
+     * order. The client refuses each (no tunnel) and reading goes on. */
+    tun_send(tun[1], 0xa1, 40);
+    tun_send(tun[1], 0xa2, 41);
+    tun_send(tun[1], 0xa3, 42);
+    CHECK(mqvpn_android_reactor_wait(r, c, 2000) == 1);
+    CHECK(g_seam.fed == 3);
+    for (int i = 0; i < 3; i++) {
+        CHECK(g_seam.fed_len[i] == (size_t)(40 + i));
+        CHECK(g_seam.fed_first[i] == 0xa1 + i);
+    }
+    check_wait_times_out(r, c);
+
+    /* 70 packets: one pass stops at the budget, the next takes the rest. */
+    seam_reset();
+    for (int i = 0; i < 70; i++)
+        tun_send(tun[1], 0xb0, 20);
+    CHECK(mqvpn_android_reactor_wait(r, c, 2000) == 1);
+    CHECK(g_seam.fed == 64);
+    CHECK(mqvpn_android_reactor_wait(r, c, 2000) == 1);
+    CHECK(g_seam.fed == 70);
+    check_wait_times_out(r, c);
+
+    /* The other direction: tun_write puts one packet on the device side. */
+    uint8_t in[256];
+    mqvpn_android_reactor_tun_write(r, out, sizeof(out));
+    CHECK(recv(tun[1], in, sizeof(in), MSG_DONTWAIT) == (ssize_t)sizeof(out));
+    CHECK(memcmp(in, out, sizeof(out)) == 0);
+    CHECK(recv(tun[1], in, sizeof(in), MSG_DONTWAIT) == -1 && errno == EAGAIN);
+
+    /* A path, the TUN and a wake ready together: one wait serves all three. */
+    seam_reset();
+    struct sockaddr_in addr;
+    int fd = udp_socket(&addr);
+    int peer = udp_socket(NULL);
+    mqvpn_path_handle_t h = mqvpn_android_reactor_add_path(r, c, fd, "test0", 1, 0, 0);
+    CHECK(h >= 0);
+    send_n(peer, &addr, 1);
+    settle();
+    tun_send(tun[1], 0xc1, 30);
+    CHECK(mqvpn_android_reactor_wake(r) == 0);
+    CHECK(mqvpn_android_reactor_wait(r, c, 2000) == 2);
+    CHECK(path_bytes_rx(c, h) == DGRAM_LEN);
+    CHECK(g_seam.fed == 1);
+    check_wait_times_out(r, c);
+
+    /* Destroy forgets the TUN without closing it: not polled, not written. */
+    seam_reset();
+    mqvpn_android_reactor_client_destroy(r, c);
+    CHECK(fd_is_open(tun[0]));
+    tun_send(tun[1], 0xd1, 30);
+    check_wait_times_out(r, NULL);
+    CHECK(g_seam.fed == 0);
+    mqvpn_android_reactor_tun_write(r, out, sizeof(out));
+    CHECK(recv(tun[1], in, sizeof(in), MSG_DONTWAIT) == -1 && errno == EAGAIN);
+
+    CHECK(close(fd) == 0);
+    CHECK(close(peer) == 0);
+    CHECK(close(tun[0]) == 0);
+    CHECK(close(tun[1]) == 0);
+    mqvpn_android_reactor_free(r);
+    printf("  test_tun_read_write_and_budget: OK\n");
+}
+
+static void
+test_tun_backpressure(void)
+{
+    sink_reset();
+    seam_reset();
+    mqvpn_android_reactor_t *r = mqvpn_android_reactor_new();
+    CHECK(r);
+    mqvpn_client_t *c = make_client();
+    int tun[2];
+    tun_pair(tun);
+    CHECK(mqvpn_android_reactor_set_tun(r, c, tun[0]) == MQVPN_OK);
+
+    /* The library reports backpressure: the TUN is left alone, however many
+     * packets wait in it, and the wait still sleeps. */
+    for (int i = 0; i < 5; i++)
+        tun_send(tun[1], (uint8_t)(0xe0 + i), 20);
+    g_seam.backpressure = 1;
+    check_wait_times_out(r, c);
+    CHECK(g_seam.fed == 0);
+
+    /* Readable again; the second packet meets backpressure (ERR_AGAIN: the
+     * library dropped it). The pass ends there, the other three stay queued. */
+    g_seam.backpressure = 0;
+    g_seam.again_at = 2;
+    CHECK(mqvpn_android_reactor_wait(r, c, 2000) == 1);
+    CHECK(g_seam.fed == 2);
+
+    /* The library decides, wait by wait: still refusing, nothing is read. */
+    g_seam.backpressure = 1;
+    check_wait_times_out(r, c);
+    CHECK(g_seam.fed == 2);
+
+    /* Over: the three that waited arrive, in order. */
+    g_seam.backpressure = 0;
+    g_seam.again_at = 0;
+    CHECK(mqvpn_android_reactor_wait(r, c, 2000) == 1);
+    CHECK(g_seam.fed == 5);
+    for (int i = 2; i < 5; i++)
+        CHECK(g_seam.fed_first[i] == 0xe0 + i);
+    check_wait_times_out(r, c);
+
+    seam_reset();
+    mqvpn_android_reactor_client_destroy(r, c);
+    CHECK(close(tun[0]) == 0);
+    CHECK(close(tun[1]) == 0);
+    mqvpn_android_reactor_free(r);
+    printf("  test_tun_backpressure: OK\n");
+}
+
+/* What a reconnect does from tunnel_config_ready, which the library fires
+ * while a path is being drained: the next TUN replaces the current one, and
+ * the platform closes the previous one right after. */
+static struct {
+    mqvpn_android_reactor_t *r;
+    mqvpn_client_t *c;
+    int next_fd;
+    int prev_fd;
+} g_swap;
+
+static void
+swap_tun_in_drain(void)
+{
+    CHECK(mqvpn_android_reactor_set_tun(g_swap.r, g_swap.c, g_swap.next_fd) == MQVPN_OK);
+    CHECK(close(g_swap.prev_fd) == 0);
+}
+
+static void
+test_tun_replace_and_lost(void)
+{
+    sink_reset();
+    seam_reset();
+    /* A SOCK_SEQPACKET write to a closed peer raises SIGPIPE; a TUN never does. */
+    signal(SIGPIPE, SIG_IGN);
+    mqvpn_android_reactor_t *r = mqvpn_android_reactor_new();
+    CHECK(r);
+    mqvpn_client_t *c = make_client();
+    int a[2], b[2], n[2];
+    tun_pair(a);
+    tun_pair(b);
+    tun_pair(n);
+
+    /* B replaces A: A is no longer read (and never closed), B is. */
+    CHECK(mqvpn_android_reactor_set_tun(r, c, a[0]) == MQVPN_OK);
+    CHECK(mqvpn_android_reactor_set_tun(r, c, b[0]) == MQVPN_OK);
+    tun_send(a[1], 0x0a, 20);
+    tun_send(b[1], 0x0b, 21);
+    CHECK(mqvpn_android_reactor_wait(r, c, 2000) == 1);
+    CHECK(g_seam.fed == 1 && g_seam.fed_first[0] == 0x0b);
+    check_wait_times_out(r, c);
+    CHECK(fd_is_open(a[0]));
+    CHECK(tun_pending(a[0]) == 1);
+    CHECK(close(a[0]) == 0); /* the platform closes what was replaced */
+    CHECK(close(a[1]) == 0);
+
+    /* A refused fd, or no client, changes nothing: B stays the TUN. */
+    seam_reset();
+    CHECK(mqvpn_android_reactor_set_tun(r, c, -1) == MQVPN_ERR_INVALID_ARG);
+    int closed = dup(b[1]);
+    CHECK(closed >= 0 && close(closed) == 0);
+    CHECK(mqvpn_android_reactor_set_tun(r, c, closed) == MQVPN_ERR_INVALID_ARG);
+    CHECK(sink_count("refused") == 2);
+    CHECK(mqvpn_android_reactor_set_tun(r, NULL, n[0]) == MQVPN_ERR_INVALID_ARG);
+    tun_send(b[1], 0x1b, 22);
+    CHECK(mqvpn_android_reactor_wait(r, c, 2000) == 1);
+    CHECK(g_seam.fed == 1 && g_seam.fed_first[0] == 0x1b);
+
+    /* Replaced from inside a path drain, the previous TUN closed at once,
+     * while poll() already reported it readable: the pass reads the new TUN
+     * and does not take the closed number for a lost TUN. */
+    sink_reset();
+    seam_reset();
+    struct sockaddr_in addr;
+    int fd = udp_socket(&addr);
+    int peer = udp_socket(NULL);
+    mqvpn_path_handle_t h = mqvpn_android_reactor_add_path(r, c, fd, "test0", 1, 0, 0);
+    CHECK(h >= 0);
+    send_n(peer, &addr, 1);
+    settle();
+    tun_send(b[1], 0x2b, 23);
+    tun_send(n[1], 0x2c, 24);
+    g_swap.r = r;
+    g_swap.c = c;
+    g_swap.next_fd = n[0];
+    g_swap.prev_fd = b[0];
+    g_seam.in_drain = swap_tun_in_drain;
+    CHECK(mqvpn_android_reactor_wait(r, c, 2000) == 2);
+    CHECK(g_seam.in_drain == NULL);
+    CHECK(g_seam.fed == 1 && g_seam.fed_first[0] == 0x2c);
+    CHECK(sink_count("no longer read or written") == 0);
+    CHECK(real_tun_readable(c) == 1);
+    check_wait_times_out(r, c);
+    CHECK(close(b[1]) == 0);
+
+    /* The device side goes away. A refused write is logged once per TUN ... */
+    sink_reset();
+    seam_reset();
+    CHECK(close(n[1]) == 0);
+    uint8_t out[60];
+    memset(out, 0x77, sizeof(out));
+    mqvpn_android_reactor_tun_write(r, out, sizeof(out));
+    mqvpn_android_reactor_tun_write(r, out, sizeof(out));
+    CHECK(sink_count("android-reactor: tun: write to fd") == 1);
+    /* ... and the read side gives the TUN up: one WARN, the library told,
+     * and no event left to spin on. */
+    CHECK(mqvpn_android_reactor_wait(r, c, 2000) == 0);
+    CHECK(sink_count("end of file; no longer read or written") == 1);
+    CHECK(real_tun_readable(c) == 0);
+    check_wait_times_out(r, c);
+    CHECK(fd_is_open(n[0])); /* given up, not closed */
+    CHECK(close(n[0]) == 0);
+
+    /* Nor is a given-up TUN written. Here the device side stays open (a
+     * zero-length message reads as end of file), so a write would arrive. */
+    sink_reset();
+    int e[2];
+    tun_pair(e);
+    CHECK(mqvpn_android_reactor_set_tun(r, c, e[0]) == MQVPN_OK);
+    mqvpn_android_reactor_tun_write(r, out, sizeof(out));
+    CHECK(tun_pending(e[1]) == 1);
+    CHECK(write(e[1], out, 0) == 0);
+    CHECK(mqvpn_android_reactor_wait(r, c, 2000) == 0);
+    CHECK(sink_count("end of file; no longer read or written") == 1);
+    mqvpn_android_reactor_tun_write(r, out, sizeof(out));
+    CHECK(tun_pending(e[1]) == 0);
+    CHECK(close(e[0]) == 0);
+    CHECK(close(e[1]) == 0);
+
+    /* A TUN closed behind the reactor (POLLNVAL) is given up the same way. */
+    sink_reset();
+    int d[2];
+    tun_pair(d);
+    CHECK(mqvpn_android_reactor_set_tun(r, c, d[0]) == MQVPN_OK);
+    CHECK(real_tun_readable(c) == 1);
+    CHECK(close(d[0]) == 0);
+    CHECK(mqvpn_android_reactor_wait(r, c, 2000) == 0);
+    CHECK(sink_count("no longer read or written") == 1);
+    CHECK(real_tun_readable(c) == 0);
+    check_wait_times_out(r, c);
+    CHECK(close(d[1]) == 0);
+
+    mqvpn_android_reactor_client_destroy(r, c);
+    CHECK(close(fd) == 0);
+    CHECK(close(peer) == 0);
+    mqvpn_android_reactor_free(r);
+    signal(SIGPIPE, SIG_DFL);
+    printf("  test_tun_replace_and_lost: OK\n");
+}
+
 int
 main(void)
 {
@@ -579,6 +972,9 @@ main(void)
     test_bad_fd_reuse();
     test_poisoned();
     test_error_branches();
+    test_tun_read_write_and_budget();
+    test_tun_backpressure();
+    test_tun_replace_and_lost();
     mqvpn_log_set_sink(NULL, NULL); /* stderr again */
     printf("test_android_reactor: all OK\n");
     return 0;

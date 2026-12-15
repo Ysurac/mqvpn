@@ -5,10 +5,10 @@
  *
  * Platform code, not library code: compiled into libmqvpn_jni.so by the JNI
  * CMake and into tests/test_android_reactor on Linux hosts, never into
- * libmqvpn (the library keeps no event loop). One eventfd plus a fixed table
- * of MQVPN_MAX_PATHS entries {fd, handle, bind ctx, state}. The lifecycle
- * composites (add / remove / released / destroy) live here so the host test
- * covers the real code; the JNI layer only marshals.
+ * libmqvpn (the library keeps no event loop). One eventfd, a fixed table of
+ * MQVPN_MAX_PATHS entries {fd, handle, bind ctx, state} and one TUN fd. The
+ * lifecycle composites (add / remove / released / destroy / set_tun) live
+ * here so the host test covers the real code; the JNI layer only marshals.
  *
  * Threads: every call is tick-thread only, except mqvpn_android_reactor_wake()
  * (any thread). _new() may run before the poller thread exists; _free() runs
@@ -62,11 +62,24 @@ int mqvpn_android_reactor_wake(mqvpn_android_reactor_t *r);
  * network monitor owns drop detection); the eventfd is read once (its counter
  * resets, so every pending wake is consumed); a POLLNVAL entry becomes INVALID
  * (out of the poll set, WARN, ctx untouched).
+ * The TUN is in the poll set only while mqvpn_client_get_interest() reports
+ * tun_readable, asked before every poll(): the library alone decides when
+ * the TUN may be read (libmqvpn.h, mqvpn_client_on_tun_packet), so no pause
+ * state lives here. When readable, up to 64 packets go to
+ * mqvpn_client_on_tun_packet(); MQVPN_ERR_AGAIN ends the pass (the library
+ * dropped that packet), any other code does not (while the tunnel is down
+ * the library refuses every packet, and the TUN is still emptied). The
+ * caller ticks next, which sends what was accepted. A TUN that reports end
+ * of file or a read error other than EAGAIN / EINTR (its interface was
+ * deleted, or the fd was closed behind the platform) is given up: WARN, out
+ * of the poll set, mqvpn_client_set_tun_active(client, 0), and tun_write()
+ * becomes a no-op until the next set_tun().
  * The eventfd never has priority over RX: returning early on a pending wake
- * would starve receive under sustained TUN enqueue.
- * Returns the number of drains performed (>= 0); EINTR returns 0; any other
- * poll() error returns -1 (logged once). client == NULL is accepted only
- * while no entry is ATTACHED, otherwise -1 without polling. */
+ * would starve receive under sustained enqueue.
+ * Returns the number of drains performed (>= 0; a TUN pass that read a packet
+ * counts as one); EINTR returns 0; any other poll() error returns -1 (logged
+ * once). client == NULL is accepted only while no entry is ATTACHED,
+ * otherwise -1 without polling. */
 int mqvpn_android_reactor_wait(mqvpn_android_reactor_t *r, mqvpn_client_t *client,
                                int timeout_ms);
 
@@ -117,13 +130,34 @@ int mqvpn_android_reactor_path_released(mqvpn_android_reactor_t *r,
                                         mqvpn_client_t *client,
                                         mqvpn_path_handle_t handle);
 
+/* The TUN: one fd, borrowed like a path socket. The reactor reads it (in
+ * wait()) and writes it (tun_write()) and never closes it; the platform
+ * closes it only once it is no longer the reactor's TUN, that is after a
+ * later set_tun() or after client_destroy().
+ *
+ * Makes fd the client's TUN, in place of the current one if there is one (a
+ * reconnect creates the next TUN while the previous one is still open, and
+ * closes the previous one after this returns): fd becomes non-blocking, then
+ * mqvpn_client_set_tun_active(client, 1, fd), whose code is returned.
+ * MQVPN_ERR_INVALID_ARG if client is NULL or fd is negative or not open; the
+ * current TUN is then kept. There is no call to take the TUN away: the
+ * session keeps it until client_destroy(). */
+int mqvpn_android_reactor_set_tun(mqvpn_android_reactor_t *r, mqvpn_client_t *client,
+                                  int fd);
+
+/* The client's tun_output callback: one write() to the TUN, nothing while
+ * there is none. A packet the kernel refuses is dropped; the first such
+ * error on a TUN is logged (EAGAIN is not: nothing is wrong with the TUN). */
+void mqvpn_android_reactor_tun_write(mqvpn_android_reactor_t *r, const uint8_t *pkt,
+                                     size_t len);
+
 /* Whole-client teardown (the destroy contract of libmqvpn.h — the platform
  * quiesces RX, destroys, then closes its sockets): stop polling everything,
  * harvest every remaining ctx's RX counters (one log line of totals),
  * mqvpn_client_destroy() (the library finalises every still-attached ctx),
- * then clear the table without dereferencing anything. A NULL client only
- * clears the table (no harvest, no log line). Afterwards the table is empty
- * and wait(r, NULL, …) is legal again. */
+ * then clear the table without dereferencing anything and forget the TUN. A
+ * NULL client only clears the table and the TUN (no harvest, no log line).
+ * Afterwards the table is empty and wait(r, NULL, …) is legal again. */
 void mqvpn_android_reactor_client_destroy(mqvpn_android_reactor_t *r,
                                           mqvpn_client_t *client);
 

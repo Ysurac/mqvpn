@@ -21,13 +21,14 @@ import com.mqvpn.sdk.native_.NativeBridge
  *
  * All methods must be called from the engine thread (single-thread guarantee).
  *
- * Paths go through the executor-owned native reactor ([reactorHandle]): it
- * wraps each fd in the bundled POSIX bind, polls and drains it on the engine
- * thread, and runs the release/destroy composites.
+ * Paths and the TUN go through the executor-owned native reactor
+ * ([reactorHandle]): it wraps each path fd in the bundled POSIX bind, polls
+ * and drains the paths and the TUN on the engine thread, and runs the
+ * release/destroy composites.
  *
  * After [destroy] the client handle is 0 and every method returns an error
  * (or an empty result) WITHOUT a JNI call: a task queued behind the cleanup
- * that destroyed the client (a TUN batch, for instance) must never reach a
+ * that destroyed the client (a path event, for instance) must never reach a
  * freed pointer. Engine thread only, so the check is race-free.
  */
 class MqvpnTunnel internal constructor(
@@ -54,9 +55,6 @@ class MqvpnTunnel internal constructor(
 
     fun disconnect(): Int = live(ERR_INVALID_STATE) { NativeBridge.clientDisconnect(it) }
 
-    fun setTunActive(active: Boolean, tunFd: Int): Int =
-        live(ERR_INVALID_STATE) { NativeBridge.clientSetTunActive(it, active, tunFd) }
-
     // --- Path management (through the reactor) ---
 
     /**
@@ -82,10 +80,16 @@ class MqvpnTunnel internal constructor(
     fun pathReleased(pathHandle: Long): Int =
         live(ERR_INVALID_STATE) { NativeBridge.reactorPathReleased(reactorHandle, it, pathHandle) }
 
-    // --- I/O feed (TUN; path receive happens inside the reactor's wait) ---
+    // --- TUN (through the reactor, which reads and writes it natively) ---
 
-    fun onTunPacket(data: ByteArray, offset: Int, length: Int): Int =
-        live(ERR_INVALID_STATE) { NativeBridge.onTunPacket(it, data, offset, length) }
+    /**
+     * Makes [tunFd] the tunnel's TUN, in place of the current one if there is
+     * one. 0, or an error with the current TUN kept. The caller keeps owning
+     * the fd: it closes a replaced one after this returns, and the last one
+     * after [destroy].
+     */
+    fun setTun(tunFd: Int): Int =
+        live(ERR_INVALID_STATE) { NativeBridge.reactorSetTun(reactorHandle, it, tunFd) }
 
     // --- Engine tick ---
 
@@ -157,7 +161,7 @@ class MqvpnTunnel internal constructor(
      * Whole-client teardown through the reactor (stop polling, harvest,
      * mqvpn_client_destroy, forget the table). The handle is zeroed FIRST so
      * a later task on the engine thread sees a destroyed tunnel. Idempotent.
-     * The caller closes the path fds after this returns.
+     * The caller closes the path fds and the TUN after this returns.
      */
     fun destroy() {
         val h = clientHandle
@@ -170,7 +174,6 @@ class MqvpnTunnel internal constructor(
     companion object {
         private const val TAG = "MqvpnTunnel"
         internal const val REORDER_STATS_FIELDS = 19
-        const val ERR_AGAIN = -9
         /** MQVPN_ERR_INVALID_STATE: also what every call returns after [destroy]. */
         const val ERR_INVALID_STATE = -13
         private const val STATE_CLOSED = 6

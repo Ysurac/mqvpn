@@ -13,8 +13,8 @@ import org.junit.Test
 
 /**
  * A destroyed tunnel (client handle 0) answers every call without a JNI
- * call: a task queued behind the cleanup that destroyed the client (a TUN
- * batch, say) must never reach a freed pointer. Reaching NativeBridge here
+ * call: a task queued behind the cleanup that destroyed the client (a path
+ * event, say) must never reach a freed pointer. Reaching NativeBridge here
  * would throw UnsatisfiedLinkError in the unit-test JVM, so "no exception"
  * is the proof.
  */
@@ -26,11 +26,10 @@ class MqvpnTunnelTest {
         assertEquals(MqvpnTunnel.ERR_INVALID_STATE, t.setServerAddr("h", 1))
         assertEquals(MqvpnTunnel.ERR_INVALID_STATE, t.connect())
         assertEquals(MqvpnTunnel.ERR_INVALID_STATE, t.disconnect())
-        assertEquals(MqvpnTunnel.ERR_INVALID_STATE, t.setTunActive(true, 3))
+        assertEquals(MqvpnTunnel.ERR_INVALID_STATE, t.setTun(3))
         assertEquals(-1L, t.addPath(5, "wlan0"))
         assertEquals(MqvpnTunnel.ERR_INVALID_STATE, t.removePath(1L))
         assertEquals(MqvpnTunnel.ERR_INVALID_STATE, t.pathReleased(1L))
-        assertEquals(MqvpnTunnel.ERR_INVALID_STATE, t.onTunPacket(ByteArray(4), 0, 4))
         assertEquals(MqvpnTunnel.ERR_INVALID_STATE, t.tick())
         assertEquals(6, t.getState()) // CLOSED
         assertTrue(t.getPaths().isEmpty())

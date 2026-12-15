@@ -10,6 +10,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <poll.h>
 #include <stdint.h>
@@ -20,7 +21,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#define REACTOR_DRAIN_BUDGET 64 /* the BULK_READ_COUNT every platform uses */
+#define REACTOR_DRAIN_BUDGET 64    /* the BULK_READ_COUNT every platform uses */
+#define REACTOR_TUN_BUF      65536 /* the largest IP packet: a read never truncates */
 #define RX_LINE_FMT          "android-reactor: udp-rx: receives=%" PRIu64 " datagrams=%" PRIu64
 
 typedef struct {
@@ -38,6 +40,9 @@ struct mqvpn_android_reactor {
     int poll_err_logged;
     uint64_t rx_receives; /* totals of released paths (added on MQVPN_OK) */
     uint64_t rx_datagrams;
+    int tun_fd; /* borrowed; -1 = none */
+    int tun_write_err_logged;
+    uint8_t tun_buf[REACTOR_TUN_BUF];
 };
 
 static entry_t *
@@ -72,6 +77,7 @@ mqvpn_android_reactor_new(void)
         free(r);
         return NULL;
     }
+    r->tun_fd = -1;
     return r;
 }
 
@@ -123,11 +129,48 @@ consume_wake(mqvpn_android_reactor_t *r)
     (void)n;
 }
 
+static int
+tun_readable(const mqvpn_client_t *client)
+{
+    mqvpn_interest_t in;
+    return mqvpn_client_get_interest(client, &in) == MQVPN_OK && in.tun_readable;
+}
+
+/* Up to one budget of packets from the TUN into the client. Returns 1 if a
+ * packet was read. */
+static int
+drain_tun(mqvpn_android_reactor_t *r, mqvpn_client_t *client)
+{
+    int got = 0;
+    for (int i = 0; i < REACTOR_DRAIN_BUDGET; i++) {
+        /* r->tun_fd, not the number that was polled: a callback the library
+         * fired from a path drain in this same wait() (tunnel_config_ready on
+         * a reconnect) may have replaced the TUN and closed the previous one. */
+        ssize_t len = read(r->tun_fd, r->tun_buf, sizeof(r->tun_buf));
+        if (len > 0) {
+            got = 1;
+            if (mqvpn_client_on_tun_packet(client, r->tun_buf, (size_t)len) ==
+                MQVPN_ERR_AGAIN)
+                break;
+            continue;
+        }
+        if (len < 0 && errno == EINTR) continue;
+        if (len < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        /* Left alone, a dead TUN reports an event on every poll(). */
+        LOG_WRN("android-reactor: tun: fd %d: %s; no longer read or written", r->tun_fd,
+                len == 0 ? "end of file" : strerror(errno));
+        r->tun_fd = -1;
+        (void)mqvpn_client_set_tun_active(client, 0, -1);
+        break;
+    }
+    return got;
+}
+
 int
 mqvpn_android_reactor_wait(mqvpn_android_reactor_t *r, mqvpn_client_t *client,
                            int timeout_ms)
 {
-    struct pollfd pfd[MQVPN_MAX_PATHS + 1];
+    struct pollfd pfd[MQVPN_MAX_PATHS + 2];
     int slot[MQVPN_MAX_PATHS];
     int n = 0;
     for (int i = 0; i < MQVPN_MAX_PATHS; i++) {
@@ -143,8 +186,14 @@ mqvpn_android_reactor_wait(mqvpn_android_reactor_t *r, mqvpn_client_t *client,
     pfd[n].fd = r->wake_fd;
     pfd[n].events = POLLIN;
     pfd[n].revents = 0;
+    int tun_polled = client && r->tun_fd >= 0 && tun_readable(client);
+    if (tun_polled) {
+        pfd[n + 1].fd = r->tun_fd;
+        pfd[n + 1].events = POLLIN;
+        pfd[n + 1].revents = 0;
+    }
 
-    int rc = poll(pfd, (nfds_t)(n + 1), timeout_ms);
+    int rc = poll(pfd, (nfds_t)(n + 1 + tun_polled), timeout_ms);
     if (rc < 0) {
         if (errno == EINTR) return 0;
         if (!r->poll_err_logged) {
@@ -179,6 +228,8 @@ mqvpn_android_reactor_wait(mqvpn_android_reactor_t *r, mqvpn_client_t *client,
         }
     }
     if (pfd[n].revents & POLLIN) consume_wake(r);
+    /* Any event, an error included: the read tells a packet from a dead TUN. */
+    if (tun_polled && pfd[n + 1].revents) drains += drain_tun(r, client);
     return drains;
 }
 
@@ -335,6 +386,35 @@ mqvpn_android_reactor_path_released(mqvpn_android_reactor_t *r, mqvpn_client_t *
     return rc;
 }
 
+int
+mqvpn_android_reactor_set_tun(mqvpn_android_reactor_t *r, mqvpn_client_t *client, int fd)
+{
+    if (!client) return MQVPN_ERR_INVALID_ARG;
+    int fl = fd >= 0 ? fcntl(fd, F_GETFL) : -1;
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+        LOG_ERR("android-reactor: tun: fd %d refused: %s", fd,
+                fd >= 0 ? strerror(errno) : "not a descriptor");
+        return MQVPN_ERR_INVALID_ARG;
+    }
+    r->tun_fd = fd;
+    r->tun_write_err_logged = 0;
+    LOG_INF("android-reactor: tun: fd %d attached", fd);
+    return mqvpn_client_set_tun_active(client, 1, fd);
+}
+
+void
+mqvpn_android_reactor_tun_write(mqvpn_android_reactor_t *r, const uint8_t *pkt,
+                                size_t len)
+{
+    if (r->tun_fd < 0) return;
+    ssize_t n = write(r->tun_fd, pkt, len);
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && !r->tun_write_err_logged) {
+        r->tun_write_err_logged = 1;
+        LOG_WRN("android-reactor: tun: write to fd %d failed: %s", r->tun_fd,
+                strerror(errno));
+    }
+}
+
 void
 mqvpn_android_reactor_client_destroy(mqvpn_android_reactor_t *r, mqvpn_client_t *client)
 {
@@ -343,6 +423,7 @@ mqvpn_android_reactor_client_destroy(mqvpn_android_reactor_t *r, mqvpn_client_t 
         memset(r->e, 0, sizeof(r->e));
         r->rx_receives = 0;
         r->rx_datagrams = 0;
+        r->tun_fd = -1;
         return;
     }
     uint64_t receives = r->rx_receives, datagrams = r->rx_datagrams;
@@ -365,6 +446,7 @@ mqvpn_android_reactor_client_destroy(mqvpn_android_reactor_t *r, mqvpn_client_t 
     memset(r->e, 0, sizeof(r->e)); /* forget_all: no pointer is followed */
     r->rx_receives = 0;
     r->rx_datagrams = 0;
+    r->tun_fd = -1;
 }
 
 int

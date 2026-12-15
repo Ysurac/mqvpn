@@ -21,7 +21,9 @@
  * is wrapped in a bundled POSIX bind ctx (send: Linux GSO/sendmmsg with the
  * sticky fallback; receive: UDP_GRO) by the reactor in src/platform/android/,
  * which also poll()s the fds and drains them on the engine thread inside
- * reactorWait. No datagram crosses JNI. tun_output stays a direct write().
+ * reactorWait. The TUN fd Kotlin creates goes to the same reactor
+ * (reactorSetTun), which reads it in reactorWait and writes it for
+ * tun_output. No packet crosses JNI in either direction.
  */
 
 #include <jni.h>
@@ -123,7 +125,10 @@ jni_global_log_sink(mqvpn_log_level_t level, const char *msg, void *ctx)
 typedef struct {
     JavaVM *jvm;
     jobject callback_obj; /* GlobalRef — freed in reactorClientDestroy */
-    int tun_fd;           /* cached for fast write() in tun_output */
+    /* The reactor holding this client's TUN (set by reactorSetTun, NULL
+     * before): tun_output writes through it. The executor owns the reactor
+     * and frees it after reactorClientDestroy freed this context. */
+    mqvpn_android_reactor_t *reactor;
 
     /* Cached jmethodIDs (looked up once in clientNew) */
     jmethodID mid_tunnel_config_ready;
@@ -150,7 +155,7 @@ static jclass g_byte_array_cls = NULL;
  * client before the previous one is destroyed; a process-wide "active
  * context" would then be freed or updated for the wrong client. Small fixed
  * table under a mutex: registered in clientNew, removed in
- * reactorClientDestroy, read by clientSetTunActive.
+ * reactorClientDestroy, read by reactorSetTun.
  */
 /* A client whose destroy never runs (engine thread died) keeps its slot for
  * the process's life; a VpnService process never needs more than two. */
@@ -331,11 +336,7 @@ static void
 jni_tun_output(const uint8_t *pkt, size_t len, void *user_ctx)
 {
     jni_ctx_t *ctx = (jni_ctx_t *)user_ctx;
-    if (ctx->tun_fd >= 0) {
-        ssize_t n = write(ctx->tun_fd, pkt, len);
-        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
-            LOGW("tun write failed: %s", strerror(errno));
-    }
+    if (ctx->reactor) mqvpn_android_reactor_tun_write(ctx->reactor, pkt, len);
 }
 
 /* tunnel_config_ready: JNI upcall to Java */
@@ -949,7 +950,6 @@ JNI_FN(clientNew)(JNIEnv *env, jobject thiz, jlong cfg, jobject callbackObj)
 
     (*env)->GetJavaVM(env, &ctx->jvm);
     ctx->callback_obj = (*env)->NewGlobalRef(env, callbackObj);
-    ctx->tun_fd = -1;
 
     if (!ctx->callback_obj) {
         LOGE("NewGlobalRef failed");
@@ -1078,24 +1078,6 @@ JNI_FN(clientDisconnect)(JNIEnv *env, jobject thiz, jlong client)
     (void)env;
     (void)thiz;
     return mqvpn_client_disconnect((mqvpn_client_t *)(intptr_t)client);
-}
-
-/* clientSetTunActive(client, active, tunFd) → int */
-JNIEXPORT jint JNICALL
-JNI_FN(clientSetTunActive)(JNIEnv *env, jobject thiz, jlong client, jboolean active,
-                           jint tunFd)
-{
-    (void)env;
-    (void)thiz;
-    mqvpn_client_t *c = (mqvpn_client_t *)(intptr_t)client;
-
-    /* Update THIS client's cached tun_fd for the tun_output fast path */
-    jni_ctx_t *ctx = ctx_lookup(c, 0);
-    if (ctx) {
-        ctx->tun_fd = active ? tunFd : -1;
-    }
-
-    return mqvpn_client_set_tun_active(c, active ? 1 : 0, tunFd);
 }
 
 /*
@@ -1253,6 +1235,26 @@ JNI_FN(reactorPathReleased)(JNIEnv *env, jobject thiz, jlong reactor, jlong clie
         (mqvpn_path_handle_t)pathHandle);
 }
 
+/* reactorSetTun(reactor, client, tunFd) → int. Makes tunFd the client's TUN,
+ * in place of the current one if there is one: from here the reactor reads
+ * it inside reactorWait and writes it for tun_output. Kotlin keeps owning the
+ * fd, and closes a replaced one after this returns. MQVPN_ERR_INVALID_ARG if
+ * the fd is not open (the current TUN is then kept) or the client is not a
+ * live one. */
+JNIEXPORT jint JNICALL
+JNI_FN(reactorSetTun)(JNIEnv *env, jobject thiz, jlong reactor, jlong client, jint tunFd)
+{
+    (void)env;
+    (void)thiz;
+    mqvpn_android_reactor_t *r = (mqvpn_android_reactor_t *)(intptr_t)reactor;
+    mqvpn_client_t *c = (mqvpn_client_t *)(intptr_t)client;
+    jni_ctx_t *ctx = ctx_lookup(c, 0);
+    if (!r || !ctx) return MQVPN_ERR_INVALID_ARG;
+    /* Before the library learns of the TUN: tun_output writes through it. */
+    ctx->reactor = r;
+    return mqvpn_android_reactor_set_tun(r, c, (int)tunFd);
+}
+
 /* closeFd(fd) → 0, or the errno of a failed close(2) (NativeBridge.closeFd
  * says why the close is untagged). Not retried on EINTR: Linux has released
  * the fd by then. Any thread. */
@@ -1262,27 +1264,6 @@ JNI_FN(closeFd)(JNIEnv *env, jobject thiz, jint fd)
     (void)env;
     (void)thiz;
     return close(fd) == 0 ? 0 : errno;
-}
-
-/* ════════════════════════════════════════════════════════════════════════════
- *  I/O feed (TUN only — path receive happens inside reactorWait)
- * ════════════════════════════════════════════════════════════════════════════ */
-
-/* onTunPacket(client, pkt, offset, len) → int */
-JNIEXPORT jint JNICALL
-JNI_FN(onTunPacket)(JNIEnv *env, jobject thiz, jlong client, jbyteArray pkt, jint offset,
-                    jint len)
-{
-    (void)thiz;
-    mqvpn_client_t *c = (mqvpn_client_t *)(intptr_t)client;
-
-    jbyte *data = (*env)->GetByteArrayElements(env, pkt, NULL);
-    if (!data) return MQVPN_ERR_NO_MEMORY;
-
-    int rc = mqvpn_client_on_tun_packet(c, (const uint8_t *)(data + offset), (size_t)len);
-
-    (*env)->ReleaseByteArrayElements(env, pkt, data, JNI_ABORT);
-    return rc;
 }
 
 /* ════════════════════════════════════════════════════════════════════════════
