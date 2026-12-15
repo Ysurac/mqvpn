@@ -1957,18 +1957,6 @@ stream_append_capsules(cli_stream_t *s, const uint8_t *buf, size_t len)
     return 0;
 }
 
-/* RFC 9484 §4.7.1: a prefix length is at most the address length, and no
- * address bit beyond it is set. */
-static int
-ip_prefix_wellformed(uint8_t ip_ver, const uint8_t *addr, uint8_t prefix)
-{
-    unsigned bits = ip_ver == 4 ? 32 : 128;
-    if (prefix > bits) return 0;
-    for (unsigned bit = prefix; bit < bits; bit++)
-        if (addr[bit / 8] & (0x80u >> (bit % 8))) return 0;
-    return 1;
-}
-
 /* Whether an ADDRESS_ASSIGN capsule payload is well formed (RFC 9484
  * §4.7.1): every Assigned Address parses to the end of the payload and has a
  * well-formed prefix. The platforms size the TUN's netmask from the prefix,
@@ -1985,7 +1973,7 @@ mqvpn_address_assign_validate(const uint8_t *payload, size_t len)
                                                       ip_addr, &ip_len, &prefix,
                                                       &consumed) != XQC_OK)
             return -1;
-        if (!ip_prefix_wellformed(ip_ver, ip_addr, prefix)) return -1;
+        if (!mqvpn_ip_prefix_wellformed(ip_ver, ip_addr, prefix)) return -1;
         payload += consumed;
         len -= consumed;
     }
