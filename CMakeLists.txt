@@ -1925,33 +1925,48 @@ install(FILES "${CMAKE_BINARY_DIR}/packaging/NEWS.Debian.gz"
 
 # Policy §12.7: the debs are native packages, so each one ships changelog.gz
 # in the changelog format: an entry for this version, then NEWS.Debian, whose
-# latest version lintian looks up in the changelog. The entry is dated at the
-# last commit, so that the deb stays reproducible; without git, at the build
-# time.
+# latest version lintian looks up in the changelog, without its entry for this
+# version if it has one, so that no version appears twice. Without the first
+# entry, the changelog of a version that has a NEWS.Debian entry would be a
+# copy of NEWS.Debian.gz (lintian: duplicate-changelog-files). The entry is
+# dated at the last commit, so that the deb stays reproducible; without git,
+# at the build time.
 set(MQVPN_DEB_MAINTAINER "mp0rta <contact@mp0rta.dev>")
 file(STRINGS "${CMAKE_SOURCE_DIR}/packaging/NEWS.Debian" _news_first_line LIMIT_COUNT 1)
 string(REGEX REPLACE "^mqvpn \\(([^)]*)\\).*" "\\1" _news_version "${_news_first_line}")
-set(_changelog_entry "")
-if(NOT _news_version STREQUAL PROJECT_VERSION)
-    if(DEFINED ENV{SOURCE_DATE_EPOCH})
-        string(TIMESTAMP _changelog_date "%a, %d %b %Y %H:%M:%S +0000" UTC)
-    else()
-        execute_process(COMMAND git -C "${CMAKE_SOURCE_DIR}" log -1 --format=%ct
-            OUTPUT_VARIABLE _commit_time OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-        if(_commit_time MATCHES "^[0-9]+$")
-            # string(TIMESTAMP) formats SOURCE_DATE_EPOCH instead of the time now.
-            set(ENV{SOURCE_DATE_EPOCH} "${_commit_time}")
-        endif()
-        string(TIMESTAMP _changelog_date "%a, %d %b %Y %H:%M:%S +0000" UTC)
-        unset(ENV{SOURCE_DATE_EPOCH})
+if(DEFINED ENV{SOURCE_DATE_EPOCH})
+    string(TIMESTAMP _changelog_date "%a, %d %b %Y %H:%M:%S +0000" UTC)
+else()
+    execute_process(COMMAND git -C "${CMAKE_SOURCE_DIR}" log -1 --format=%ct
+        OUTPUT_VARIABLE _commit_time OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(_commit_time MATCHES "^[0-9]+$")
+        # string(TIMESTAMP) formats SOURCE_DATE_EPOCH instead of the time now.
+        set(ENV{SOURCE_DATE_EPOCH} "${_commit_time}")
     endif()
-    string(CONCAT _changelog_entry
-        "mqvpn (${PROJECT_VERSION}) unstable; urgency=medium\n\n"
-        "  * Release ${PROJECT_VERSION}. The release notes are on\n"
-        "    https://github.com/mqvpn/mqvpn/releases\n\n"
-        " -- ${MQVPN_DEB_MAINTAINER}  ${_changelog_date}\n\n")
+    string(TIMESTAMP _changelog_date "%a, %d %b %Y %H:%M:%S +0000" UTC)
+    unset(ENV{SOURCE_DATE_EPOCH})
 endif()
+string(CONCAT _changelog_entry
+    "mqvpn (${PROJECT_VERSION}) unstable; urgency=medium\n\n"
+    "  * Release ${PROJECT_VERSION}. The release notes are on\n"
+    "    https://github.com/mqvpn/mqvpn/releases\n\n"
+    " -- ${MQVPN_DEB_MAINTAINER}  ${_changelog_date}\n\n")
 file(READ "${CMAKE_SOURCE_DIR}/packaging/NEWS.Debian" _news)
+if(_news_version STREQUAL PROJECT_VERSION)
+    # Drop the first entry: up to the empty line after its " -- " line.
+    string(FIND "${_news}" "\n -- " _news_cut)
+    if(_news_cut EQUAL -1)
+        message(FATAL_ERROR "packaging/NEWS.Debian: its first entry has no \" -- \" line")
+    endif()
+    string(SUBSTRING "${_news}" ${_news_cut} -1 _news)
+    string(FIND "${_news}" "\n\n" _news_cut)
+    if(_news_cut EQUAL -1)
+        set(_news "")
+    else()
+        math(EXPR _news_cut "${_news_cut} + 2")
+        string(SUBSTRING "${_news}" ${_news_cut} -1 _news)
+    endif()
+endif()
 file(WRITE "${CMAKE_BINARY_DIR}/packaging/changelog" "${_changelog_entry}${_news}")
 execute_process(COMMAND gzip -9n -c "${CMAKE_BINARY_DIR}/packaging/changelog"
     OUTPUT_FILE "${CMAKE_BINARY_DIR}/packaging/changelog.gz"
