@@ -1,0 +1,3 @@
+# libmqvpn.so.4 and libxquic.so are in /usr/lib: dpkg runs ldconfig after
+# this package is installed, upgraded or removed (Policy §8.1.1).
+activate-noawait ldconfig
