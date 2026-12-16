@@ -247,6 +247,7 @@ set(MQVPN_LIB_SOURCES
     src/redundant_tx.c
     src/dedup_rx.c
     src/dgram_fq.c
+    src/dgram_tx.c
     src/addr_pool.c
     src/auth.c
     src/log.c

@@ -298,7 +298,7 @@ MQVPN_INTERNAL const char *mqvpn_path_state_label(int state);
 /* ── Redundant-mode client test hooks (tests/test_api.c) ──
  * The fixture gives the connection masque_stream_id 4.
  * The send stub stands in for every xquic datagram send of the ingress →
- * lane decision → tun_send_datagram sequence: a pinned copy gets the slot's
+ * lane decision → mqvpn_dgram_tx_send sequence: a pinned copy gets the slot's
  * xquic path id, the ordinary (non-pinned) send gets UINT64_MAX. Returns the
  * xquic send result (0 or -XQC_*). */
 typedef int (*mqvpn_test_send_fn)(void *ud, uint64_t xqc_path_id, const uint8_t *frame,

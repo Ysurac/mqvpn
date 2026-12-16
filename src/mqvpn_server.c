@@ -3049,7 +3049,7 @@ mqvpn_server_on_tun_packet(mqvpn_server_t *s, const uint8_t *pkt, size_t len)
     if (xret == -XQC_EAGAIN && target->dgram_fq) {
         /* Queue it in its flow's FIFO, so a flow sending more than this
          * client's paths carry only loses its own packets (see the client's
-         * tun_send_datagram, the same policy). */
+         * mqvpn_dgram_tx_send, the same policy). */
         uint32_t key = flow_hash_pkt(pkt, (int)len, true);
         size_t stamp_off = do_stamp ? frame_written - len - ext_len : 0;
         mqvpn_dgram_fq_enqueue(target->dgram_fq, key, fh, stamp_off, frame_buf,

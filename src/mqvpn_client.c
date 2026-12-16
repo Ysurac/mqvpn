@@ -60,6 +60,7 @@
 #include "reorder_tx.h"
 #include "redundant_tx.h"
 #include "dgram_fq.h"
+#include "dgram_tx.h"
 
 /* ─── Constants ─── */
 
@@ -98,23 +99,6 @@ static void cli_connect_tcp_note_status(mqvpn_client_t *c, cli_conn_t *conn, int
 #endif
 static void client_release_path_hold(mqvpn_client_t *c);
 
-/* Look up xquic per-path metrics by path_id in a stats snapshot.
- *
- * xqc_conn_stats_t.paths_info is a dynamically allocated buffer of
- * paths_info_count entries (xquic PR3 §4.3 Rev 4). Returns NULL if
- * path_id is not found. Read-only — caller may inspect any pm->* field
- * but must not write through the pointer. */
-static inline const xqc_path_metrics_t *
-xqc_find_path_metrics(const xqc_conn_stats_t *stats, uint64_t path_id)
-{
-    if (stats->paths_info == NULL) return NULL;
-    for (uint32_t j = 0; j < stats->paths_info_count; j++) {
-        const xqc_path_metrics_t *pm = &stats->paths_info[j];
-        if (pm->path_id == path_id) return pm;
-    }
-    return NULL;
-}
-
 /* ─── Internal types ─── */
 
 /* Per-path entry (Level 1 — survives reconnect).
@@ -122,22 +106,11 @@ xqc_find_path_metrics(const xqc_conn_stats_t *stats, uint64_t path_id)
  * and test_path_state_machine can construct slots directly. */
 #include "path_entry_internal.h"
 
-/* Whether redundant copies carry a sequence number on this connection. Starts
- * undecided; the first known capacity decides, and off is final. */
-typedef enum {
-    CLI_DEDUP_UNDECIDED = 0, /* capacity not known yet (or peer did not accept) */
-    CLI_DEDUP_ACTIVE,
-    CLI_DEDUP_OFF, /* no room for the header: off for the rest of the connection */
-} cli_dedup_state_t;
-
 /* Per-connection state (Level 2 — destroyed on reconnect) */
 struct cli_conn_s {
     mqvpn_client_t *client;
-    xqc_h3_conn_t *h3_conn;
     xqc_cid_t cid;
-    size_t dgram_mss;
     xqc_h3_request_t *masque_request;
-    uint64_t masque_stream_id;
     int tunnel_ok;
     /* xquic refused a datagram: stop reading the TUN until this connection's
      * write notify (a later connection never gets one for it) */
@@ -154,38 +127,25 @@ struct cli_conn_s {
     uint64_t dgram_lost_cnt;
     uint64_t dgram_acked_cnt;
 
-    /* Flow-aware reorder shim (§5). Created on connect when
-     * cfg.reorder.mode != OFF, freed on conn teardown. peer_reorder_supported
-     * gates TX stamping (§19.3/§19.4): set once negotiation confirms the peer
-     * advertised mqvpn-reorder. */
-    mqvpn_reorder_tx_t *reorder_tx;
+    /* The DATAGRAM send half (dgram_tx.h). Its reorder_tx, redundant_tx and
+     * dgram_fq are created on connect (reorder_tx when cfg.reorder.mode !=
+     * OFF, redundant_tx when cfg.redundant is set) and freed on conn
+     * teardown; peer_reorder_supported gates TX stamping (§19.3/§19.4): set
+     * once negotiation confirms the peer advertised mqvpn-reorder. */
+    mqvpn_dgram_tx_t tx;
+    /* Flow-aware reorder shim (§5), receive side; created with reorder_tx. */
     mqvpn_reorder_rx_t *reorder_rx;
-    int peer_reorder_supported;
     /* mqvpn-dedup: this request advertised it; the deciding 200 echoed it. */
     int dedup_advertised;
     int peer_dedup_supported;
-    /* Redundant copies carry a sequence number (Context ID 4) while the state
-     * is active; off for the rest of the connection once the header has no
-     * room. The next number is taken when a send is accepted, so a refused or
-     * dropped packet leaves no gap. Both start at zero with each connection. */
-    cli_dedup_state_t dedup_state;
-    uint32_t dedup_next_seq;
+    /* Redundant copies carry a sequence number (tx.dedup_on) once the first
+     * known capacity has room for the header; when it has none, dedup_off
+     * keeps it off for the rest of the connection. */
+    int dedup_off;
     /* Server's mqvpn-scheduler echo from the deciding 200 (0 = none reported). */
     int has_peer_sched;
     int peer_sched;
 
-    /* Redundant mode (client TX): created on connect when
-     * cfg.redundant is set, freed on conn teardown. */
-    mqvpn_redundant_tx_t *redundant_tx;
-    uint64_t redundant_refresh_us; /* last 100 ms metrics/slot refresh */
-    /* Datagrams xquic could not take yet, one FIFO per flow (dgram_fq.h);
-     * NULL falls back to dropping and pausing the TUN. */
-    mqvpn_dgram_fq_t *dgram_fq;
-    uint64_t dgram_fq_dropped_logged;
-    int redundant_full_warned; /* "tracking table full" logged, until select recovers */
-    /* Test seam: NULL in production (the real xquic sends). */
-    mqvpn_test_send_fn test_send;
-    void *test_send_ud;
 
 #ifdef MQVPN_HYBRID_TCP_LANE_ENABLED
     /* H2: lwIP TCP-lane stack. Created at tunnel-ready (needs the resolved
@@ -724,6 +684,8 @@ mqvpn_client_test_classify_status(int status)
     return (int)cli_classify_status(status);
 }
 
+static void cli_conn_init_tx(cli_conn_t *conn);
+
 /* Test-only: attach a bare (calloc-zeroed, no xquic) conn to the client so
  * the once-flag latch can be exercised without a live connection. Free with
  * mqvpn_client_test_conn_free (cli_conn_destroy handles the all-NULL conn).
@@ -737,6 +699,7 @@ mqvpn_client_test_conn_alloc(mqvpn_client_t *c)
     cli_conn_t *conn = calloc(1, sizeof(*conn));
     if (!conn) return -1;
     conn->client = c;
+    cli_conn_init_tx(conn);
     c->conn = conn;
     return 0;
 }
@@ -847,7 +810,7 @@ int
 mqvpn_client_test_conn_peer_reorder(const mqvpn_client_t *c)
 {
     if (!c || !c->conn) return -1;
-    return c->conn->peer_reorder_supported;
+    return c->conn->tx.peer_reorder_supported;
 }
 
 MQVPN_INTERNAL
@@ -982,10 +945,10 @@ int
 mqvpn_client_test_set_dgram_fq(mqvpn_client_t *c, int on)
 {
     if (!c || !c->conn) return -1;
-    mqvpn_dgram_fq_free(c->conn->dgram_fq);
-    c->conn->dgram_fq =
+    mqvpn_dgram_fq_free(c->conn->tx.dgram_fq);
+    c->conn->tx.dgram_fq =
         on ? mqvpn_dgram_fq_new(MQVPN_DGRAM_FQ_MAX_BYTES, MQVPN_DGRAM_FQ_QUANTUM) : NULL;
-    return on && !c->conn->dgram_fq ? -1 : 0;
+    return on && !c->conn->tx.dgram_fq ? -1 : 0;
 }
 
 /* Test-only: closes the CONNECT-IP stream, the H3 connection stays open. */
@@ -1001,8 +964,8 @@ MQVPN_INTERNAL
 int64_t
 mqvpn_client_test_dgram_fq_dropped(const mqvpn_client_t *c)
 {
-    if (!c || !c->conn || !c->conn->dgram_fq) return -1;
-    return (int64_t)mqvpn_dgram_fq_dropped(c->conn->dgram_fq);
+    if (!c || !c->conn || !c->conn->tx.dgram_fq) return -1;
+    return (int64_t)mqvpn_dgram_fq_dropped(c->conn->tx.dgram_fq);
 }
 
 /* Test-only: read the armed reconnect deadline (0 = disarmed). Lets tests
@@ -1548,8 +1511,8 @@ cb_h3_conn_create(xqc_h3_conn_t *h3_conn, const xqc_cid_t *cid, void *user_data)
 {
     (void)cid;
     cli_conn_t *conn = (cli_conn_t *)user_data;
-    conn->h3_conn = h3_conn;
-    conn->dgram_mss = xqc_h3_ext_datagram_get_mss(h3_conn);
+    conn->tx.h3_conn = h3_conn;
+    conn->tx.dgram_mss = xqc_h3_ext_datagram_get_mss(h3_conn);
     return 0;
 }
 
@@ -1557,8 +1520,8 @@ static void
 cb_h3_conn_handshake_finished(xqc_h3_conn_t *h3_conn, void *user_data)
 {
     cli_conn_t *conn = (cli_conn_t *)user_data;
-    conn->dgram_mss = xqc_h3_ext_datagram_get_mss(h3_conn);
-    LOG_I(conn->client, "handshake finished (dgram_mss=%zu)", conn->dgram_mss);
+    conn->tx.dgram_mss = xqc_h3_ext_datagram_get_mss(h3_conn);
+    LOG_I(conn->client, "handshake finished (dgram_mss=%zu)", conn->tx.dgram_mss);
     client_set_state(conn->client, MQVPN_STATE_AUTHENTICATING);
     cli_masque_start_tunnel(conn);
 }
@@ -1734,7 +1697,7 @@ cli_masque_start_tunnel(cli_conn_t *conn)
     }
     /* Advertise dedup only when this client sends redundant copies. */
     conn->dedup_advertised =
-        c->config.redundant && c->config.redundant_dedup && conn->redundant_tx != NULL;
+        c->config.redundant && c->config.redundant_dedup && conn->tx.redundant_tx != NULL;
     if (conn->dedup_advertised) {
         hdrs[hdr_count].name =
             (struct iovec){.iov_base = MQVPN_DEDUP_HDR_NAME,
@@ -1766,8 +1729,8 @@ cli_masque_start_tunnel(cli_conn_t *conn)
         return -1;
     }
 
-    conn->masque_stream_id = xqc_h3_stream_id(req);
-    LOG_I(c, "Extended CONNECT sent (stream_id=%" PRIu64 ")", conn->masque_stream_id);
+    conn->tx.masque_stream_id = xqc_h3_stream_id(req);
+    LOG_I(c, "Extended CONNECT sent (stream_id=%" PRIu64 ")", conn->tx.masque_stream_id);
     return 0;
 }
 
@@ -1788,7 +1751,7 @@ cli_tcp_lane_open_stream(void *client_ctx, void *flow_handle, const mqvpn_flow_k
 {
     mqvpn_client_t *c = (mqvpn_client_t *)client_ctx;
     cli_conn_t *conn = c->conn;
-    if (!conn || !conn->h3_conn) {
+    if (!conn || !conn->tx.h3_conn) {
         /* Accept fired without a live H3 connection (teardown race) — the
          * flow can never become real. */
         return mqvpn_tcp_lane_abort_pending(flow_handle);
@@ -2240,7 +2203,7 @@ cli_connect_ip_scan_headers(cli_conn_t *conn, const xqc_http_headers_t *headers)
      * deciding 200 (order independent within it), so an echo smuggled into
      * an interim response or trailers can't enable TX stamping. */
     if (decided_200 && reorder_echo) {
-        conn->peer_reorder_supported = 1;
+        conn->tx.peer_reorder_supported = 1;
         LOG_I(c, "peer advertised mqvpn-reorder; TX stamping enabled");
     } else if (decided_200 &&
                mqvpn_reorder_should_advertise(c->config.reorder.mode, conn->reorder_rx)) {
@@ -2287,13 +2250,13 @@ cli_connect_ip_on_headers(cli_stream_t *stream, xqc_h3_request_t *h3_request)
 static void
 cli_dedup_update(cli_conn_t *conn, size_t udp_mss)
 {
-    if (!conn->peer_dedup_supported || conn->dedup_state == CLI_DEDUP_OFF || !udp_mss)
-        return;
+    if (!conn->peer_dedup_supported || conn->dedup_off || !udp_mss) return;
     if (!conn->addr6_assigned || udp_mss >= IPV6_MIN_MTU + MQVPN_DEDUP_HDR_LEN) {
-        conn->dedup_state = CLI_DEDUP_ACTIVE;
+        conn->tx.dedup_on = 1;
         return;
     }
-    conn->dedup_state = CLI_DEDUP_OFF;
+    conn->tx.dedup_on = 0;
+    conn->dedup_off = 1;
     LOG_I(conn->client, "dedup off for this connection: no room for its header above the "
                         "IPv6 minimum MTU");
 }
@@ -2303,16 +2266,16 @@ cli_dedup_update(cli_conn_t *conn, size_t udp_mss)
 static size_t
 cli_known_udp_mss(const cli_conn_t *conn)
 {
-    if (conn->dgram_mss == 0) return 0;
-    size_t udp_mss =
-        xqc_h3_ext_masque_udp_mss(conn->dgram_mss, conn->masque_stream_id, MQVPN_CTX_IP);
+    if (conn->tx.dgram_mss == 0) return 0;
+    size_t udp_mss = xqc_h3_ext_masque_udp_mss(conn->tx.dgram_mss,
+                                               conn->tx.masque_stream_id, MQVPN_CTX_IP);
     return udp_mss >= 68 ? udp_mss : 0;
 }
 
 static inline int
 cli_dedup_on(const cli_conn_t *conn)
 {
-    return conn->dedup_state == CLI_DEDUP_ACTIVE;
+    return conn->tx.dedup_on;
 }
 
 /* The TUN MTU for @mtu, the largest inner packet a DATAGRAM carries: capped
@@ -2325,7 +2288,7 @@ cli_tun_mtu(cli_conn_t *conn, int mtu)
     mqvpn_client_t *c = conn->client;
     mtu = apply_mtu_cap(c->config.tun_mtu, mtu, c);
     int reorder_on =
-        c->config.reorder.mode != MQVPN_REORDER_OFF && conn->peer_reorder_supported;
+        c->config.reorder.mode != MQVPN_REORDER_OFF && conn->tx.peer_reorder_supported;
     size_t ext = mqvpn_dgram_ext_overhead(reorder_on, cli_dedup_on(conn));
     mtu -= (int)ext;
     if (ext && conn->addr6_assigned && mtu < IPV6_MIN_MTU) mtu = IPV6_MIN_MTU;
@@ -2347,8 +2310,9 @@ static int
 cli_check_ipv6_mtu(cli_conn_t *conn, int mtu)
 {
     mqvpn_client_t *c = conn->client;
-    mtu -= (int)mqvpn_dgram_ext_overhead(
-        c->config.reorder.mode != MQVPN_REORDER_OFF && conn->peer_reorder_supported, 0);
+    mtu -= (int)mqvpn_dgram_ext_overhead(c->config.reorder.mode != MQVPN_REORDER_OFF &&
+                                             conn->tx.peer_reorder_supported,
+                                         0);
     if (!conn->addr6_assigned || mtu >= IPV6_MIN_MTU) return 0;
     LOG_E(c, "IPv6 requires an inner MTU of at least 1280 (available=%d)", mtu);
     cli_fail_conn(conn, MQVPN_ERR_INVALID_ARG);
@@ -2783,7 +2747,7 @@ cb_dgram_read(xqc_h3_conn_t *h3_conn, const void *data, size_t data_len, void *u
     }
     /* RFC 9297 §2.1: only datagrams of the tunnel request; RFC 9484 §6: a
      * Context ID this endpoint does not know is dropped silently. */
-    if (qsid != conn->masque_stream_id / 4) {
+    if (qsid != conn->tx.masque_stream_id / 4) {
         LOG_D(c, "dgram: qsid %" PRIu64 " is not the tunnel stream; dropping", qsid);
         return;
     }
@@ -2810,8 +2774,6 @@ cb_dgram_read(xqc_h3_conn_t *h3_conn, const void *data, size_t data_len, void *u
     }
 }
 
-static void cli_fq_drain(mqvpn_client_t *c, cli_conn_t *conn);
-
 static void
 cb_dgram_write(xqc_h3_conn_t *h3_conn, void *user_data)
 {
@@ -2820,7 +2782,7 @@ cb_dgram_write(xqc_h3_conn_t *h3_conn, void *user_data)
     if (!conn) return;
     mqvpn_client_t *c = conn->client;
 
-    cli_fq_drain(c, conn);
+    mqvpn_dgram_tx_drain(&conn->tx, client_now_us(c));
     if (conn->backpressure) {
         conn->backpressure = 0;
         if (c->cbs.ready_for_tun) c->cbs.ready_for_tun(c->user_ctx);
@@ -2833,12 +2795,7 @@ cb_dgram_write(xqc_h3_conn_t *h3_conn, void *user_data)
 static void
 cli_dgram_notify(cli_conn_t *conn, uint64_t id, int acked)
 {
-    if (!conn) return;
-    if (conn->redundant_tx) {
-        int r = acked ? mqvpn_redundant_tx_on_acked(conn->redundant_tx, id)
-                      : mqvpn_redundant_tx_on_lost(conn->redundant_tx, id);
-        if (r != 1 && r != -1) return;
-    }
+    if (!conn || !mqvpn_dgram_tx_on_ack(&conn->tx, id, acked)) return;
     if (acked) {
         conn->dgram_acked_cnt++;
         conn->client->dgram_acked++;
@@ -2869,13 +2826,13 @@ cb_dgram_mss_updated(xqc_h3_conn_t *h, size_t mss, void *ud)
     (void)h;
     cli_conn_t *conn = (cli_conn_t *)ud;
     if (!conn) return;
-    conn->dgram_mss = mss;
+    conn->tx.dgram_mss = mss;
     mqvpn_client_t *c = conn->client;
     LOG_I(c, "datagram MSS updated: %zu", mss);
 
     if (c->tun_active) {
         size_t udp_mss =
-            xqc_h3_ext_masque_udp_mss(mss, conn->masque_stream_id, MQVPN_CTX_IP);
+            xqc_h3_ext_masque_udp_mss(mss, conn->tx.masque_stream_id, MQVPN_CTX_IP);
         if (udp_mss >= 68) {
             int new_mtu = (int)udp_mss;
             if (cli_check_ipv6_mtu(conn, new_mtu) < 0) return;
@@ -3307,24 +3264,24 @@ cli_conn_destroy(mqvpn_client_t *c)
      * have already been invoked by xquic before we reach here, so
      * h3_conn/masque_request are already invalid.
      */
-    conn->h3_conn = NULL;
+    conn->tx.h3_conn = NULL;
     conn->masque_request = NULL;
     conn->tunnel_ok = 0;
     conn->addr_assigned = 0;
     conn->addr6_assigned = 0;
 
-    if (conn->reorder_tx) {
-        mqvpn_reorder_tx_free(conn->reorder_tx);
-        conn->reorder_tx = NULL;
+    if (conn->tx.reorder_tx) {
+        mqvpn_reorder_tx_free(conn->tx.reorder_tx);
+        conn->tx.reorder_tx = NULL;
     }
     if (conn->reorder_rx) {
         mqvpn_reorder_rx_free(conn->reorder_rx);
         conn->reorder_rx = NULL;
     }
-    mqvpn_redundant_tx_free(conn->redundant_tx);
-    conn->redundant_tx = NULL;
-    mqvpn_dgram_fq_free(conn->dgram_fq);
-    conn->dgram_fq = NULL;
+    mqvpn_redundant_tx_free(conn->tx.redundant_tx);
+    conn->tx.redundant_tx = NULL;
+    mqvpn_dgram_fq_free(conn->tx.dgram_fq);
+    conn->tx.dgram_fq = NULL;
 
 #ifdef MQVPN_HYBRID_TCP_LANE_ENABLED
     /* Teardown contract: tcp_lane BEFORE lwip_ctx — flow teardown will
@@ -3380,6 +3337,7 @@ cli_start_connection(mqvpn_client_t *c)
     cli_conn_t *conn = calloc(1, sizeof(*conn));
     if (!conn) return -1;
     conn->client = c;
+    cli_conn_init_tx(conn);
 
     int multipath = c->config.multipath ? 1 : 0;
 
@@ -3482,7 +3440,7 @@ cli_start_connection(mqvpn_client_t *c)
 
     /* cid may be misaligned inside xquic's internal structures */
     memcpy(&conn->cid, (const void *)cid, sizeof(conn->cid));
-    if (conn->h3_conn) xqc_h3_ext_datagram_set_user_data(conn->h3_conn, conn);
+    if (conn->tx.h3_conn) xqc_h3_ext_datagram_set_user_data(conn->tx.h3_conn, conn);
 
     /* Primary path: xquic synchronously creates path_id 0 as part of conn
      * creation. PR4 transitions PENDING -> VALIDATING via direct write
@@ -3499,13 +3457,14 @@ cli_start_connection(mqvpn_client_t *c)
 
     c->conn = conn; /* ownership transfer — cleanup won't free */
 
-    conn->dgram_fq = mqvpn_dgram_fq_new(MQVPN_DGRAM_FQ_MAX_BYTES, MQVPN_DGRAM_FQ_QUANTUM);
-    if (!conn->dgram_fq)
+    conn->tx.dgram_fq =
+        mqvpn_dgram_fq_new(MQVPN_DGRAM_FQ_MAX_BYTES, MQVPN_DGRAM_FQ_QUANTUM);
+    if (!conn->tx.dgram_fq)
         LOG_W(c, "datagram queue alloc failed; dropping datagrams xquic cannot take");
 
     if (c->config.redundant) {
-        conn->redundant_tx = mqvpn_redundant_tx_new();
-        if (!conn->redundant_tx)
+        conn->tx.redundant_tx = mqvpn_redundant_tx_new();
+        if (!conn->tx.redundant_tx)
             LOG_W(c, "redundant mode alloc failed; sending without redundancy");
     }
     /* §5: create the reorder shim engines when locally enabled. TX stamping
@@ -3515,14 +3474,14 @@ cli_start_connection(mqvpn_client_t *c)
      * match the peer (§6.2); derive them from the client clock + conn_id. */
     if (c->config.reorder.mode != MQVPN_REORDER_OFF) {
         uint64_t seed_base = client_now_us(c) ^ ((uint64_t)c->conn_id << 32);
-        conn->reorder_tx = mqvpn_reorder_tx_new(&c->config.reorder, seed_base);
+        conn->tx.reorder_tx = mqvpn_reorder_tx_new(&c->config.reorder, seed_base);
         conn->reorder_rx = mqvpn_reorder_rx_new(
             &c->config.reorder, seed_base ^ 0x9e3779b9, cli_reorder_deliver, conn);
-        if (!conn->reorder_tx || !conn->reorder_rx) {
+        if (!conn->tx.reorder_tx || !conn->reorder_rx) {
             LOG_W(c, "reorder engine alloc failed; falling back to RAW");
-            if (conn->reorder_tx) {
-                mqvpn_reorder_tx_free(conn->reorder_tx);
-                conn->reorder_tx = NULL;
+            if (conn->tx.reorder_tx) {
+                mqvpn_reorder_tx_free(conn->tx.reorder_tx);
+                conn->tx.reorder_tx = NULL;
             }
             if (conn->reorder_rx) {
                 mqvpn_reorder_rx_free(conn->reorder_rx);
@@ -4309,6 +4268,47 @@ cli_send_ptb(mqvpn_client_t *c, cli_conn_t *conn, uint8_t ip_ver, size_t mtu,
                          mtu, c->cbs.tun_output, c->user_ctx, pkt, len);
 }
 
+/* ─── dgram_tx ops ─── */
+
+static int
+cli_tx_paths(void *owner, uint64_t *xqc_path_id, int *live)
+{
+    mqvpn_client_t *c = ((cli_conn_t *)owner)->client;
+    for (int i = 0; i < c->n_paths; i++) {
+        const path_entry_t *p = &c->paths[i];
+        live[i] = p->xquic_path_live && p->state == PATH_LC_ACTIVE;
+        xqc_path_id[i] = p->xqc_path_id;
+    }
+    return c->n_paths;
+}
+
+static void
+cli_tx_send_ptb(void *owner, uint8_t ip_ver, size_t mtu, const uint8_t *pkt, size_t len)
+{
+    cli_conn_t *conn = owner;
+    cli_send_ptb(conn->client, conn, ip_ver, mtu, pkt, len);
+}
+
+static void
+cli_tx_log(void *owner, mqvpn_log_level_t level, const char *msg)
+{
+    client_log(((cli_conn_t *)owner)->client, level, "%s", msg);
+}
+
+static const mqvpn_dgram_tx_ops_t cli_tx_ops = {
+    .paths = cli_tx_paths,
+    .send_ptb = cli_tx_send_ptb,
+    .log = cli_tx_log,
+};
+
+static void
+cli_conn_init_tx(cli_conn_t *conn)
+{
+    mqvpn_client_t *c = conn->client;
+    mqvpn_dgram_tx_init(&conn->tx, &cli_tx_ops, conn, &c->dgram_sent, c->config.scheduler,
+                        c->config.reorder.mode);
+}
+
 /* Reorder STAMP/RAW/DROP_MTU decision + both ICMP PTB paths (stamped
  * over-MTU and RAW over-MTU). Computes udp_mss internally. Caller must
  * zero-initialize *do_stamp, *redundant and *peek: early returns (drops before the gate)
@@ -4442,7 +4442,7 @@ tun_decide_lane(mqvpn_client_t *c, cli_conn_t *conn, const uint8_t *pkt, size_t 
                     c->pkts_lane_tcp_dropped++;
                 /* Consumed by lwIP. MUST be an explicit TUN_INGRESS_DROP:
                  * proceeding would ALSO send the packet RAW via
-                 * tun_send_datagram (double-processing). */
+                 * mqvpn_dgram_tx_send (double-processing). */
                 return TUN_INGRESS_DROP;
             }
 #endif
@@ -4466,13 +4466,13 @@ tun_decide_lane(mqvpn_client_t *c, cli_conn_t *conn, const uint8_t *pkt, size_t 
      * STAMP consumes the reorder header's bytes of those (§9), so the peek uses udp_mss
      * as the "max inner without reorder" budget. */
     size_t udp_mss = 0;
-    if (conn->dgram_mss > 0)
-        udp_mss = xqc_h3_ext_masque_udp_mss(conn->dgram_mss, conn->masque_stream_id,
+    if (conn->tx.dgram_mss > 0)
+        udp_mss = xqc_h3_ext_masque_udp_mss(conn->tx.dgram_mss, conn->tx.masque_stream_id,
                                             MQVPN_CTX_IP);
 
     size_t ptb_mtu = 0;
     mqvpn_rgate_verdict_t rv;
-    if (conn->redundant_tx &&
+    if (conn->tx.redundant_tx &&
         mqvpn_redundant_match(c->config.redundant_ports, c->config.n_redundant_ports, pkt,
                               len)) {
         /* Redundant packets go out RAW on every path: no reorder stamp, so no
@@ -4485,7 +4485,7 @@ tun_decide_lane(mqvpn_client_t *c, cli_conn_t *conn, const uint8_t *pkt, size_t 
         rv = mqvpn_rgate_decide(NULL, 0, MQVPN_REORDER_OFF, pkt, len, client_now_us(c),
                                 budget, peek, &ptb_mtu);
     } else {
-        rv = mqvpn_rgate_decide(conn->reorder_tx, conn->peer_reorder_supported,
+        rv = mqvpn_rgate_decide(conn->tx.reorder_tx, conn->tx.peer_reorder_supported,
                                 c->config.reorder.mode, pkt, len, client_now_us(c),
                                 (uint32_t)udp_mss, peek, &ptb_mtu);
     }
@@ -4496,298 +4496,6 @@ tun_decide_lane(mqvpn_client_t *c, cli_conn_t *conn, const uint8_t *pkt, size_t 
     }
 
     return TUN_INGRESS_PROCEED;
-}
-
-/* One xquic datagram send. path_id UINT64_MAX = the ordinary scheduled send
- * (with the flow-hash hint), anything else pins the copy to that xquic path.
- * conn->test_send (tests only) replaces both. */
-static xqc_int_t
-tun_xqc_send(mqvpn_client_t *c, cli_conn_t *conn, const uint8_t *buf, size_t n,
-             uint64_t *dgram_id, uint32_t flow_hash, uint64_t path_id)
-{
-    if (conn->test_send)
-        return conn->test_send(conn->test_send_ud, path_id, buf, n, dgram_id);
-    if (path_id != UINT64_MAX)
-        return xqc_h3_ext_datagram_send_on_path(
-            conn->h3_conn, (void *)buf, n, dgram_id,
-            mqvpn_dgram_qos_level(c->config.scheduler), path_id);
-    xqc_conn_set_dgram_flow_hash(xqc_h3_conn_get_xqc_conn(conn->h3_conn), flow_hash);
-    return xqc_h3_ext_datagram_send(conn->h3_conn, (void *)buf, n, dgram_id,
-                                    mqvpn_dgram_qos_level(c->config.scheduler));
-}
-
-/* A queued frame carrying the dedup header leaves the queue. While dedup is
- * on it takes its number now (written in place; cli_fq_send takes it once the
- * send is accepted), so a packet the queue dropped leaves no gap for the
- * receiver's window. Once dedup is off the frame is made a plain one, as
- * mqvpn_rgate_restamp does for reorder. Returns -1 for a packet the capacity
- * no longer holds: dropped with a Packet Too Big. */
-static int
-cli_fq_dedup_prepare(cli_conn_t *conn, uint8_t *frame, size_t off, size_t udp_mss,
-                     uint8_t **out, size_t *len)
-{
-    mqvpn_client_t *c = conn->client;
-    const size_t inner_len = *len - off - MQVPN_DEDUP_HDR_LEN;
-    /* the header counts against the packet only while it is sent */
-    size_t room = udp_mss;
-    if (cli_dedup_on(conn))
-        room = udp_mss > MQVPN_DEDUP_HDR_LEN ? udp_mss - MQVPN_DEDUP_HDR_LEN : 0;
-    if (udp_mss > 0 && inner_len > room) {
-        const uint8_t *inner = frame + off + MQVPN_DEDUP_HDR_LEN;
-        cli_send_ptb(c, conn, inner[0] >> 4, room, inner, inner_len);
-        return -1;
-    }
-    if (cli_dedup_on(conn)) {
-        mqvpn_dedup_put_seq(frame + off, conn->dedup_next_seq);
-    } else {
-        mqvpn_dgram_strip_ext(frame, *len, off, MQVPN_DEDUP_HDR_LEN, out, len);
-    }
-    return 0;
-}
-
-static int
-cli_fq_send(void *ctx, uint32_t flow_hash, size_t stamp_off, uint8_t *frame, size_t len)
-{
-    cli_conn_t *conn = ctx;
-    mqvpn_client_t *c = conn->client;
-    uint64_t dgram_id;
-    uint8_t *out = frame;
-    mqvpn_rgate_verdict_t rv = MQVPN_RGATE_RAW;
-    mqvpn_reorder_tx_peek_t peek = {0};
-    /* the Context ID byte before the header says which header it is */
-    const int is_dedup = stamp_off && frame[stamp_off - 1] == MQVPN_CTX_DEDUP;
-    if (stamp_off) {
-        size_t udp_mss = 0;
-        if (conn->dgram_mss > 0)
-            udp_mss = xqc_h3_ext_masque_udp_mss(conn->dgram_mss, conn->masque_stream_id,
-                                                MQVPN_CTX_IP);
-        if (is_dedup) {
-            if (cli_fq_dedup_prepare(conn, frame, stamp_off, udp_mss, &out, &len) < 0)
-                return -1;
-        } else {
-            rv = mqvpn_rgate_restamp(conn->reorder_tx, conn->peer_reorder_supported,
-                                     c->config.reorder.mode, frame, len, stamp_off,
-                                     client_now_us(c), (uint32_t)udp_mss, &peek, &out,
-                                     &len);
-            if (rv != MQVPN_RGATE_STAMP && rv != MQVPN_RGATE_RAW) return -1;
-        }
-    }
-    /* dedup header kept on the wire, not stripped to a plain frame */
-    const int stamped = is_dedup && out == frame;
-    xqc_int_t xret = tun_xqc_send(c, conn, out, len, &dgram_id, flow_hash, UINT64_MAX);
-    if (xret == -XQC_EAGAIN) {
-        if (out != frame) {
-            if (is_dedup)
-                mqvpn_dgram_unstrip_ext(frame, stamp_off, MQVPN_DEDUP_HDR_LEN,
-                                        MQVPN_CTX_DEDUP);
-            else
-                mqvpn_rgate_unmove(frame, stamp_off);
-        }
-        return MQVPN_DGRAM_FQ_AGAIN;
-    }
-    if (xret < 0) {
-        LOG_D(c, "queued datagram send failed: xret=%d", xret);
-        return -1;
-    }
-    if (rv == MQVPN_RGATE_STAMP)
-        mqvpn_reorder_tx_commit(conn->reorder_tx, &peek, client_now_us(c));
-    if (stamped) conn->dedup_next_seq++;
-    c->dgram_sent++;
-    return 0;
-}
-
-static void
-cli_fq_drain(mqvpn_client_t *c, cli_conn_t *conn)
-{
-    (void)c;
-    if (!conn->dgram_fq || mqvpn_dgram_fq_empty(conn->dgram_fq)) return;
-    mqvpn_dgram_fq_drain(conn->dgram_fq, cli_fq_send, conn);
-}
-
-/* Usable slots for a redundant copy; also keeps the tracker's slot bindings in
- * step (the FSM owns liveness, so this is the one place it is read). Returns
- * the count written to out[]. */
-static int
-redundant_usable_paths(mqvpn_client_t *c, cli_conn_t *conn, int *out)
-{
-    int n = 0;
-    for (int i = 0; i < c->n_paths; i++) {
-        const path_entry_t *p = &c->paths[i];
-        if (p->xquic_path_live && p->state == PATH_LC_ACTIVE) {
-            mqvpn_redundant_tx_bind_path(conn->redundant_tx, i, p->xqc_path_id);
-            out[n++] = i;
-        } else {
-            mqvpn_redundant_tx_detach_path(conn->redundant_tx, i);
-        }
-    }
-    return n;
-}
-
-/* Send one framed redundant packet on every selected path. Returns 1 when at
- * least one copy was accepted (counted), -1 for backpressure (latched, only
- * without the datagram queue), 0 to fall back to the ordinary send. */
-static int
-tun_send_redundant(mqvpn_client_t *c, cli_conn_t *conn, const uint8_t *frame, size_t n)
-{
-    int usable[MQVPN_MAX_PATHS], sel[MQVPN_MAX_PATHS], paths[MQVPN_MAX_PATHS];
-    uint64_t ids[MQVPN_MAX_PATHS];
-    int nu = redundant_usable_paths(c, conn, usable);
-    uint64_t now = client_now_us(c);
-    /* overload mode: one ordinary send, still counted toward the stream rate */
-    if (nu && mqvpn_redundant_tx_overload_bypass(conn->redundant_tx, now)) return 0;
-    int k = nu ? mqvpn_redundant_tx_select(conn->redundant_tx, usable, nu, sel, now) : 0;
-    if (nu && !k) { /* a usable path always yields a pick unless the tables are full */
-        if (!conn->redundant_full_warned)
-            LOG_W(c, "redundant mode: tracking table full; sending without redundancy");
-        conn->redundant_full_warned = 1;
-    } else if (k) {
-        conn->redundant_full_warned = 0;
-    }
-    int accepted = 0, eagain = 0;
-    for (int j = 0; j < k; j++) {
-        uint64_t id = 0;
-        xqc_int_t r =
-            tun_xqc_send(c, conn, frame, n, &id, 0, c->paths[sel[j]].xqc_path_id);
-        if (r >= 0) {
-            ids[accepted] = id;
-            paths[accepted++] = sel[j];
-        } else if (r == -XQC_EAGAIN) {
-            eagain++;
-        }
-    }
-    mqvpn_redundant_tx_commit(conn->redundant_tx, ids, paths, accepted, now, n);
-    if (accepted) {
-        c->dgram_sent++;
-        return 1;
-    }
-    /* With the datagram queue the ordinary send queues it; stopping the
-     * TUN here would hold up every other flow. */
-    if (eagain && !conn->dgram_fq) {
-        conn->backpressure = 1; /* as the ordinary send: this packet is dropped */
-        return -1;
-    }
-    return 0;
-}
-
-/* MASQUE framing + flow-hash hint + datagram send + reorder commit / dedup
- * number + backpressure latch. Returns the mqvpn error code. */
-static int
-tun_send_datagram(mqvpn_client_t *c, cli_conn_t *conn, const uint8_t *pkt, size_t len,
-                  int do_stamp, mqvpn_reorder_tx_peek_t *peek, int redundant)
-{
-    /* On STAMP, the reorder header goes between the MASQUE header (Context ID
-     * 2) and the inner IP packet; a redundant copy with dedup carries the
-     * dedup header there instead (ID 4); otherwise the bare packet is framed
-     * (ID 0). */
-    if (do_stamp && len > PACKET_BUF_SIZE) return MQVPN_ERR_INVALID_ARG;
-
-    /* MASQUE frame and send (one copy of pkt; see dgram_frame.h) */
-    uint8_t stack_buf[MQVPN_DGRAM_STACK_BUF];
-    uint8_t *frame_buf = stack_buf;
-    /* A redundant copy carries the next dedup number in every send of this
-     * frame (each path, the single fallback send), peeked here and taken once
-     * a send is accepted. A frame that waits in the queue takes it at the
-     * exit (cli_fq_send). */
-    const int dedup = redundant && cli_dedup_on(conn);
-    uint8_t dedup_hdr[MQVPN_DEDUP_HDR_LEN];
-    uint64_t ctx = MQVPN_CTX_IP;
-    const uint8_t *ext = NULL;
-    size_t ext_len = 0;
-    if (do_stamp) {
-        ctx = MQVPN_CTX_REORDER;
-        ext = peek->hdr;
-        ext_len = MQVPN_REORDER_HDR_LEN;
-    } else if (dedup) {
-        mqvpn_dedup_put_seq(dedup_hdr, conn->dedup_next_seq);
-        ctx = MQVPN_CTX_DEDUP;
-        ext = dedup_hdr;
-        ext_len = sizeof(dedup_hdr);
-    }
-    size_t cap = mqvpn_dgram_frame_cap(len, ext_len);
-    if (cap > MASQUE_FRAME_BUF) cap = MASQUE_FRAME_BUF; /* larger never framed */
-    if (cap > sizeof(stack_buf)) {
-        frame_buf = malloc(cap);
-        if (!frame_buf) return MQVPN_ERR_NO_MEMORY;
-    } else {
-        cap = sizeof(stack_buf);
-    }
-    size_t frame_written = 0;
-    xqc_int_t xret = mqvpn_dgram_frame(frame_buf, cap, conn->masque_stream_id, ctx, ext,
-                                       ext_len, pkt, len, &frame_written);
-    if (xret != XQC_OK) {
-        if (frame_buf != stack_buf) free(frame_buf);
-        LOG_W(c, "masque frame failed: xret=%d", xret);
-        return MQVPN_ERR_ENGINE;
-    }
-
-    /* behind packets already queued, a redundant copy would overtake them */
-    if (redundant && !(conn->dgram_fq && !mqvpn_dgram_fq_empty(conn->dgram_fq))) {
-        int rr = tun_send_redundant(c, conn, frame_buf, frame_written);
-        if (rr != 0) {
-            if (frame_buf != stack_buf) free(frame_buf);
-            if (rr > 0 && dedup) conn->dedup_next_seq++;
-            return rr > 0 ? MQVPN_OK : MQVPN_ERR_AGAIN;
-        }
-        /* nothing accepted and no backpressure: one ordinary, untracked send */
-    }
-
-    uint64_t dgram_id;
-    uint32_t fh =
-        flow_hash_pkt(pkt, (int)len, c->config.scheduler == MQVPN_SCHED_WLB_UDP_PIN);
-    if (conn->dgram_fq && !mqvpn_dgram_fq_empty(conn->dgram_fq)) {
-        xret = -XQC_EAGAIN; /* wait behind the packets already queued */
-    } else {
-        xret = tun_xqc_send(c, conn, frame_buf, frame_written, &dgram_id, fh, UINT64_MAX);
-    }
-    if (xret == -XQC_EAGAIN && conn->dgram_fq) {
-        /* Queue it in its flow's FIFO instead of dropping it and pausing the
-         * TUN, so a flow sending more than the paths carry only loses its
-         * own packets. The key hashes every UDP flow apart, whatever the
-         * scheduler (fh leaves UDP unpinned outside wlb_udp_pin). Its
-         * reorder or dedup sequence number is taken when it leaves the queue
-         * (cli_fq_send), so one dropped from the queue leaves no gap. */
-        uint32_t key = flow_hash_pkt(pkt, (int)len, true);
-        size_t stamp_off = ext_len ? frame_written - len - ext_len : 0;
-        mqvpn_dgram_fq_enqueue(conn->dgram_fq, key, fh, stamp_off, frame_buf,
-                               frame_written);
-        if (frame_buf != stack_buf) free(frame_buf);
-        uint64_t dropped = mqvpn_dgram_fq_dropped(conn->dgram_fq);
-        if (dropped >= conn->dgram_fq_dropped_logged + 1024 ||
-            (dropped && !conn->dgram_fq_dropped_logged)) {
-            LOG_I(c,
-                  "datagram queue full, dropped from the largest flow: dropped=%" PRIu64,
-                  dropped);
-            conn->dgram_fq_dropped_logged = dropped;
-        }
-        cli_fq_drain(c, conn);
-        return MQVPN_OK;
-    }
-    if (frame_buf != stack_buf) free(frame_buf);
-
-    if (xret == -XQC_EAGAIN) {
-        /* Backpressure: xquic returns -XQC_EAGAIN before writing any datagram
-         * frame (xqc_datagram.c bails ahead of xqc_write_datagram_frame_to_packet),
-         * so nothing was sent — do NOT count it in dgram_sent. Note the
-         * platform's MQVPN_ERR_AGAIN contract is "stop reading the TUN until
-         * ready_for_tun"; this packet itself is dropped, not retried
-         * (IP-layer loss under backpressure — inner transports retransmit),
-         * which is exactly why counting it would inflate dgram_sent with
-         * packets that never went out. Matches the server TX tail
-         * (mqvpn_server.c), which counts on XQC_OK only. */
-        conn->backpressure = 1;
-        return MQVPN_ERR_AGAIN;
-    }
-    if (xret < 0) {
-        LOG_W(c, "datagram send failed: xret=%d", xret);
-        return MQVPN_ERR_ENGINE;
-    }
-
-    /* §10.3: only advance the send_flow sequence on a successful datagram. */
-    if (do_stamp) mqvpn_reorder_tx_commit(conn->reorder_tx, peek, client_now_us(c));
-    if (dedup) conn->dedup_next_seq++;
-
-    c->dgram_sent++;
-    return MQVPN_OK;
 }
 
 int
@@ -4822,7 +4530,13 @@ mqvpn_client_on_tun_packet(mqvpn_client_t *c, const uint8_t *pkt, size_t len)
         return MQVPN_OK;
     }
 
-    return tun_send_datagram(c, conn, pkt, len, do_stamp, &peek, redundant);
+    int r = mqvpn_dgram_tx_send(&conn->tx, pkt, len, do_stamp ? &peek : NULL, redundant,
+                                client_now_us(c));
+    /* Backpressure: the packet is dropped, not retried (IP-layer loss; inner
+     * transports retransmit), and the platform stops reading the TUN until
+     * ready_for_tun. */
+    if (r == MQVPN_ERR_AGAIN) conn->backpressure = 1;
+    return r;
 }
 
 int
@@ -5106,37 +4820,14 @@ mqvpn_client_test_report_redundant_mode(mqvpn_client_t *c, int mode)
     client_report_redundant_mode(c, mode);
 }
 
-/* Redundant mode, every 100 ms: re-sync the tracker's slot bindings; while some
- * path is usable, feed it each usable path's minimum RTT (base of its queue) and
- * load, and update overload mode. An update that finds no packet counted for 1 s,
- * or no judgement for 1 s (a total outage skips the update), starts the judgement
- * afresh. */
 static void
 tick_redundant_refresh(mqvpn_client_t *c)
 {
     cli_conn_t *conn = c->conn;
-    if (!conn || !conn->redundant_tx) return;
-    uint64_t now = client_now_us(c);
-    if (conn->redundant_refresh_us && now - conn->redundant_refresh_us < 100000) return;
-    conn->redundant_refresh_us = now ? now : 1;
-
-    int usable[MQVPN_MAX_PATHS];
-    int nu = redundant_usable_paths(c, conn, usable);
-    if (nu == 0 || !c->engine || !c->multipath_ready) return;
-
-    xqc_conn_stats_t st = xqc_conn_get_stats(c->engine, &conn->cid);
-    for (int j = 0; j < nu; j++) {
-        const xqc_path_metrics_t *pm =
-            xqc_find_path_metrics(&st, c->paths[usable[j]].xqc_path_id);
-        if (pm)
-            mqvpn_redundant_tx_set_path_metrics(conn->redundant_tx, usable[j],
-                                                pm->path_min_rtt, pm->path_est_bw,
-                                                pm->path_bytes_in_flight);
-    }
-    free(st.paths_info);
-
+    if (!conn) return;
     client_report_redundant_mode(
-        c, mqvpn_redundant_tx_update_mode(conn->redundant_tx, usable, nu, now));
+        c, mqvpn_dgram_tx_refresh(&conn->tx, c->multipath_ready ? c->engine : NULL,
+                                  &conn->cid, client_now_us(c)));
 }
 
 int
@@ -5148,7 +4839,7 @@ mqvpn_client_tick(mqvpn_client_t *c)
     tick_handshake_watchdog(c);
     /* normally drained from dgram_write_notify; this only keeps a queue that
      * missed one from waiting forever */
-    if (c->conn) cli_fq_drain(c, c->conn);
+    if (c->conn) mqvpn_dgram_tx_drain(&c->conn->tx, client_now_us(c));
     if (c->engine) xqc_engine_main_logic(c->engine);
     tick_path_recovery(c);
     tick_reconnect(c);
@@ -5250,7 +4941,7 @@ mqvpn_client_get_negotiated(const mqvpn_client_t *c, mqvpn_negotiated_t *out)
         return 0;
     out->valid = 1;
     if (mqvpn_reorder_should_advertise(c->config.reorder.mode, conn->reorder_rx))
-        out->reorder = conn->peer_reorder_supported ? MQVPN_NEG_ON : MQVPN_NEG_REFUSED;
+        out->reorder = conn->tx.peer_reorder_supported ? MQVPN_NEG_ON : MQVPN_NEG_REFUSED;
 #ifdef MQVPN_HYBRID_TCP_LANE_ENABLED
     if (conn->tcp_lane)
         out->hybrid = conn->tcp_lane_refused ? MQVPN_NEG_REFUSED : MQVPN_NEG_ON;
@@ -5514,11 +5205,11 @@ int
 mqvpn_client_test_drain(mqvpn_client_t *c, mqvpn_test_send_fn send, void *ud)
 {
     if (!c || !c->conn) return -1;
-    c->conn->test_send = send;
-    c->conn->test_send_ud = ud;
-    cli_fq_drain(c, c->conn);
-    c->conn->test_send = NULL;
-    c->conn->test_send_ud = NULL;
+    c->conn->tx.test_send = send;
+    c->conn->tx.test_send_ud = ud;
+    mqvpn_dgram_tx_drain(&c->conn->tx, client_now_us(c));
+    c->conn->tx.test_send = NULL;
+    c->conn->tx.test_send_ud = NULL;
     return 0;
 }
 
@@ -5533,7 +5224,7 @@ MQVPN_INTERNAL
 uint32_t
 mqvpn_client_test_dedup_next_seq(const mqvpn_client_t *c)
 {
-    return c && c->conn ? c->conn->dedup_next_seq : 0;
+    return c && c->conn ? c->conn->tx.dedup_next_seq : 0;
 }
 
 MQVPN_INTERNAL
@@ -5544,15 +5235,15 @@ mqvpn_client_test_redundant_fixture(mqvpn_client_t *c, int n_paths, size_t dgram
     if (!c || !c->config.redundant || n_paths < 0 || n_paths > MQVPN_MAX_PATHS) return -1;
     if (!c->conn && mqvpn_client_test_conn_alloc(c) != 0) return -1;
     cli_conn_t *conn = c->conn;
-    conn->redundant_tx = mqvpn_redundant_tx_new();
-    if (!conn->redundant_tx) return -1;
+    conn->tx.redundant_tx = mqvpn_redundant_tx_new();
+    if (!conn->tx.redundant_tx) return -1;
     conn->tunnel_ok = 1;
-    conn->dgram_mss = dgram_mss;
-    conn->masque_stream_id = 4;
+    conn->tx.dgram_mss = dgram_mss;
+    conn->tx.masque_stream_id = 4;
     if (reorder_peer) {
-        conn->reorder_tx = mqvpn_reorder_tx_new(&c->config.reorder, 1);
-        if (!conn->reorder_tx) return -1;
-        conn->peer_reorder_supported = 1;
+        conn->tx.reorder_tx = mqvpn_reorder_tx_new(&c->config.reorder, 1);
+        if (!conn->tx.reorder_tx) return -1;
+        conn->tx.peer_reorder_supported = 1;
     }
     for (int i = 0; i < n_paths; i++) {
         path_entry_t *p = &c->paths[i];
@@ -5571,8 +5262,8 @@ mqvpn_client_test_mss_updated(mqvpn_client_t *c, size_t dgram_mss, int reorder_p
     if (!c) return -1;
     if (!c->conn && mqvpn_client_test_conn_alloc(c) != 0) return -1;
     cli_conn_t *conn = c->conn;
-    conn->masque_stream_id = 4;
-    conn->peer_reorder_supported = reorder_peer;
+    conn->tx.masque_stream_id = 4;
+    conn->tx.peer_reorder_supported = reorder_peer;
     c->tun_active = 1;
     cb_dgram_mss_updated(NULL, dgram_mss, conn);
     return c->mtu;
@@ -5586,7 +5277,7 @@ mqvpn_client_test_dgram_read(mqvpn_client_t *c, const uint8_t *data, size_t len,
     if (!c) return -1;
     if (!c->conn && mqvpn_client_test_conn_alloc(c) != 0) return -1;
     cli_conn_t *conn = c->conn;
-    conn->masque_stream_id = 4;
+    conn->tx.masque_stream_id = 4;
     c->tun_active = tun_active;
     cb_dgram_read(NULL, data, len, conn, 0);
     return 0;
@@ -5598,11 +5289,11 @@ mqvpn_client_test_reorder_peek_hdr(mqvpn_client_t *c, const uint8_t *pkt, size_t
                                    uint8_t hdr_out[MQVPN_REORDER_HDR_LEN])
 {
     cli_conn_t *conn = c ? c->conn : NULL;
-    if (!conn || !conn->reorder_tx) return -1;
-    size_t udp_mss =
-        xqc_h3_ext_masque_udp_mss(conn->dgram_mss, conn->masque_stream_id, MQVPN_CTX_IP);
+    if (!conn || !conn->tx.reorder_tx) return -1;
+    size_t udp_mss = xqc_h3_ext_masque_udp_mss(conn->tx.dgram_mss,
+                                               conn->tx.masque_stream_id, MQVPN_CTX_IP);
     mqvpn_reorder_tx_peek_t peek = {0};
-    int act = (int)mqvpn_reorder_tx_peek(conn->reorder_tx, pkt, len, client_now_us(c),
+    int act = (int)mqvpn_reorder_tx_peek(conn->tx.reorder_tx, pkt, len, client_now_us(c),
                                          (uint32_t)udp_mss, &peek);
     if (act == MQVPN_REORDER_TX_STAMP) memcpy(hdr_out, peek.hdr, MQVPN_REORDER_HDR_LEN);
     return act;
@@ -5614,11 +5305,11 @@ mqvpn_client_test_redundant_send(mqvpn_client_t *c, const uint8_t *pkt, size_t l
                                  mqvpn_test_send_fn send, void *ud)
 {
     if (!c || !c->conn) return -1;
-    c->conn->test_send = send;
-    c->conn->test_send_ud = ud;
+    c->conn->tx.test_send = send;
+    c->conn->tx.test_send_ud = ud;
     int r = mqvpn_client_on_tun_packet(c, pkt, len);
-    c->conn->test_send = NULL;
-    c->conn->test_send_ud = NULL;
+    c->conn->tx.test_send = NULL;
+    c->conn->tx.test_send_ud = NULL;
     return r;
 }
 
@@ -5652,15 +5343,15 @@ MQVPN_INTERNAL
 int
 mqvpn_client_test_redundant_outstanding(mqvpn_client_t *c, int idx)
 {
-    if (!c || !c->conn || !c->conn->redundant_tx) return -1;
-    return mqvpn_redundant_tx_outstanding(c->conn->redundant_tx, idx);
+    if (!c || !c->conn || !c->conn->tx.redundant_tx) return -1;
+    return mqvpn_redundant_tx_outstanding(c->conn->tx.redundant_tx, idx);
 }
 
 MQVPN_INTERNAL
 struct mqvpn_redundant_tx_s *
 mqvpn_client_test_redundant_tx(mqvpn_client_t *c)
 {
-    return (c && c->conn) ? c->conn->redundant_tx : NULL;
+    return (c && c->conn) ? c->conn->tx.redundant_tx : NULL;
 }
 
 MQVPN_INTERNAL
