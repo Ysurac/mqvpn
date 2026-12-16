@@ -175,7 +175,7 @@ cd ..
 ### 前提条件
 
 - [Android SDK](https://developer.android.com/studio)（SDK コマンドラインツール、および Gradle が利用する platform/build-tools を含む）
-- [Android NDK](https://developer.android.com/ndk/downloads)（NDK r27d 以降推奨）
+- [Android NDK](https://developer.android.com/ndk/downloads) r30（30.0.16248370。Gradle のビルドが固定しているバージョンで、`sdkmanager "ndk;30.0.16248370"` で `$ANDROID_HOME/ndk/30.0.16248370` にインストールできます）
 - JDK 17
 - CMake と Ninja（または GNU Make）
 - サブモジュール込みのチェックアウト（`--recurse-submodules`）
@@ -186,7 +186,7 @@ cd ..
 ```bash
 # 事前にシェルのプロファイル（例: ~/.bashrc）で設定
 export ANDROID_HOME=/path/to/android-sdk
-export ANDROID_NDK_HOME=/path/to/android-ndk
+export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/30.0.16248370"
 export ANDROID_NDK="$ANDROID_NDK_HOME"
 
 # サブモジュールを取得（BoringSSL を含む）

@@ -171,7 +171,7 @@ The binary is at `build\Release\mqvpn.exe`.
 ### Prerequisites
 
 - [Android SDK](https://developer.android.com/studio) (including SDK command-line tools and the platform/build-tools required by Gradle)
-- [Android NDK](https://developer.android.com/ndk/downloads) (NDK r27d or newer recommended)
+- [Android NDK](https://developer.android.com/ndk/downloads) r30 (30.0.16248370, the version the Gradle build pins; `sdkmanager "ndk;30.0.16248370"` installs it in `$ANDROID_HOME/ndk/30.0.16248370`)
 - JDK 17
 - CMake and Ninja (or GNU Make)
 - Git checkout with submodules (`--recurse-submodules`)
@@ -182,7 +182,7 @@ The binary is at `build\Release\mqvpn.exe`.
 ```bash
 # Set these in your shell profile (for example, ~/.bashrc)
 export ANDROID_HOME=/path/to/android-sdk
-export ANDROID_NDK_HOME=/path/to/android-ndk
+export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/30.0.16248370"
 export ANDROID_NDK="$ANDROID_NDK_HOME"
 
 # Ensure submodules are present

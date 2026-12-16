@@ -7,6 +7,10 @@ plugins {
 android {
     namespace = "com.mqvpn.sdk.core"
     compileSdk = 37
+    // The instrumented-test APK packages libmqvpn_jni.so, and AGP strips it
+    // with this module's NDK (see the app module). Keep in sync with
+    // sdk-native's ndkVersion.
+    ndkVersion = "30.0.16248370"
 
     defaultConfig {
         minSdk = 26

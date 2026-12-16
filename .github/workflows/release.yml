@@ -25,9 +25,9 @@ permissions:
 env:
   WINTUN_VER: "0.14.1"
   WINTUN_SHA256: "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
-  # Keep in sync with ndkVersion in android/sdk-native/build.gradle.kts and
-  # NDK_VERSION in android-repro.yml.
-  NDK_VERSION: "28.2.13676358"
+  # Keep in sync with ndkVersion in android/{sdk-native,app,sdk-core}/
+  # build.gradle.kts and NDK_VERSION in android-repro.yml.
+  NDK_VERSION: "30.0.16248370"
   # SHA-256 fingerprint of the canonical mqvpn upload certificate (public).
   UPLOAD_CERT_SHA256: "F1:C5:D8:18:AE:C5:EA:4F:28:7B:44:CE:CC:1E:41:A0:AD:F2:B9:04:C8:EB:12:B3:41:F2:69:4F:BA:AB:B0:42"
 
