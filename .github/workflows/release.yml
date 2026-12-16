@@ -43,8 +43,11 @@ jobs:
           # 22.04 yields Depends: libevent-2.1-7, which is satisfied natively
           # on 22.04 / Debian 12 and via Provides: libevent-2.1-7 on 24.04 /
           # Debian 13. glibc 2.35 baseline is forward-compatible with all of
-          # those. arm64 stays on 24.04 because GitHub has no 22.04 ARM runner.
-          - { os: linux,   arch: amd64, runner: ubuntu-22.04     }
+          # those. GitHub retires the ubuntu-22.04 runners on 2027-04-17
+          # (actions/runner-images#14254), so the job builds in an
+          # ubuntu:22.04 container on a 24.04 runner. arm64 is built on the
+          # 24.04 runner itself, so its deb depends on libevent-2.1-7t64.
+          - { os: linux,   arch: amd64, runner: ubuntu-24.04,     container: "ubuntu:22.04" }
           - { os: linux,   arch: arm64, runner: ubuntu-24.04-arm }
           # macos-15 (arm64) matches ci.yml's darwin job — the only Darwin
           # config that is continuously tested. Intel (x86_64) is deliberately
@@ -60,8 +63,24 @@ jobs:
           - { os: windows, arch: amd64, runner: windows-2022   }
           - { os: windows, arch: arm64, runner: windows-11-arm }
     runs-on: ${{ matrix.runner }}
+    # Empty for the entries without one, which run on the runner itself.
+    container: ${{ matrix.container }}
+    # A step without a shell of its own runs with bash -e on a Linux or macOS
+    # runner but with sh -e in a container; keep bash there too. pwsh is the
+    # Windows runners' default.
+    defaults:
+      run:
+        shell: ${{ matrix.os == 'windows' && 'pwsh' || 'bash -e {0}' }}
     timeout-minutes: 60
     steps:
+      # The image has neither the git that actions/checkout needs for the
+      # submodules nor the sudo that the steps below call.
+      - name: Prepare the container
+        if: matrix.container
+        run: |
+          apt-get update
+          apt-get -y install --no-install-recommends ca-certificates git sudo
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           submodules: recursive
@@ -92,7 +111,9 @@ jobs:
         run: |
           sudo apt-get update
           # The build dependencies are in packaging/build-deps.control.
-          sudo apt-get -y satisfy "$(sed -n 's/^Build-Depends: *//p' packaging/build-deps.control)" iptables
+          # python3: tests/check_cert_fixtures.sh runs it, and the
+          # ubuntu:22.04 image does not have it.
+          sudo apt-get -y satisfy "$(sed -n 's/^Build-Depends: *//p' packaging/build-deps.control)" iptables python3
 
       - name: Build BoringSSL
         if: matrix.os == 'linux'
@@ -903,7 +924,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - { arch: amd64, runner: ubuntu-22.04     }
+          - { arch: amd64, runner: ubuntu-24.04     }
           - { arch: arm64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
