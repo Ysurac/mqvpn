@@ -4,9 +4,7 @@
 /*
  * tun_wintun.h — Wintun-based TUN device for Windows
  *
- * Provides the same logical interface as the Linux tun.h but backed
- * by the Wintun ring-buffer driver. A dedicated reader thread feeds
- * packets to the libevent loop through a socketpair.
+ * The event loop borrows packets directly from the Wintun ring.
  */
 
 #ifndef MQVPN_TUN_WINTUN_H
@@ -23,6 +21,7 @@
 
 #  include <event2/util.h>
 
+#  include "libmqvpn.h"
 #  include "config.h" /* MQVPN_CONFIG_IFNAME_MAX */
 
 /* An adapter name as the engine keeps it (UTF-8, NUL included): the path
@@ -48,11 +47,10 @@ typedef struct {
     char name[MQVPN_WIN_IFNAME_MAX];
     int mtu;
 
-    /* Reader thread → libevent bridge (socketpair) */
-    HANDLE reader_thread;
-    evutil_socket_t pipe_rd; /* libevent monitors this */
-    evutil_socket_t pipe_wr; /* reader thread writes here */
-    volatile LONG stop;      /* InterlockedExchange flag */
+    /* One outstanding byte keeps libevent readable until the ring is empty. */
+    PTP_WAIT wait;
+    evutil_socket_t wake_rd;
+    evutil_socket_t wake_wr;
 
     /* Address state */
     struct in_addr addr;
@@ -77,13 +75,16 @@ int mqvpn_tun_win_set_addr6(mqvpn_tun_win_t *tun, const char *addr6, int prefix_
 /* Set MTU on the adapter. */
 int mqvpn_tun_win_set_mtu(mqvpn_tun_win_t *tun, int mtu);
 
-/* Start the reader thread that bridges Wintun → socketpair. */
-int mqvpn_tun_win_start_reader(mqvpn_tun_win_t *tun);
+/* Bridge Wintun readiness to the socket-based event loop. */
+int mqvpn_tun_win_start_wait(mqvpn_tun_win_t *tun);
+
+/* Called on the tick thread when wake_rd is readable. */
+void mqvpn_tun_win_drain(mqvpn_tun_win_t *tun, mqvpn_client_t *client, int budget);
 
 /* Write a single IP packet to Wintun (called from main thread). */
 int mqvpn_tun_win_write(mqvpn_tun_win_t *tun, const uint8_t *buf, size_t len);
 
-/* Destroy adapter, stop reader, close socketpair. */
+/* Cancel the wait before releasing the session and adapter. */
 void mqvpn_tun_win_destroy(mqvpn_tun_win_t *tun);
 
 #endif /* _WIN32 */

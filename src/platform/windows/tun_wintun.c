@@ -5,8 +5,6 @@
  * tun_wintun.c — Wintun TUN device implementation for Windows
  *
  * Dynamically loads wintun.dll and provides TUN create/read/write/destroy.
- * A dedicated reader thread reads packets from the Wintun ring buffer and
- * forwards them through a socketpair so libevent can pick them up.
  */
 
 #ifdef _WIN32
@@ -75,8 +73,6 @@ int
 mqvpn_tun_win_create(mqvpn_tun_win_t *tun, const char *dev_name)
 {
     memset(tun, 0, sizeof(*tun));
-    tun->pipe_rd = EVUTIL_INVALID_SOCKET;
-    tun->pipe_wr = EVUTIL_INVALID_SOCKET;
     tun->mtu = 1400;
 
     if (mqvpn_wintun_load() < 0) return -1;
@@ -121,38 +117,6 @@ mqvpn_tun_win_create(mqvpn_tun_win_t *tun, const char *dev_name)
     }
 
     tun->read_event = WintunGetReadWaitEvent(tun->session);
-
-    /* Create socketpair for reader thread → main thread bridge */
-    evutil_socket_t pair[2];
-    if (evutil_socketpair(AF_INET, SOCK_STREAM, 0, pair) < 0) {
-        LOG_ERR("evutil_socketpair failed");
-        WintunEndSession(tun->session);
-        WintunCloseAdapter(tun->adapter);
-        tun->session = NULL;
-        tun->adapter = NULL;
-        return -1;
-    }
-    tun->pipe_rd = pair[0];
-    tun->pipe_wr = pair[1];
-
-    /* Make both ends non-blocking */
-    evutil_make_socket_nonblocking(tun->pipe_rd);
-    evutil_make_socket_nonblocking(tun->pipe_wr);
-
-    /* Increase socketpair buffer to reduce packet drops under load */
-    {
-        int pipebuf = 7 * 1024 * 1024; /* 7 MB (aligned with WireGuard) */
-        setsockopt(tun->pipe_wr, SOL_SOCKET, SO_SNDBUF, (const char *)&pipebuf,
-                   sizeof(pipebuf));
-        setsockopt(tun->pipe_rd, SOL_SOCKET, SO_RCVBUF, (const char *)&pipebuf,
-                   sizeof(pipebuf));
-
-        int actual_snd = 0, actual_rcv = 0;
-        int optlen = sizeof(actual_snd);
-        getsockopt(tun->pipe_wr, SOL_SOCKET, SO_SNDBUF, (char *)&actual_snd, &optlen);
-        getsockopt(tun->pipe_rd, SOL_SOCKET, SO_RCVBUF, (char *)&actual_rcv, &optlen);
-        LOG_INF("TUN pipe buffers: SO_SNDBUF=%d SO_RCVBUF=%d", actual_snd, actual_rcv);
-    }
 
     LOG_INF("TUN %s created (if_index=%lu)", tun->name, (unsigned long)tun->if_index);
     return 0;
@@ -250,78 +214,62 @@ mqvpn_tun_win_set_mtu(mqvpn_tun_win_t *tun, int mtu)
     return 0;
 }
 
-/* ── Reader thread ── */
-
-/*
- * Protocol on the socketpair:
- *   [2-byte big-endian length] [IP packet payload]
- *
- * This framing is needed because the socketpair uses SOCK_STREAM.
- */
-
-static DWORD WINAPI
-tun_reader_thread(LPVOID arg)
+/* The thread pool only signals readiness. One wait fires once, and only
+ * the event loop rearms it, so there is at most one byte in flight. */
+static void CALLBACK
+on_ring_ready(PTP_CALLBACK_INSTANCE instance, void *ctx, PTP_WAIT wait,
+              TP_WAIT_RESULT result)
 {
-    mqvpn_tun_win_t *tun = (mqvpn_tun_win_t *)arg;
-    uint64_t drop_count = 0;
-    uint64_t drop_bytes = 0;
-    DWORD last_drop_log = 0;
-
-    while (!InterlockedCompareExchange(&tun->stop, 0, 0)) {
-        /* Wait for Wintun to signal data available */
-        DWORD wait = WaitForSingleObject(tun->read_event, 250);
-        if (wait == WAIT_TIMEOUT) continue;
-        if (wait != WAIT_OBJECT_0) break;
-
-        /* Drain all available packets */
-        for (;;) {
-            if (InterlockedCompareExchange(&tun->stop, 0, 0)) goto done;
-
-            DWORD pkt_size = 0;
-            BYTE *pkt = WintunReceivePacket(tun->session, &pkt_size);
-            if (!pkt) break;
-
-            if (pkt_size > 0 && pkt_size <= 65535) {
-                /* Frame: [2-byte length][payload] */
-                uint8_t frame[2 + 65536];
-                frame[0] = (uint8_t)(pkt_size >> 8);
-                frame[1] = (uint8_t)(pkt_size & 0xFF);
-                memcpy(frame + 2, pkt, pkt_size);
-
-                int ret = send(tun->pipe_wr, (const char *)frame, (int)(2 + pkt_size), 0);
-                if (ret < 0) {
-                    drop_count++;
-                    drop_bytes += pkt_size;
-                    /* Log at most once per second */
-                    DWORD now = GetTickCount();
-                    if (now - last_drop_log >= 1000) {
-                        LOG_WRN("TUN pipe full: dropped %llu pkts (%llu bytes total)",
-                                (unsigned long long)drop_count,
-                                (unsigned long long)drop_bytes);
-                        last_drop_log = now;
-                    }
-                }
-            }
-
-            WintunReleaseReceivePacket(tun->session, pkt);
-        }
-    }
-
-done:
-    return 0;
+    (void)instance;
+    (void)wait;
+    (void)result;
+    mqvpn_tun_win_t *tun = ctx;
+    send(tun->wake_wr, "x", 1, 0);
 }
 
 int
-mqvpn_tun_win_start_reader(mqvpn_tun_win_t *tun)
+mqvpn_tun_win_start_wait(mqvpn_tun_win_t *tun)
 {
-    InterlockedExchange(&tun->stop, 0);
-
-    tun->reader_thread = CreateThread(NULL, 0, tun_reader_thread, tun, 0, NULL);
-    if (!tun->reader_thread) {
-        LOG_ERR("CreateThread for TUN reader failed (%lu)", GetLastError());
+    evutil_socket_t pair[2];
+    if (evutil_socketpair(AF_INET, SOCK_STREAM, 0, pair) < 0) {
+        LOG_ERR("evutil_socketpair failed");
         return -1;
     }
+    tun->wake_rd = pair[0];
+    tun->wake_wr = pair[1];
+    /* A second burst must not wait for a delayed ACK of the first byte. */
+    int one = 1;
+    setsockopt(tun->wake_wr, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
+    tun->wait = CreateThreadpoolWait(on_ring_ready, tun, NULL);
+    if (!tun->wait) {
+        LOG_ERR("CreateThreadpoolWait failed (%lu)", GetLastError());
+        evutil_closesocket(tun->wake_rd);
+        evutil_closesocket(tun->wake_wr);
+        return -1;
+    }
+    /* Probe packets already queued during adapter setup before waiting. */
+    send(tun->wake_wr, "x", 1, 0);
     return 0;
+}
+
+void
+mqvpn_tun_win_drain(mqvpn_tun_win_t *tun, mqvpn_client_t *client, int budget)
+{
+    for (int i = 0; i < budget; i++) {
+        DWORD len;
+        BYTE *pkt = WintunReceivePacket(tun->session, &len);
+        if (!pkt) {
+            char wake;
+            recv(tun->wake_rd, &wake, 1, 0);
+            SetThreadpoolWait(tun->wait, tun->read_event, NULL);
+            return;
+        }
+        int rc = mqvpn_client_on_tun_packet(client, pkt, len);
+        WintunReleaseReceivePacket(tun->session, pkt);
+        if (rc == MQVPN_ERR_AGAIN) break;
+    }
+    /* Keep the byte on budget exhaustion or backpressure. The next turn
+     * (after tun_readable resumes) needs no new arrival to make progress. */
 }
 
 /* ── Write (DL direction — main thread) ── */
@@ -344,13 +292,13 @@ mqvpn_tun_win_write(mqvpn_tun_win_t *tun, const uint8_t *buf, size_t len)
 void
 mqvpn_tun_win_destroy(mqvpn_tun_win_t *tun)
 {
-    /* Signal reader thread to stop */
-    InterlockedExchange(&tun->stop, 1);
-
-    if (tun->reader_thread) {
-        WaitForSingleObject(tun->reader_thread, 3000);
-        CloseHandle(tun->reader_thread);
-        tun->reader_thread = NULL;
+    if (tun->wait) {
+        SetThreadpoolWait(tun->wait, NULL, NULL);
+        WaitForThreadpoolWaitCallbacks(tun->wait, TRUE);
+        CloseThreadpoolWait(tun->wait);
+        tun->wait = NULL;
+        evutil_closesocket(tun->wake_rd);
+        evutil_closesocket(tun->wake_wr);
     }
 
     if (tun->session) {
@@ -361,15 +309,6 @@ mqvpn_tun_win_destroy(mqvpn_tun_win_t *tun)
     if (tun->adapter) {
         WintunCloseAdapter(tun->adapter);
         tun->adapter = NULL;
-    }
-
-    if (tun->pipe_rd != EVUTIL_INVALID_SOCKET) {
-        evutil_closesocket(tun->pipe_rd);
-        tun->pipe_rd = EVUTIL_INVALID_SOCKET;
-    }
-    if (tun->pipe_wr != EVUTIL_INVALID_SOCKET) {
-        evutil_closesocket(tun->pipe_wr);
-        tun->pipe_wr = EVUTIL_INVALID_SOCKET;
     }
 
     LOG_INF("TUN %s destroyed", tun->name);

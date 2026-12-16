@@ -6,7 +6,7 @@
  *
  * Bridges libmqvpn (sans-I/O) with Windows-specific I/O:
  *   - libevent event loop driving tick()
- *   - Wintun TUN device via reader thread + socketpair
+ *   - Direct Wintun ring reads on the event loop
  *   - UDP path sockets, one slot each (the path slot mechanics below);
  *     datagrams go through the bundled Winsock transport (mqvpn_bind_winsock)
  *   - Ctrl+C handling via SetConsoleCtrlHandler, or the service control
@@ -38,7 +38,7 @@
 #  include <stdlib.h>
 #  include <string.h>
 
-/* UDP receive budget per readable event */
+/* UDP and TUN receive budget per readable event */
 #  define BULK_READ_COUNT 64
 
 /* ── Global for Ctrl+C handler (single-instance) ── */
@@ -335,14 +335,8 @@ cb_tunnel_config_ready(const mqvpn_tunnel_info_t *info, void *user_ctx)
             LOG_WRN("DNS override failed (continuing without DNS override)");
     }
 
-    /* Start reader thread */
-    if (mqvpn_tun_win_start_reader(&p->tun) < 0) {
-        LOG_ERR("TUN reader thread start failed");
-        goto fail;
-    }
-
-    /* Register TUN pipe read event */
-    p->ev_tun = event_new(p->eb, p->tun.pipe_rd, EV_READ | EV_PERSIST, on_tun_read, p);
+    if (mqvpn_tun_win_start_wait(&p->tun) < 0) goto fail;
+    p->ev_tun = event_new(p->eb, p->tun.wake_rd, EV_READ | EV_PERSIST, on_tun_read, p);
     if (!p->ev_tun) {
         LOG_ERR("failed to create TUN event");
         goto fail;
@@ -370,7 +364,7 @@ fail:
     if (p->tun.adapter) mqvpn_tun_win_destroy(&p->tun);
     p->tun_up = 0;
     /* Tunnel-setup failures here (TUN create, addr/MTU, routes, killswitch,
-     * reader thread, event registration) are local-side problems that
+     * event registration) are local-side problems that
      * reconnecting won't fix. Mark fatal so the event loop exits non-zero
      * once the disconnect-induced state change reaches CLOSED. */
     p->fatal_error = PLATFORM_FATAL_TUNNEL_SETUP;
@@ -547,40 +541,13 @@ on_tick_timer(evutil_socket_t fd, short what, void *arg)
     schedule_next_tick(p);
 }
 
-/*
- * Read framed packets from the TUN reader thread socketpair.
- * Frame format: [2-byte big-endian length][IP packet payload]
- */
 static void
 on_tun_read(evutil_socket_t fd, short what, void *arg)
 {
     (void)fd;
     (void)what;
     platform_win_ctx_t *p = (platform_win_ctx_t *)arg;
-    uint8_t frame[2 + 65536];
-
-    for (int i = 0; i < 64; i++) {
-        /* Read length header */
-        int n = recv(p->tun.pipe_rd, (char *)frame, 2, MSG_PEEK);
-        if (n < 2) break;
-
-        uint16_t pkt_len = ((uint16_t)frame[0] << 8) | frame[1];
-        if (pkt_len == 0 || pkt_len > 65535) {
-            /* Drain bad frame header */
-            recv(p->tun.pipe_rd, (char *)frame, 2, 0);
-            continue;
-        }
-
-        int total = 2 + pkt_len;
-        n = recv(p->tun.pipe_rd, (char *)frame, total, 0);
-        if (n < total) break;
-
-        int ret = mqvpn_client_on_tun_packet(p->client, frame + 2, pkt_len);
-        if (ret == MQVPN_ERR_AGAIN) {
-            event_del(p->ev_tun);
-            break;
-        }
-    }
+    mqvpn_tun_win_drain(&p->tun, p->client, BULK_READ_COUNT);
 
     /* The sends above updated the engine's requested wake (pacing flush,
      * PTO) — drive the engine and re-arm the tick from it, exactly as

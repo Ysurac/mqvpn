@@ -80,7 +80,7 @@ struct platform_win_ctx {
     /* Event loop */
     struct event_base *eb;
     struct event *ev_tick;
-    struct event *ev_tun; /* monitors tun.pipe_rd */
+    struct event *ev_tun; /* monitors tun.wake_rd */
 
     /* Path slots (UDP sockets + their transports), append-only */
     platform_path_t paths[MQVPN_MAX_PATHS];

@@ -14,8 +14,7 @@
 #  include <unistd.h>
 #endif
 
-/* The sink runs on whichever thread logs, and the Windows TUN reader thread
- * logs (tun_wintun.c), so the file and its rotation are under one lock. */
+/* The sink runs on whichever thread logs. Serialize writes and rotation. */
 #ifdef _WIN32
 static SRWLOCK g_lock = SRWLOCK_INIT;
 #  define LOCK()   AcquireSRWLockExclusive(&g_lock)

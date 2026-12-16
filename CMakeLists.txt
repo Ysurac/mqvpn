@@ -696,6 +696,18 @@ if(BUILD_TESTING)
         ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
     target_link_libraries(test_bind_winsock ws2_32)
     add_test(NAME test_bind_winsock COMMAND test_bind_winsock)
+    # Real Windows wake events and loopback sockets, no adapter or admin rights.
+    add_executable(test_wintun tests/test_wintun.c src/platform/windows/mgmt_win_charset.c src/log.c)
+    target_include_directories(test_wintun PRIVATE
+        ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/platform/windows
+        ${WINTUN_INCLUDE_DIR})
+    if(Libevent_FOUND)
+        target_link_libraries(test_wintun libevent::core ws2_32 iphlpapi ole32)
+    else()
+        target_include_directories(test_wintun PRIVATE ${EVENT_INCLUDE_DIR})
+        target_link_libraries(test_wintun ${EVENT_LIB} ws2_32 iphlpapi ole32)
+    endif()
+    add_test(NAME test_wintun COMMAND test_wintun)
     # Re-add decision shared with the POSIX path monitors (header only; own
     # checks, not assert(), so the Release CI build is fine).
     add_executable(test_path_readd tests/test_path_readd.c)
@@ -770,7 +782,7 @@ if(BUILD_TESTING)
     endforeach()
     if(MSVC)
         # same gate as the product build; target-scoped options are not inherited
-        foreach(t test_cert_identity test_cert_verify_win test_bind_winsock test_path_readd test_path_line test_clock_source test_mgmt_win_charset test_mgmt_group test_log_file
+        foreach(t test_cert_identity test_cert_verify_win test_bind_winsock test_wintun test_path_readd test_path_line test_clock_source test_mgmt_win_charset test_mgmt_group test_log_file
                   test_cmp_error test_cmp_endpoint test_mgmt_dispatch test_mgmt_session test_mgmt_status test_mgmt_paths test_mgmt_stats test_mgmt_events test_mgmt_obs test_mgmt_provider_common test_mgmt_conn test_session_ctl mgmt_endpoint_host mgmt_raw_client)
             target_compile_options(${t} PRIVATE /WX /utf-8)
             target_compile_definitions(${t} PRIVATE _CRT_SECURE_NO_WARNINGS)
