@@ -46,6 +46,8 @@ typedef struct {
     uint64_t accepted, open, rejected_limit, invalid_requests, oversized,
         handshake_timeouts, budget_deferrals, accept_deferrals, dispatched, log_lines,
         accept_errors;      /* accept_errors: appended; accept() failed, e.g. EMFILE */
+    uint64_t rejected_open; /* appended: rejected over the limit, the busy line sent,
+                               waiting for the peer to close (at most max_connections) */
 } mgmt_listener_counters_t; /* dispatched = mgmt_dispatch_line() calls (notifications too)
                              */
 void mgmt_listener_counters(const mgmt_listener_t *l, mgmt_listener_counters_t *out);
