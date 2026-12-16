@@ -1539,6 +1539,11 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
 
+      - name: Look up Maven Central's files on Google's mirror
+        # Maven Central answers some runners with 429 Too Many Requests; see
+        # .github/maven-central-mirror.init.gradle.kts.
+        run: install -D -m 644 .github/maven-central-mirror.init.gradle.kts "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/maven-central-mirror.init.gradle.kts"
+
       - name: Gradle build
         working-directory: android
         run: ./gradlew assembleDebug --no-daemon --stacktrace
@@ -1626,6 +1631,11 @@ jobs:
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
+
+      - name: Look up Maven Central's files on Google's mirror
+        # Maven Central answers some runners with 429 Too Many Requests; see
+        # .github/maven-central-mirror.init.gradle.kts.
+        run: install -D -m 644 .github/maven-central-mirror.init.gradle.kts "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/maven-central-mirror.init.gradle.kts"
 
       - name: Enable KVM
         run: |
