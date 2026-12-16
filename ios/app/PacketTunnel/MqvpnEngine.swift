@@ -72,9 +72,12 @@ final class MqvpnEngine: NSObject {
     private var bindCtx: [mqvpn_path_handle_t: UnsafeMutableRawPointer] = [:]
     /// The TUN batch the core is taking (tick-thread confined).
     private let tunBacklog = TunBacklog()
+    /// What tun_output handed over during the current tick-thread pass
+    /// (tick-thread confined); flushTunOutput() writes it when the pass ends.
+    private var tunOut: [Data] = []
 
     // Injected by PacketTunnelProvider:
-    var onTunOutput: ((Data) -> Void)?          // -> packetFlow.writePackets
+    var onTunOutput: (([Data]) -> Void)?        // -> packetFlow.writePackets, one call per tick-thread pass
     var onTunnelConfig: ((mqvpn_tunnel_info_t) -> Void)?
     var onTunnelClosed: ((Int32) -> Void)?
     var onStartFailed: ((Int32) -> Void)?   // engine-local failures (client_new/connect)
@@ -131,11 +134,15 @@ final class MqvpnEngine: NSObject {
     /// a drain hop still queued behind the teardown completion would never
     /// resume its suspended source. FIFO rules that out — each path's drain
     /// hop is submitted before its release hop, and the completion only
-    /// after every release ran.
+    /// after every release ran. The packets a hop's libmqvpn calls hand to
+    /// tun_output are written when the hop ends.
     @discardableResult
     func perform(_ body: @escaping () -> Void) -> Bool {
         guard let t = tickThread, !t.isFinished, !t.isCancelled else { return false }
-        let wrapped = BlockOperation(block: body)
+        let wrapped = BlockOperation {
+            body()
+            self.flushTunOutput()
+        }
         wrapped.perform(#selector(Operation.start), on: t,
                         with: nil, waitUntilDone: false)
         return true
@@ -289,7 +296,7 @@ final class MqvpnEngine: NSObject {
         cbs.struct_size = UInt32(MemoryLayout<mqvpn_client_callbacks_t>.size)
         cbs.tun_output = { pkt, len, ctx in
             let engine = Unmanaged<MqvpnEngine>.fromOpaque(ctx!).takeUnretainedValue()
-            engine.onTunOutput?(Data(bytes: pkt!, count: len))
+            engine.tunOut.append(Data(bytes: pkt!, count: len))
         }
         cbs.tunnel_config_ready = { info, ctx in
             let engine = Unmanaged<MqvpnEngine>.fromOpaque(ctx!).takeUnretainedValue()
@@ -404,12 +411,21 @@ final class MqvpnEngine: NSObject {
                 self.tunBacklog.resume { Self.sendTun(c, $0) }
                 self.scheduleTick(afterMs: 0)
             }
+            self.flushTunOutput()
         }
         runLoop.add(t, forMode: .default)
         tickTimer = t
     }
 
     // All methods below assume the caller already hopped to the tick thread.
+    /// Hands the pass's downlink packets to the provider in one call. After
+    /// detach (onTunOutput nil) they are dropped, as a late packet always was.
+    private func flushTunOutput() {
+        guard !tunOut.isEmpty else { return }
+        let batch = tunOut
+        tunOut = []
+        onTunOutput?(batch)
+    }
     /// Feeds one readPackets batch and calls `rearm` once it is in: after a
     /// packet refused with MQVPN_ERR_AGAIN, only when the tick sees
     /// tun_readable again (TunBacklog). Never once the client is gone.

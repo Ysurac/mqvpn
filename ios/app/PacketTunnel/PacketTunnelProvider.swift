@@ -90,13 +90,13 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             let metrics = GateMetrics(engine: engine, binder: binder)
             let snapshot = SnapshotCache(engine: engine, binder: binder)
 
-            engine.onTunOutput = { [weak self] data in
+            engine.onTunOutput = { [weak self] packets in
                 // NEPacketTunnelFlow requires a protocol family per packet;
                 // the library hands us raw IP bytes, so derive it from the
                 // version nibble.
-                let proto: NSNumber = (data.first ?? 0) >> 4 == 6 ? NSNumber(value: AF_INET6)
-                                                                  : NSNumber(value: AF_INET)
-                self?.packetFlow.writePackets([data], withProtocols: [proto])
+                let v4 = NSNumber(value: AF_INET), v6 = NSNumber(value: AF_INET6)
+                let protos = packets.map { ($0.first ?? 0) >> 4 == 6 ? v6 : v4 }
+                self?.packetFlow.writePackets(packets, withProtocols: protos)
             }
             engine.onTunnelConfig = { [weak self] info in
                 self?.feed(.configReady(info), engine: engine,
