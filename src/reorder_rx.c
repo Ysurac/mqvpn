@@ -314,6 +314,9 @@ struct mqvpn_reorder_rx {
      * Folded in here so mqvpn_reorder_rx_get_stats reports lifetime totals that
      * survive eviction, not just the stats of currently-live flows. */
     mqvpn_reorder_stats_t evicted_stats;
+
+    int delivering; /* on_packet and tick calls in progress */
+    int dead;       /* freed by a deliver: the outermost call releases it */
 };
 
 /* Accumulate every §17 counter of `src` into `dst` (used to fold an evicted
@@ -569,7 +572,7 @@ static void
 deliver_pkt(mqvpn_reorder_rx_t *rx, const uint8_t *pkt, size_t len,
             mqvpn_reorder_flow_t *f, uint64_t now_us, uint64_t enq_us)
 {
-    rx->deliver(pkt, len, rx->deliver_ctx);
+    if (!rx->dead) rx->deliver(pkt, len, rx->deliver_ctx);
     f->stats.delivered_count++;
     record_residence(f, now_us, enq_us);
 }
@@ -1178,6 +1181,10 @@ mqvpn_reorder_rx_free(mqvpn_reorder_rx_t *rx)
     if (!rx) {
         return;
     }
+    if (rx->delivering) {
+        rx->dead = 1;
+        return;
+    }
     for (uint32_t i = 0; i < rx->n_buckets; i++) {
         mqvpn_reorder_flow_t *f = rx->buckets[i];
         while (f) {
@@ -1190,9 +1197,8 @@ mqvpn_reorder_rx_free(mqvpn_reorder_rx_t *rx)
     free(rx);
 }
 
-void
-mqvpn_reorder_rx_on_packet(mqvpn_reorder_rx_t *rx, const uint8_t *payload, size_t len,
-                           uint64_t now_us)
+static void
+rx_on_packet(mqvpn_reorder_rx_t *rx, const uint8_t *payload, size_t len, uint64_t now_us)
 {
     uint8_t flags = 0;
     uint64_t seq = 0;
@@ -1248,8 +1254,8 @@ mqvpn_reorder_rx_on_packet(mqvpn_reorder_rx_t *rx, const uint8_t *payload, size_
     on_reordered(rx, f, seq, flags, inner, (uint16_t)inner_len, now_us);
 }
 
-void
-mqvpn_reorder_rx_tick(mqvpn_reorder_rx_t *rx, uint64_t now_us)
+static void
+rx_tick(mqvpn_reorder_rx_t *rx, uint64_t now_us)
 {
     /* Population early-return: both sweeps below walk all rx->n_buckets
      * (MQVPN_RX_BUCKETS = 1024) bucket heads every call, and the caller
@@ -1307,6 +1313,23 @@ mqvpn_reorder_rx_tick(mqvpn_reorder_rx_t *rx, uint64_t now_us)
             }
         }
     }
+}
+
+void
+mqvpn_reorder_rx_on_packet(mqvpn_reorder_rx_t *rx, const uint8_t *payload, size_t len,
+                           uint64_t now_us)
+{
+    rx->delivering++;
+    rx_on_packet(rx, payload, len, now_us);
+    if (--rx->delivering == 0 && rx->dead) mqvpn_reorder_rx_free(rx);
+}
+
+void
+mqvpn_reorder_rx_tick(mqvpn_reorder_rx_t *rx, uint64_t now_us)
+{
+    rx->delivering++;
+    rx_tick(rx, now_us);
+    if (--rx->delivering == 0 && rx->dead) mqvpn_reorder_rx_free(rx);
 }
 
 uint64_t
