@@ -5,8 +5,16 @@ usr/share/doc/mqvpn/third-party/lwip.txt
 usr/share/doc/mqvpn/third-party/xquic.txt
 usr/share/doc/mqvpn/third-party/qrcodegen.txt
 usr/share/doc/mqvpn/NEWS.Debian.gz
+usr/share/doc/mqvpn/changelog.gz
+usr/share/doc/mqvpn/copyright
 usr/share/doc/mqvpn-dev/LICENSE
 usr/share/doc/mqvpn-dev/NOTICE
+usr/share/doc/mqvpn-dev/changelog.gz
+usr/share/doc/mqvpn-dev/copyright
 usr/share/doc/mqvpn-server/LICENSE
 usr/share/doc/mqvpn-server/NOTICE
 usr/share/doc/mqvpn-server/README.Debian
+usr/share/doc/mqvpn-server/changelog.gz
+usr/share/doc/mqvpn-server/copyright
+usr/share/lintian/overrides/mqvpn
+usr/share/lintian/overrides/mqvpn-server

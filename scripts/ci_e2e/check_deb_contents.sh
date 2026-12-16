@@ -9,6 +9,8 @@
 #     rule lacks a COMPONENT
 #   - the server files and the development files are in their new packages
 #   - the control fields of the split (Depends, Breaks, Replaces, conffiles)
+#   - each deb's copyright file and changelog, and the shlibs file and the
+#     ldconfig trigger of libmqvpn.so.4
 #
 # Usage: scripts/ci_e2e/check_deb_contents.sh BUILD_DIR
 #   BUILD_DIR must be configured with -DCMAKE_INSTALL_PREFIX=/usr, built, and
@@ -77,15 +79,19 @@ SERVER_FILES=(/usr/lib/systemd/system/mqvpn-server.service /usr/lib/mqvpn/mqvpn-
 DEV_FILES=(/usr/include/libmqvpn.h /usr/include/mqvpn_bind_posix.h /usr/lib/libmqvpn.so)
 expect_in srv mqvpn-server "${SERVER_FILES[@]}" /usr/lib/mqvpn/mqvpn-server-setup /usr/bin/mqvpn-server-info \
     /usr/share/doc/mqvpn-server/README.Debian \
-    /usr/share/doc/mqvpn-server/LICENSE /usr/share/doc/mqvpn-server/NOTICE
+    /usr/share/doc/mqvpn-server/LICENSE /usr/share/doc/mqvpn-server/NOTICE \
+    /usr/share/doc/mqvpn-server/copyright /usr/share/doc/mqvpn-server/changelog.gz \
+    /usr/share/lintian/overrides/mqvpn-server
 expect_not_in rt mqvpn "${SERVER_FILES[@]}" "${DEV_FILES[@]}"
-expect_in dev mqvpn-dev "${DEV_FILES[@]}" /usr/share/doc/mqvpn-dev/LICENSE /usr/share/doc/mqvpn-dev/NOTICE
+expect_in dev mqvpn-dev "${DEV_FILES[@]}" /usr/share/doc/mqvpn-dev/LICENSE /usr/share/doc/mqvpn-dev/NOTICE \
+    /usr/share/doc/mqvpn-dev/copyright /usr/share/doc/mqvpn-dev/changelog.gz
 expect_in rt mqvpn /usr/bin/mqvpn /usr/bin/mqvpnctl /usr/lib/libmqvpn.so.4 /usr/lib/libxquic.so \
     /usr/lib/systemd/system/mqvpn-client@.service /etc/mqvpn/client.conf.example \
     /usr/lib/systemd/system/mqvpn-desktop.service /usr/share/mqvpn/desktop.conf \
     /usr/lib/sysusers.d/mqvpn.conf \
     /etc/mqvpn/client.json.example /usr/share/doc/mqvpn/LICENSE /usr/share/doc/mqvpn/NOTICE \
-    /usr/share/doc/mqvpn/NEWS.Debian.gz
+    /usr/share/doc/mqvpn/NEWS.Debian.gz /usr/share/doc/mqvpn/copyright /usr/share/doc/mqvpn/changelog.gz \
+    /usr/share/lintian/overrides/mqvpn
 for list in rt srv dev; do
     expect_not_in "$list" "$list deb" /usr/lib/libmqvpn.a
 done
@@ -111,6 +117,19 @@ if dpkg --compare-versions "$VERSION" ge "$split"; then
     pass "version $VERSION is at or above the split version $split"
 else
     fail "version $VERSION is below the split version $split: the new debs break the mqvpn deb of the same build"
+fi
+
+# ── shlibs and ldconfig trigger of libmqvpn.so.4 ────────────────────────────
+control_file() { dpkg-deb --ctrl-tarfile "$1" | tar -xO "./$2" 2>/dev/null || true; }
+if grep -qxF "libmqvpn 4 mqvpn (>= $VERSION)" <<< "$(control_file "$RT" shlibs)"; then
+    pass "${RT##*/} shlibs has 'libmqvpn 4 mqvpn (>= $VERSION)'"
+else
+    fail "${RT##*/} shlibs is '$(control_file "$RT" shlibs)', expected 'libmqvpn 4 mqvpn (>= $VERSION)'"
+fi
+if grep -qxF "activate-noawait ldconfig" <<< "$(control_file "$RT" triggers)"; then
+    pass "${RT##*/} triggers ldconfig"
+else
+    fail "${RT##*/} has no 'activate-noawait ldconfig' trigger"
 fi
 
 # ── conffiles: none, so that no upgrade can stop at a dpkg prompt ───────────

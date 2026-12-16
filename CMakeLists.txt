@@ -1840,6 +1840,13 @@ if(XQUIC_BUILD_DIR)
             "${CMAKE_BINARY_DIR}/${XQUIC_BUILD_DIR}" REALPATH)
     endif()
     install(FILES ${_XQUIC_BUILD_ABS}/libxquic.so DESTINATION lib COMPONENT runtime)
+    # install(FILES) is never stripped: strip libxquic.so the way CMake strips
+    # the targets, so that CPACK_STRIP_FILES covers it too.
+    if(CMAKE_STRIP)
+        install(CODE "if(CMAKE_INSTALL_DO_STRIP)
+    execute_process(COMMAND \"${CMAKE_STRIP}\" \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/lib/libxquic.so\")
+endif()" COMPONENT runtime)
+    endif()
 endif()
 install(FILES include/libmqvpn.h include/mqvpn_bind_posix.h DESTINATION include
     COMPONENT dev)
@@ -1883,18 +1890,22 @@ install(PROGRAMS scripts/mqvpn-server-info.sh
 
 # Bundle the project license and NOTICE in /usr/share/doc/<package>/ inside
 # each generated deb (and any tarball that runs `cmake --install`). Required by
-# Apache-2.0 §4(a) for binary redistributions.
+# Apache-2.0 §4(a) for binary redistributions. Policy §12.5 also asks each deb
+# for a copyright file there.
 install(FILES
     "${CMAKE_SOURCE_DIR}/LICENSE"
     "${CMAKE_SOURCE_DIR}/NOTICE"
+    "${CMAKE_SOURCE_DIR}/packaging/copyright"
     DESTINATION share/doc/mqvpn COMPONENT runtime)
 install(FILES
     "${CMAKE_SOURCE_DIR}/LICENSE"
     "${CMAKE_SOURCE_DIR}/NOTICE"
+    "${CMAKE_SOURCE_DIR}/packaging/copyright"
     DESTINATION share/doc/mqvpn-server COMPONENT server)
 install(FILES
     "${CMAKE_SOURCE_DIR}/LICENSE"
     "${CMAKE_SOURCE_DIR}/NOTICE"
+    "${CMAKE_SOURCE_DIR}/packaging/copyright"
     DESTINATION share/doc/mqvpn-dev COMPONENT dev)
 install(FILES packaging/server/README.Debian
     DESTINATION share/doc/mqvpn-server COMPONENT server)
@@ -1911,6 +1922,70 @@ if(NOT _news_gzip_result EQUAL 0)
 endif()
 install(FILES "${CMAKE_BINARY_DIR}/packaging/NEWS.Debian.gz"
     DESTINATION share/doc/mqvpn COMPONENT runtime)
+
+# Policy §12.7: the debs are native packages, so each one ships changelog.gz
+# in the changelog format: an entry for this version, then NEWS.Debian, whose
+# latest version lintian looks up in the changelog, without its entry for this
+# version if it has one, so that no version appears twice. Without the first
+# entry, the changelog of a version that has a NEWS.Debian entry would be a
+# copy of NEWS.Debian.gz (lintian: duplicate-changelog-files). The entry is
+# dated at the last commit, so that the deb stays reproducible; without git,
+# at the build time.
+set(MQVPN_DEB_MAINTAINER "mp0rta <contact@mp0rta.dev>")
+file(STRINGS "${CMAKE_SOURCE_DIR}/packaging/NEWS.Debian" _news_first_line LIMIT_COUNT 1)
+string(REGEX REPLACE "^mqvpn \\(([^)]*)\\).*" "\\1" _news_version "${_news_first_line}")
+if(DEFINED ENV{SOURCE_DATE_EPOCH})
+    string(TIMESTAMP _changelog_date "%a, %d %b %Y %H:%M:%S +0000" UTC)
+else()
+    execute_process(COMMAND git -C "${CMAKE_SOURCE_DIR}" log -1 --format=%ct
+        OUTPUT_VARIABLE _commit_time OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(_commit_time MATCHES "^[0-9]+$")
+        # string(TIMESTAMP) formats SOURCE_DATE_EPOCH instead of the time now.
+        set(ENV{SOURCE_DATE_EPOCH} "${_commit_time}")
+    endif()
+    string(TIMESTAMP _changelog_date "%a, %d %b %Y %H:%M:%S +0000" UTC)
+    unset(ENV{SOURCE_DATE_EPOCH})
+endif()
+string(CONCAT _changelog_entry
+    "mqvpn (${PROJECT_VERSION}) unstable; urgency=medium\n\n"
+    "  * Release ${PROJECT_VERSION}. The release notes are on\n"
+    "    https://github.com/mqvpn/mqvpn/releases\n\n"
+    " -- ${MQVPN_DEB_MAINTAINER}  ${_changelog_date}\n\n")
+file(READ "${CMAKE_SOURCE_DIR}/packaging/NEWS.Debian" _news)
+if(_news_version STREQUAL PROJECT_VERSION)
+    # Drop the first entry: up to the empty line after its " -- " line.
+    string(FIND "${_news}" "\n -- " _news_cut)
+    if(_news_cut EQUAL -1)
+        message(FATAL_ERROR "packaging/NEWS.Debian: its first entry has no \" -- \" line")
+    endif()
+    string(SUBSTRING "${_news}" ${_news_cut} -1 _news)
+    string(FIND "${_news}" "\n\n" _news_cut)
+    if(_news_cut EQUAL -1)
+        set(_news "")
+    else()
+        math(EXPR _news_cut "${_news_cut} + 2")
+        string(SUBSTRING "${_news}" ${_news_cut} -1 _news)
+    endif()
+endif()
+file(WRITE "${CMAKE_BINARY_DIR}/packaging/changelog" "${_changelog_entry}${_news}")
+execute_process(COMMAND gzip -9n -c "${CMAKE_BINARY_DIR}/packaging/changelog"
+    OUTPUT_FILE "${CMAKE_BINARY_DIR}/packaging/changelog.gz"
+    RESULT_VARIABLE _changelog_gzip_result)
+if(NOT _changelog_gzip_result EQUAL 0)
+    message(FATAL_ERROR "gzip of the deb changelog failed: ${_changelog_gzip_result}")
+endif()
+install(FILES "${CMAKE_BINARY_DIR}/packaging/changelog.gz"
+    DESTINATION share/doc/mqvpn COMPONENT runtime)
+install(FILES "${CMAKE_BINARY_DIR}/packaging/changelog.gz"
+    DESTINATION share/doc/mqvpn-server COMPONENT server)
+install(FILES "${CMAKE_BINARY_DIR}/packaging/changelog.gz"
+    DESTINATION share/doc/mqvpn-dev COMPONENT dev)
+
+# The lintian tags that the debs keep on purpose, each with its reason.
+install(FILES packaging/lintian-overrides
+    DESTINATION share/lintian/overrides RENAME mqvpn COMPONENT runtime)
+install(FILES packaging/server/lintian-overrides
+    DESTINATION share/lintian/overrides RENAME mqvpn-server COMPONENT server)
 
 # Bundle third-party LICENSE files for components statically/dynamically
 # linked into the shipped binaries (xquic, BoringSSL). libevent is a system
@@ -1954,11 +2029,13 @@ if(DPKG_CMD)
     set(CPACK_GENERATOR "DEB")
     set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
     set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "${DPKG_ARCH}")
-    set(CPACK_DEBIAN_PACKAGE_MAINTAINER "mp0rta")
-    set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/mp0rta/mqvpn")
+    set(CPACK_DEBIAN_PACKAGE_MAINTAINER "${MQVPN_DEB_MAINTAINER}")
+    set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/mqvpn/mqvpn")
     set(CPACK_DEBIAN_PACKAGE_SECTION "net")
     # Policy modes: 0755 for maintainer scripts, 0644 for templates.
     set(CPACK_DEBIAN_PACKAGE_CONTROL_STRICT_PERMISSION TRUE)
+    # Policy §10.1: stripped programs and libraries (libxquic.so: see above).
+    set(CPACK_STRIP_FILES ON)
 
     set(CPACK_DEB_COMPONENT_INSTALL ON)
     set(CPACK_COMPONENTS_ALL runtime server dev)
@@ -1968,11 +2045,29 @@ if(DPKG_CMD)
     set(CPACK_DEBIAN_RUNTIME_PACKAGE_SHLIBDEPS ON)
     # Not Recommends: apt installs those by default, and this one starts a server.
     set(CPACK_DEBIAN_RUNTIME_PACKAGE_SUGGESTS "mqvpn-server")
-    set(CPACK_DEBIAN_RUNTIME_DESCRIPTION
-        "Multipath QUIC VPN using MASQUE CONNECT-IP (RFC 9484)")
+    # The first line is the synopsis. CPack indents the others and turns an
+    # empty line into " .".
+    string(CONCAT _deb_description_intro
+        "mqvpn is a VPN that combines several internet connections, such as\n"
+        "Wi-Fi, cellular and several ISPs, for bandwidth aggregation and\n"
+        "seamless failover. It carries IP packets over multipath QUIC with\n"
+        "MASQUE CONNECT-IP (RFC 9484).\n"
+        "\n")
+    string(CONCAT CPACK_DEBIAN_RUNTIME_DESCRIPTION
+        "Multipath QUIC VPN using MASQUE CONNECT-IP (RFC 9484)\n"
+        "${_deb_description_intro}"
+        "This package contains the mqvpn program, which runs as a client or\n"
+        "as a server, the mqvpnctl client management tool, the libmqvpn and\n"
+        "xquic libraries, the client systemd units and the client example\n"
+        "configurations. Install mqvpn-server to run a server.")
     configure_file(packaging/postinst ${CMAKE_BINARY_DIR}/packaging/postinst @ONLY)
+    # Policy §8.6: the shlibs file of libmqvpn.so.4. Not
+    # CPACK_DEBIAN_PACKAGE_GENERATE_SHLIBS: it warns at each build that
+    # libxquic.so has no SONAME version, which is by design
+    # (docs/design-decisions.md §13).
+    configure_file(packaging/shlibs ${CMAKE_BINARY_DIR}/packaging/shlibs @ONLY)
     set(CPACK_DEBIAN_RUNTIME_PACKAGE_CONTROL_EXTRA
-        "${CMAKE_BINARY_DIR}/packaging/postinst;${CMAKE_SOURCE_DIR}/packaging/postrm")
+        "${CMAKE_BINARY_DIR}/packaging/postinst;${CMAKE_SOURCE_DIR}/packaging/postrm;${CMAKE_BINARY_DIR}/packaging/shlibs;${CMAKE_SOURCE_DIR}/packaging/triggers")
 
     set(CPACK_DEBIAN_SERVER_PACKAGE_NAME "mqvpn-server")
     set(CPACK_DEBIAN_SERVER_FILE_NAME "mqvpn-server_${PROJECT_VERSION}_${DPKG_ARCH}.deb")
@@ -1983,8 +2078,14 @@ if(DPKG_CMD)
     set(CPACK_DEBIAN_SERVER_PACKAGE_PREDEPENDS "debconf (>= 0.5) | debconf-2.0")
     set(CPACK_DEBIAN_SERVER_PACKAGE_BREAKS "mqvpn (<< ${MQVPN_DEB_SPLIT_VERSION}~)")
     set(CPACK_DEBIAN_SERVER_PACKAGE_REPLACES "mqvpn (<< ${MQVPN_DEB_SPLIT_VERSION}~)")
-    set(CPACK_DEBIAN_SERVER_DESCRIPTION
-        "Multipath QUIC VPN server (systemd unit, NAT helper, TLS/PSK bootstrap)")
+    string(CONCAT CPACK_DEBIAN_SERVER_DESCRIPTION
+        "Multipath QUIC VPN server (systemd unit, NAT helper, TLS/PSK bootstrap)\n"
+        "${_deb_description_intro}"
+        "This package runs the mqvpn server as mqvpn-server.service and sets up\n"
+        "the NAT rules and the IP forwarding it needs. On the first install, it\n"
+        "creates a self-signed TLS certificate and /etc/mqvpn/server.conf with a\n"
+        "new authentication key when they are absent, then starts the server.\n"
+        "mqvpn-server-info prints what the clients need to connect.")
     set(CPACK_DEBIAN_SERVER_PACKAGE_CONTROL_EXTRA
         "${CMAKE_SOURCE_DIR}/packaging/server/postinst;${CMAKE_SOURCE_DIR}/packaging/server/prerm;${CMAKE_SOURCE_DIR}/packaging/server/postrm;${CMAKE_SOURCE_DIR}/packaging/server/templates;${CMAKE_SOURCE_DIR}/packaging/server/config")
 
@@ -1996,8 +2097,12 @@ if(DPKG_CMD)
     set(CPACK_DEBIAN_DEV_PACKAGE_DEPENDS "mqvpn (= ${PROJECT_VERSION})")
     set(CPACK_DEBIAN_DEV_PACKAGE_BREAKS "mqvpn (<< ${MQVPN_DEB_SPLIT_VERSION}~)")
     set(CPACK_DEBIAN_DEV_PACKAGE_REPLACES "mqvpn (<< ${MQVPN_DEB_SPLIT_VERSION}~)")
-    set(CPACK_DEBIAN_DEV_DESCRIPTION
-        "Multipath QUIC VPN library: development files (headers, libmqvpn.so link)")
+    string(CONCAT CPACK_DEBIAN_DEV_DESCRIPTION
+        "Multipath QUIC VPN library: development files (headers, libmqvpn.so link)\n"
+        "${_deb_description_intro}"
+        "This package contains the C headers and the libmqvpn.so link that are\n"
+        "needed to build programs with libmqvpn, the library of the mqvpn\n"
+        "package.")
 
     include(CPack)
 endif()
