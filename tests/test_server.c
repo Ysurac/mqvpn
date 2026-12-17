@@ -3917,6 +3917,9 @@ TEST(remove_last_user_keeps_auth_required)
     loopback_t lb;
     lb_connect(&lb, srv_alice50_bob, cli_key_ka);
     ASSERT_EQ(mqvpn_server_remove_user(lb.svr, "alice"), MQVPN_OK);
+    /* The removed user's session ends at once; its connection closes later. */
+    ASSERT_EQ(ev_count('D'), 1);
+    ASSERT_EQ(mqvpn_server_get_n_clients(lb.svr), 0);
     ASSERT_EQ(mqvpn_server_remove_user(lb.svr, "bob"), MQVPN_OK);
 
     fx_cli_t v = fx_lb_view(&lb);
@@ -3925,9 +3928,6 @@ TEST(remove_last_user_keeps_auth_required)
     fx_cli_t *cl[] = {&stranger, &v};
     fx_pump(&lb, cl, 2, done_ready, &stranger, 1500);
     ASSERT_EQ(stranger.ready, 0);
-    /* The removed user's connection closes asynchronously: wait for it. */
-    ev_want_t gone = {'D', 1};
-    fx_pump(&lb, cl, 2, done_ev, &gone, 10000);
     ASSERT_EQ(mqvpn_server_get_n_clients(lb.svr), 0);
 
     ASSERT_EQ(mqvpn_server_add_user(lb.svr, "carol", "kc"), MQVPN_OK);
@@ -4034,6 +4034,27 @@ TEST(remove_then_reassign_while_old_conn_lingers)
     ASSERT_EQ(mqvpn_server_test_pool_used(lb.svr, 50), 1);
 
     fx_cli_stop(&carol);
+    loopback_teardown(&lb);
+}
+
+/* xquic keeps a closed connection for 3×PTO; the session must not wait for it. */
+TEST(client_close_ends_session_before_teardown)
+{
+    loopback_t lb;
+    lb_connect(&lb, srv_alice50_bob, cli_key_ka);
+    fx_cli_t v = fx_lb_view(&lb);
+    fx_cli_t *cl[] = {&v};
+    mqvpn_client_disconnect(lb.cli);
+    ev_want_t gone = {'D', 1};
+    fx_pump(&lb, cl, 1, done_ev, &gone, 5000);
+    ASSERT_EQ(ev_count('D'), 1);
+    ASSERT_EQ(ev_count('X'), 0);
+    ASSERT_EQ(mqvpn_server_get_n_clients(lb.svr), 0);
+
+    ev_want_t x1 = {'X', 1};
+    fx_pump(&lb, cl, 1, done_ev, &x1, 5000);
+    ASSERT_EQ(ev_count('X'), 1);
+    ASSERT_EQ(ev_count('D'), 1);
     loopback_teardown(&lb);
 }
 
@@ -4177,6 +4198,7 @@ main(void)
     run_runtime_reserve_evicts_occupant();
     run_runtime_reserve_change_two_sessions();
     run_remove_then_reassign_while_old_conn_lingers();
+    run_client_close_ends_session_before_teardown();
     run_add_user_ip_rejects_without_side_effects();
     run_remove_user_frees_reservation();
 

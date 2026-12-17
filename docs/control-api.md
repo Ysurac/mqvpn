@@ -145,8 +145,9 @@ name already exists, the key is updated in place.
 
 ### 5.2 `remove_user`
 
-Remove a user from the auth table. Closes the user's active
-sessions (the connection is closed right away). Removing a user also frees its fixed address (§5.1 `ip`).
+Remove a user from the auth table. The user's active sessions end before the
+reply is sent, so `get_status` no longer shows them, and the server closes
+their connections. Removing a user also frees its fixed address (§5.1 `ip`).
 
 Removing the last user of a server that has no global key does not open the
 server: every client is refused until a user is added again.

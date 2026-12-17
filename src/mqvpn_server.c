@@ -187,6 +187,10 @@ struct mqvpn_server_s {
 
     /* xquic engine */
     xqc_engine_t *engine;
+    /* The user_data a connection starts with, until cb_accept binds its own
+     * context: only .server is set and it never holds a session, so every
+     * transport callback can take its user_data as an svr_conn_t. */
+    svr_conn_t pre_accept;
     /* holds a share of the process's xquic clock (mqvpn_xqc_clock_acquire) */
     int xqc_clock_held;
 
@@ -611,7 +615,7 @@ static ssize_t
 cb_write_before_accept(const unsigned char *buf, size_t size, const struct sockaddr *peer,
                        socklen_t peerlen, void *user_data)
 {
-    mqvpn_server_t *s = (mqvpn_server_t *)user_data;
+    mqvpn_server_t *s = ((svr_conn_t *)user_data)->server;
     return svr_do_send(s, 0, buf, size, peer, peerlen); /* scope 0 = transient */
 }
 
@@ -620,19 +624,15 @@ cb_accept(xqc_engine_t *engine, xqc_connection_t *conn, const xqc_cid_t *cid,
           void *user_data)
 {
     (void)engine;
-    mqvpn_server_t *s = (mqvpn_server_t *)user_data;
+    mqvpn_server_t *s = ((svr_conn_t *)user_data)->server;
 
     /* Allocate the per-connection context at the headmost server callback and
-     * bind it as the transport user_data NOW. Immediately after this returns,
-     * xquic sets SERVER_ACCEPT and every server->client send switches to
-     * cb_write_socket, which reinterprets conn_user_data as an svr_conn_t*.
-     * Binding it here closes the pre-handshake window in which conn_user_data
-     * was still the engine handle (mqvpn_server_t *) — a type confusion an
-     * unauthenticated no-ALPN / no-SNI probe could turn into a remote crash
-     * (svr_conn_t.server aliases mqvpn_config_t.server_host at offset 0).
-     * cb_h3_conn_create later fills in the H3-specific fields; the context is
-     * freed by cb_h3_conn_close (H3 was reached) or cb_refuse (connection
-     * closed before H3). */
+     * bind it as the transport user_data NOW, in place of s->pre_accept.
+     * Immediately after this returns, xquic sets SERVER_ACCEPT and every
+     * server->client send switches to cb_write_socket, which needs this
+     * connection's own context. cb_h3_conn_create later fills in the
+     * H3-specific fields; the context is freed by cb_h3_conn_close (H3 was
+     * reached) or cb_refuse (connection closed before H3). */
     svr_conn_t *conn_ctx = calloc(1, sizeof(*conn_ctx));
     if (!conn_ctx) {
         LOG_E(s, "accept: connection context alloc failed");
@@ -683,7 +683,7 @@ cb_stateless_reset(const unsigned char *buf, size_t size, const struct sockaddr 
 {
     (void)local;
     (void)locallen;
-    mqvpn_server_t *s = (mqvpn_server_t *)user_data;
+    mqvpn_server_t *s = ((svr_conn_t *)user_data)->server;
     return svr_do_send(s, 0, buf, size, peer, peerlen); /* scope 0 = transient */
 }
 
@@ -844,10 +844,7 @@ svr_check_session_invariants(const mqvpn_server_t *s)
  * conn-scoped tunnel fields so the conn can host a fresh CONNECT-IP
  * establishment. The dedup window is always freed; the address and session
  * part is a no-op when the conn never completed an ADDRESS_ASSIGN
- * (assigned_ip zero — including after fail_release_ip). Shared by
- * cb_h3_conn_close (conn teardown) and svr_connect_ip_on_request
- * (re-establishment after the previous tunnel stream closed) so the two
- * release paths cannot drift. */
+ * (assigned_ip zero — including after fail_release_ip). */
 static void
 svr_session_release(mqvpn_server_t *s, svr_conn_t *conn)
 {
@@ -923,6 +920,21 @@ svr_evict_session(mqvpn_server_t *s, svr_conn_t *conn)
 {
     svr_session_release(s, conn);
     xqc_h3_conn_close(s->engine, &conn->cid);
+}
+
+/* xquic refuses sends on a closing connection but keeps it for 3×PTO: end the
+ * session now, not at teardown. Before cb_accept, conn_user_data is
+ * s->pre_accept, which has no session to end. */
+static xqc_int_t
+cb_conn_closing(xqc_connection_t *xconn, const xqc_cid_t *cid, xqc_int_t err_code,
+                void *conn_user_data)
+{
+    (void)xconn;
+    (void)cid;
+    (void)err_code;
+    svr_conn_t *conn = (svr_conn_t *)conn_user_data;
+    svr_session_release(conn->server, conn);
+    return XQC_OK;
 }
 
 /* svr_auth_check matches a login to the first user holding the key, so a later
@@ -2416,6 +2428,7 @@ mqvpn_server_new(const mqvpn_config_t *cfg, const mqvpn_server_callbacks_t *cbs,
     if (!s) return NULL;
 
     memcpy(&s->config, cfg, sizeof(*cfg));
+    s->pre_accept.server = s;
     s->auth_required = svr_has_credential(s);
     /* Clamp to the caller's struct_size: a platform built against an older
      * (shorter) callbacks struct must not be over-read — appended fields
@@ -2530,6 +2543,7 @@ mqvpn_server_new(const mqvpn_config_t *cfg, const mqvpn_server_callbacks_t *cbs,
         .conn_send_packet_before_accept = cb_write_before_accept,
         .path_created_notify = cb_path_created,
         .path_removed_notify = cb_path_removed,
+        .conn_closing = cb_conn_closing,
     };
 
     xqc_config_t xconfig;
@@ -2856,7 +2870,7 @@ mqvpn_server_on_socket_recv(mqvpn_server_t *s, const uint8_t *pkt, size_t len,
     uint64_t recv_time = now_us();
     xqc_int_t ret = xqc_engine_packet_process(
         s->engine, pkt, len, (struct sockaddr *)&s->local_addr, s->local_addrlen, peer,
-        peer_len, (xqc_usec_t)recv_time, s);
+        peer_len, (xqc_usec_t)recv_time, &s->pre_accept);
     if (ret != XQC_OK) {
         LOG_D(s, "packet_process: %d", ret);
     }
@@ -3450,7 +3464,7 @@ mqvpn_server_remove_user(mqvpn_server_t *s, const char *username)
         if (!conn) continue;
         if (strcmp(conn->username, username) == 0) {
             LOG_I(s, "disconnecting session for removed user '%s'", username);
-            xqc_h3_conn_close(s->engine, &conn->cid);
+            svr_evict_session(s, conn);
         }
     }
 

@@ -649,12 +649,8 @@ PY
 
 # --- Phase C: user lifecycle with immediate-kick on remove_user ---
 
-# `xqc_h3_conn_close` is asynchronous: it queues a CONNECTION_CLOSE frame and
-# only triggers `cb_h3_conn_close` (which removes the entry from
-# `s->sessions[]`) once the close handshake completes. Localhost veth makes
-# this sub-second on a healthy box, but we keep a generous budget so the
-# assertion is "kick happens within a few seconds" rather than a precise
-# timing test.
+# `remove_user` ends the user's session (the entry leaves `s->sessions[]`)
+# before it replies; the budget is slack.
 KICK_OBSERVE_SEC=10
 
 # Helper used by wait_for to poll get_status until n_clients drops to 0.
