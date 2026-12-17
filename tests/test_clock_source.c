@@ -71,9 +71,13 @@ test_real_sources(void)
 {
     printf("real sources:\n");
     mqvpn_clock_test_sources(NULL, NULL);
+    /* time() can trail the clock's first reading by a second: on Linux it
+     * returns the seconds of the last timer tick, while gettimeofday() reads
+     * the clocksource, so in the first millisecond or so of each second
+     * time() still gives the previous one. */
     uint64_t before = (uint64_t)time(NULL) * SEC;
     uint64_t t = mqvpn_clock_us();
-    uint64_t after = ((uint64_t)time(NULL) + 1) * SEC;
+    uint64_t after = ((uint64_t)time(NULL) + 2) * SEC;
     CHECK(t >= before && t <= after, "the clock reads Unix time");
     int back = 0;
     for (int i = 0; i < 100000; i++) {
