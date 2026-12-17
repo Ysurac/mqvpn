@@ -1291,7 +1291,8 @@ if(BUILD_TESTING)
     # produce (backpressure, a callback fired inside a drain); each wrapper is
     # the real function unless a case arms it. Linux only: eventfd.
     add_executable(test_mobile_reactor tests/test_mobile_reactor.c
-                   src/platform/mobile/reactor.c)
+                   src/platform/mobile/reactor.c
+                   src/platform/mobile/reactor_linux.c)
     target_include_directories(test_mobile_reactor PRIVATE src include src/platform/mobile)
     target_link_libraries(test_mobile_reactor mqvpn_lib ${XQUIC_LIB} ${SSL_LIB} ${CRYPTO_LIB} pthread dl m stdc++
         -Wl,--wrap=mqvpn_client_get_interest

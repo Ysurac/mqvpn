@@ -3,10 +3,15 @@
 
 /* reactor.h — the mobile platforms' reactor.
  *
+ * One reactor core (reactor.c) for the mobile platforms; each OS supplies
+ * reactor_<os>.c behind the internal reactor_os.h (Android:
+ * reactor_linux.c, poll() and an eventfd).
+ *
  * Platform code, not library code: compiled into libmqvpn_jni.so by the JNI
  * CMake and into tests/test_mobile_reactor on Linux hosts, never into
- * libmqvpn (the library keeps no event loop). One eventfd, a fixed table of
- * MQVPN_MAX_PATHS entries {fd, handle, bind ctx, state} and one TUN fd. The
+ * libmqvpn (the library keeps no event loop). One wake object (Linux: an
+ * eventfd), a fixed table of MQVPN_MAX_PATHS entries {fd, handle, bind ctx,
+ * state} and one TUN fd. The
  * lifecycle composites (add / remove / released / destroy / set_tun) live
  * here so the host test covers the real code; the JNI layer only marshals.
  *

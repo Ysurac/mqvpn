@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
-/* reactor.c — see reactor.h. Linux-only (eventfd); Android is Linux. */
+/* reactor.c — see reactor.h. The OS-independent core: the OS half
+ * (reactor_<os>.c) supplies the wait, the wake and the TUN I/O through
+ * reactor_os.h. */
 
 #include "reactor.h"
+#include "reactor_os.h"
 
 #include "log.h"
 #include "mqvpn_bind_posix.h"
@@ -12,40 +15,15 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
-#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/eventfd.h>
 #include <sys/socket.h>
-#include <unistd.h>
 
-#define REACTOR_DRAIN_BUDGET 64    /* the BULK_READ_COUNT every platform uses */
-#define REACTOR_TUN_BUF      65536 /* the largest IP packet: a read never truncates */
-#define RX_LINE_FMT          "reactor: udp-rx: receives=%" PRIu64 " datagrams=%" PRIu64
+#define RX_LINE_FMT "reactor: udp-rx: receives=%" PRIu64 " datagrams=%" PRIu64
 
-typedef struct {
-    mqvpn_mobile_reactor_entry_state_t state;
-    int fd;
-    mqvpn_path_handle_t handle;
-    void *ctx; /* posix bind ctx; library-owned while the entry is not FREE */
-    char tag[16];
-} entry_t;
-
-struct mqvpn_mobile_reactor {
-    int wake_fd;
-    entry_t e[MQVPN_MAX_PATHS];
-    int wake_err_logged;
-    int poll_err_logged;
-    uint64_t rx_receives; /* totals of released paths (added on MQVPN_OK) */
-    uint64_t rx_datagrams;
-    int tun_fd; /* borrowed; -1 = none */
-    int tun_write_err_logged;
-    uint8_t tun_buf[REACTOR_TUN_BUF];
-};
-
-static entry_t *
+static reactor_entry_t *
 find_entry(mqvpn_mobile_reactor_t *r, mqvpn_path_handle_t handle)
 {
     for (int i = 0; i < MQVPN_MAX_PATHS; i++) {
@@ -56,7 +34,7 @@ find_entry(mqvpn_mobile_reactor_t *r, mqvpn_path_handle_t handle)
 }
 
 static void
-read_rx(const entry_t *e, uint64_t *receives, uint64_t *datagrams)
+read_rx(const reactor_entry_t *e, uint64_t *receives, uint64_t *datagrams)
 {
     mqvpn_bind_posix_stats_t st;
     memset(&st, 0, sizeof(st));
@@ -71,9 +49,7 @@ mqvpn_mobile_reactor_new(void)
 {
     mqvpn_mobile_reactor_t *r = calloc(1, sizeof(*r));
     if (!r) return NULL;
-    r->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (r->wake_fd < 0) {
-        LOG_ERR("reactor: eventfd: %s", strerror(errno));
+    if (reactor_os_open(r) < 0) {
         free(r);
         return NULL;
     }
@@ -91,40 +67,14 @@ mqvpn_mobile_reactor_free(mqvpn_mobile_reactor_t *r)
     assert(live == 0 && "reactor: freed with live entries; destroy the client first");
     if (live)
         LOG_WRN("reactor: freed with %d live entries (leaked, never freed here)", live);
-    close(r->wake_fd);
+    reactor_os_close(r);
     free(r);
 }
 
 int
 mqvpn_mobile_reactor_wake(mqvpn_mobile_reactor_t *r)
 {
-    const uint64_t one = 1;
-    for (;;) {
-        ssize_t n = write(r->wake_fd, &one, sizeof(one));
-        if (n == (ssize_t)sizeof(one)) return 0;
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-            return 0; /* already pending */
-        /* Any thread: the once-only latch is an atomic exchange. */
-        if (!__atomic_exchange_n(&r->wake_err_logged, 1, __ATOMIC_RELAXED))
-            LOG_ERR("reactor: wake: %s", n < 0 ? strerror(errno) : "short write");
-        return -1;
-    }
-}
-
-static void
-consume_wake(mqvpn_mobile_reactor_t *r)
-{
-    /* A non-EFD_SEMAPHORE eventfd read returns the whole counter and resets
-     * it atomically: one read consumes every pending wake; a second one
-     * would only report EAGAIN. POLLIN was reported, so the result needs no
-     * handling: on EAGAIN there is nothing to consume, and an EINTR leaves
-     * the counter set, so the next poll() returns at once. Assigned, not
-     * cast to void: gcc's -Wunused-result (read() under _FORTIFY_SOURCE)
-     * ignores a (void) cast. */
-    uint64_t v;
-    ssize_t n = read(r->wake_fd, &v, sizeof(v));
-    (void)n;
+    return reactor_os_wake(r);
 }
 
 static int
@@ -144,7 +94,7 @@ drain_tun(mqvpn_mobile_reactor_t *r, mqvpn_client_t *client)
         /* r->tun_fd, not the number that was polled: a callback the library
          * fired from a path drain in this same wait() (tunnel_config_ready on
          * a reconnect) may have replaced the TUN and closed the previous one. */
-        ssize_t len = read(r->tun_fd, r->tun_buf, sizeof(r->tun_buf));
+        ssize_t len = reactor_os_tun_read(r->tun_fd, r->tun_buf, sizeof(r->tun_buf));
         if (len > 0) {
             got = 1;
             if (mqvpn_client_on_tun_packet(client, r->tun_buf, (size_t)len) ==
@@ -168,44 +118,20 @@ int
 mqvpn_mobile_reactor_wait(mqvpn_mobile_reactor_t *r, mqvpn_client_t *client,
                           int timeout_ms)
 {
-    struct pollfd pfd[MQVPN_MAX_PATHS + 2];
-    int slot[MQVPN_MAX_PATHS];
-    int n = 0;
-    for (int i = 0; i < MQVPN_MAX_PATHS; i++) {
-        if (r->e[i].state != MQVPN_REACTOR_ENTRY_ATTACHED) continue;
-        pfd[n].fd = r->e[i].fd;
-        pfd[n].events = POLLIN;
-        pfd[n].revents = 0;
-        slot[n] = i;
-        n++;
+    if (!client) {
+        for (int i = 0; i < MQVPN_MAX_PATHS; i++)
+            if (r->e[i].state == MQVPN_REACTOR_ENTRY_ATTACHED)
+                return -1; /* contract: NULL client only with nothing attached */
     }
-    if (!client && n > 0)
-        return -1; /* contract: NULL client only with nothing attached */
-    pfd[n].fd = r->wake_fd;
-    pfd[n].events = POLLIN;
-    pfd[n].revents = 0;
-    int tun_polled = client && r->tun_fd >= 0 && tun_readable(client);
-    if (tun_polled) {
-        pfd[n + 1].fd = r->tun_fd;
-        pfd[n + 1].events = POLLIN;
-        pfd[n + 1].revents = 0;
-    }
-
-    int rc = poll(pfd, (nfds_t)(n + 1 + tun_polled), timeout_ms);
-    if (rc < 0) {
-        if (errno == EINTR) return 0;
-        if (!r->poll_err_logged) {
-            r->poll_err_logged = 1;
-            LOG_ERR("reactor: poll: %s", strerror(errno));
-        }
-        return -1;
-    }
+    int tun_wanted = client && r->tun_fd >= 0 && tun_readable(client);
+    reactor_ready_t ready;
+    memset(&ready, 0, sizeof(ready));
+    if (reactor_os_wait(r, tun_wanted, timeout_ms, &ready) < 0) return -1;
 
     int drains = 0;
-    for (int k = 0; k < n; k++) {
-        entry_t *e = &r->e[slot[k]];
-        if (pfd[k].revents == 0) continue;
-        if (pfd[k].revents & POLLNVAL) {
+    for (int i = 0; i < MQVPN_MAX_PATHS; i++) { /* table order, as the wait set was */
+        reactor_entry_t *e = &r->e[i];
+        if (ready.path[i] == REACTOR_PATH_GONE) {
             /* The number is no longer open: someone closed it behind the
              * platform. Stop polling it; the platform learns the handle from
              * take_bad_fd() and finishes the removal without closing. */
@@ -215,7 +141,7 @@ mqvpn_mobile_reactor_wait(mqvpn_mobile_reactor_t *r, mqvpn_client_t *client,
                     e->handle, e->tag, e->fd);
             continue;
         }
-        if (pfd[k].revents & (POLLIN | POLLERR | POLLHUP)) {
+        if (ready.path[i] == REACTOR_PATH_READY) {
             /* A pending socket error is consumed only by a receive; draining
              * on POLLIN alone would spin. Hard errors are ignored, as on
              * Linux: the network monitor owns drop detection. */
@@ -224,9 +150,9 @@ mqvpn_mobile_reactor_wait(mqvpn_mobile_reactor_t *r, mqvpn_client_t *client,
             drains++;
         }
     }
-    if (pfd[n].revents & POLLIN) consume_wake(r);
+    if (ready.wake) reactor_os_consume_wake(r); /* after the drains */
     /* Any event, an error included: the read tells a packet from a dead TUN. */
-    if (tun_polled && pfd[n + 1].revents) drains += drain_tun(r, client);
+    if (ready.tun) drains += drain_tun(r, client);
     return drains;
 }
 
@@ -247,7 +173,7 @@ mqvpn_mobile_reactor_add_path(mqvpn_mobile_reactor_t *r, mqvpn_client_t *client,
                               const char *iface, int gso_policy, int gro_policy,
                               uint32_t path_flags)
 {
-    entry_t *e = NULL;
+    reactor_entry_t *e = NULL;
     for (int i = 0; i < MQVPN_MAX_PATHS; i++) {
         if (r->e[i].state == MQVPN_REACTOR_ENTRY_FREE) {
             e = &r->e[i];
@@ -331,7 +257,7 @@ int
 mqvpn_mobile_reactor_remove_path(mqvpn_mobile_reactor_t *r, mqvpn_client_t *client,
                                  mqvpn_path_handle_t handle)
 {
-    entry_t *e = find_entry(r, handle);
+    reactor_entry_t *e = find_entry(r, handle);
     if (!e || e->state == MQVPN_REACTOR_ENTRY_POISONED) return MQVPN_ERR_INVALID_ARG;
     /* Every non-FREE state reaches the library: on the bad-fd chain this is
      * the call that moves the slot to CLOSED_DROPPED so the core stops
@@ -345,7 +271,7 @@ int
 mqvpn_mobile_reactor_path_released(mqvpn_mobile_reactor_t *r, mqvpn_client_t *client,
                                    mqvpn_path_handle_t handle)
 {
-    entry_t *e = find_entry(r, handle);
+    reactor_entry_t *e = find_entry(r, handle);
     if (!e || e->state != MQVPN_REACTOR_ENTRY_DETACHED) return MQVPN_ERR_INVALID_ARG;
 
     /* Read BEFORE the notification (the library finalises the ctx inside it)
@@ -401,8 +327,7 @@ void
 mqvpn_mobile_reactor_tun_write(mqvpn_mobile_reactor_t *r, const uint8_t *pkt, size_t len)
 {
     if (r->tun_fd < 0) return;
-    ssize_t n = write(r->tun_fd, pkt, len);
-    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && !r->tun_write_err_logged) {
+    if (reactor_os_tun_write(r->tun_fd, pkt, len) < 0 && !r->tun_write_err_logged) {
         r->tun_write_err_logged = 1;
         LOG_WRN("reactor: tun: write to fd %d failed: %s", r->tun_fd, strerror(errno));
     }
@@ -421,7 +346,7 @@ mqvpn_mobile_reactor_client_destroy(mqvpn_mobile_reactor_t *r, mqvpn_client_t *c
     }
     uint64_t receives = r->rx_receives, datagrams = r->rx_datagrams;
     for (int i = 0; i < MQVPN_MAX_PATHS; i++) {
-        entry_t *e = &r->e[i];
+        reactor_entry_t *e = &r->e[i];
         if (e->state == MQVPN_REACTOR_ENTRY_ATTACHED)
             e->state = MQVPN_REACTOR_ENTRY_DETACHED;
         if (e->state == MQVPN_REACTOR_ENTRY_DETACHED ||
@@ -446,6 +371,6 @@ int
 mqvpn_mobile_reactor_entry_state(const mqvpn_mobile_reactor_t *r,
                                  mqvpn_path_handle_t handle)
 {
-    const entry_t *e = find_entry((mqvpn_mobile_reactor_t *)r, handle);
+    const reactor_entry_t *e = find_entry((mqvpn_mobile_reactor_t *)r, handle);
     return e ? (int)e->state : -1;
 }

@@ -43,7 +43,8 @@ include_directories(
 # (tests/test_mobile_reactor); it is never part of libmqvpn.a.
 add_library(mqvpn_jni SHARED
     mqvpn_jni.c
-    ${MQVPN_ROOT}/src/platform/mobile/reactor.c)
+    ${MQVPN_ROOT}/src/platform/mobile/reactor.c
+    ${MQVPN_ROOT}/src/platform/mobile/reactor_linux.c)
 set_target_properties(mqvpn_jni PROPERTIES LINKER_LANGUAGE CXX)
 
 target_link_libraries(mqvpn_jni
