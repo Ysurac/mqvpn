@@ -29,12 +29,11 @@
 # PATH_CHALLENGE reaches the server but the PATH_RESPONSE never returns —
 # exactly the asymmetric black hole a broken NAT / firewall produces.
 #
-# Implemented with `tc qdisc ... netem loss 100%`, not iptables OUTPUT
-# DROP: iptables rejects the packet at the socket layer, so the server's
-# sendto() gets EPERM and the server itself abandons the path on the
-# write error — that's a loud failure, not the silent black hole this
-# test needs. netem drops the packet after the socket write already
-# succeeded, which is indistinguishable from the wire actually eating it.
+# Implemented with `tc qdisc ... netem loss 100%`: netem drops the packet
+# after the socket write already succeeded, which is indistinguishable from
+# the wire actually eating it. (An iptables OUTPUT DROP fails the server's
+# sendto() with EPERM instead, which the bind counts as a lost datagram
+# too; run_send_drop_test.sh covers that.)
 #
 # A fresh validation cycle on Path A is forced with a local
 # down/up of the client interface WITHOUT flushing the address: the
