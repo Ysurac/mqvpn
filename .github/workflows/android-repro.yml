@@ -30,6 +30,7 @@ on:
       - 'third_party/xquic'
       - 'third_party/lwip'
       - '.github/workflows/android-repro.yml'
+      - '.github/maven-central-mirror.init.gradle.kts'
       # Toolchain pins live here too; a release-only bump must re-run the gate.
       - '.github/workflows/release.yml'
   workflow_dispatch:
@@ -95,7 +96,9 @@ jobs:
         # in file timestamps. --sort differs per tree so directory entries are
         # created in a different order too. --exclude=.git keeps repo metadata
         # out of the build trees. Distinct Gradle homes give full cache
-        # isolation and expose a Gradle-home path leaking into outputs.
+        # isolation and expose a Gradle-home path leaking into outputs. Both
+        # builds fetch Maven Central's files from a mirror of it (see the init
+        # script for why).
         run: |
           set -euo pipefail
           d="$RUNNER_TEMP/repro-a"
@@ -107,7 +110,8 @@ jobs:
           ANDROID_NDK="$ANDROID_HOME/ndk/${NDK_VERSION}" \
             scripts/build_android.sh --abi arm64-v8a > /dev/null
           cd android
-          ./gradlew --no-daemon -q :app:assembleRelease
+          ./gradlew --no-daemon -q --init-script ../.github/maven-central-mirror.init.gradle.kts \
+            :app:assembleRelease
 
       - name: Build tree B in a Debian container
         # Debian with Debian's OpenJDK, mirroring where F-Droid rebuilds us.
@@ -132,7 +136,9 @@ jobs:
               scripts/stage_apk_license_assets.sh
               ANDROID_NDK=/sdk/ndk/'"$NDK_VERSION"' \
                 scripts/build_android.sh --abi arm64-v8a > /dev/null
-              cd android && ./gradlew --no-daemon -q :app:assembleRelease'
+              cd android && ./gradlew --no-daemon -q \
+                --init-script ../.github/maven-central-mirror.init.gradle.kts \
+                :app:assembleRelease'
 
       - name: Compare APKs
         run: |
