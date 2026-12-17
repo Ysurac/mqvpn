@@ -45,7 +45,7 @@ typedef struct {
     const char *sched; /* raw value, not NUL-terminated */
     size_t sched_len;
     int has_reorder_hdr; /* request advertised mqvpn-reorder (§19.3). Applied to
-                          * conn->peer_reorder_supported ONLY when this request
+                          * conn->tx.peer_reorder_supported ONLY when this request
                           * establishes the CONNECT-IP tunnel — a rejected
                           * duplicate or unrelated request must not mutate the
                           * live tunnel's negotiated stamping. */

@@ -4924,6 +4924,7 @@ TEST(tcp_501_latches_refused)
 /* ── Redundant mode: client send path ── */
 
 #include <xquic/xqc_http3.h>
+#include "dgram_tx.h"
 #include "redundant_tx.h"
 
 #define RT_STREAM_ID 4 /* masque_stream_id the fixture installs */
@@ -5349,6 +5350,94 @@ TEST(dgram_queue_drops_leave_no_reorder_gap)
     ASSERT_EQ(r.n, 5 + 400 + 1 - (int)dropped);
     ASSERT_EQ(r.in_order, 1);
     rt_done(c);
+}
+
+/* A send that ends the owner's tunnel (the generation moves inside it, as the
+ * server's session release does) commits no reorder number, sent directly or
+ * from the queue: the engine it peeked from is freed with the tunnel. dec_ttl
+ * decrements the frame's copy only. */
+typedef struct {
+    uint32_t *gen; /* the tx's: a send that ends the tunnel bumps it, as the owner does */
+    int refuse, end_tunnel;
+    uint8_t ttl; /* inner TTL of the last frame sent */
+} gen_rec_t;
+
+static int
+gen_send(void *ud, uint64_t path, const uint8_t *frame, size_t len, uint64_t *id)
+{
+    gen_rec_t *r = ud;
+    (void)path;
+    if (r->refuse) return -XQC_EAGAIN;
+    if (r->end_tunnel) (*r->gen)++;
+    r->ttl = frame[len - 100 + 8]; /* the 100-byte inner packet ends the frame */
+    *id = 0;
+    return 0;
+}
+
+static void
+gen_log(void *owner, mqvpn_log_level_t level, const char *msg)
+{
+    (void)owner;
+    (void)level;
+    (void)msg;
+}
+
+static uint64_t
+gen_next_seq(mqvpn_dgram_tx_t *tx, const uint8_t *pkt, mqvpn_reorder_tx_peek_t *peek)
+{
+    ASSERT_EQ(mqvpn_reorder_tx_peek(tx->reorder_tx, pkt, 100, 0, 1400, peek),
+              MQVPN_REORDER_TX_STAMP);
+    uint8_t flags;
+    uint64_t seq;
+    mqvpn_reorder_wire_decode(peek->hdr, sizeof(peek->hdr), &flags, &seq);
+    return seq;
+}
+
+TEST(dgram_tx_tunnel_end_in_send_commits_nothing)
+{
+    static const mqvpn_dgram_tx_ops_t ops = {.log = gen_log};
+    mqvpn_reorder_config_t rcfg;
+    mqvpn_reorder_config_default(&rcfg);
+    rcfg.mode = MQVPN_REORDER_ON;
+    uint64_t sent = 0;
+    mqvpn_dgram_tx_t tx = {0};
+    gen_rec_t r = {.gen = &tx.gen};
+    mqvpn_dgram_tx_init(&tx, &ops, NULL, &sent, MQVPN_SCHED_WLB, MQVPN_REORDER_ON,
+                        /*dec_ttl=*/1);
+    tx.reorder_tx = mqvpn_reorder_tx_new(&rcfg, 1);
+    ASSERT_NOT_NULL(tx.reorder_tx);
+    tx.peer_reorder_supported = 1;
+    tx.dgram_mss = 1400;
+    tx.test_send = gen_send;
+    tx.test_send_ud = &r;
+    uint8_t pkt[100];
+    rt_udp_pkt(pkt, sizeof(pkt), 4201);
+    mqvpn_reorder_tx_peek_t peek;
+
+    uint64_t seq = gen_next_seq(&tx, pkt, &peek);
+    r.end_tunnel = 1;
+    ASSERT_EQ(mqvpn_dgram_tx_send(&tx, pkt, sizeof(pkt), &peek, 0, 0), MQVPN_OK);
+    ASSERT_EQ(r.ttl, 63);
+    ASSERT_EQ(pkt[8], 64);
+    ASSERT_EQ(gen_next_seq(&tx, pkt, &peek), seq);
+    r.end_tunnel = 0;
+    ASSERT_EQ(mqvpn_dgram_tx_send(&tx, pkt, sizeof(pkt), &peek, 0, 0), MQVPN_OK);
+    ASSERT_EQ(gen_next_seq(&tx, pkt, &peek), seq + 1);
+
+    tx.dgram_fq = mqvpn_dgram_fq_new(MQVPN_DGRAM_FQ_MAX_BYTES, MQVPN_DGRAM_FQ_QUANTUM);
+    ASSERT_NOT_NULL(tx.dgram_fq);
+    r.refuse = 1;
+    ASSERT_EQ(mqvpn_dgram_tx_send(&tx, pkt, sizeof(pkt), &peek, 0, 0), MQVPN_OK);
+    r.refuse = 0;
+    r.end_tunnel = 1;
+    mqvpn_dgram_tx_drain(&tx, 0);
+    ASSERT_EQ(mqvpn_dgram_fq_empty(tx.dgram_fq), 1);
+    ASSERT_EQ(r.ttl, 63);
+    ASSERT_EQ(gen_next_seq(&tx, pkt, &peek), seq + 1);
+    ASSERT_EQ(sent, 3);
+
+    mqvpn_dgram_fq_free(tx.dgram_fq);
+    mqvpn_reorder_tx_free(tx.reorder_tx);
 }
 
 TEST(set_server_addr_learns_dialed_address)
@@ -6581,6 +6670,7 @@ main(void)
     run_redundant_non_matching_untouched();
     run_redundant_tables_full_fall_back();
     run_dgram_queue_drops_leave_no_reorder_gap();
+    run_dgram_tx_tunnel_end_in_send_commits_nothing();
     run_dedup_copies_share_seq();
     run_dedup_off_without_peer();
     run_dedup_partial_accept_commits_once();

@@ -28,6 +28,8 @@
 #include "redundant_tx.h"
 #include "dgram_fq.h"
 
+/* paths and send_ptb serve redundant copies only: an owner that never sends
+ * one (redundant always 0, no mqvpn_dgram_tx_refresh) may leave them NULL. */
 typedef struct mqvpn_dgram_tx_ops_s {
     /* Fills xqc_path_id[i] and live[i] for each path slot (live: a redundant
      * copy may use it) and returns the slot count. Called for redundant
@@ -44,7 +46,15 @@ typedef struct mqvpn_dgram_tx_s {
     const mqvpn_dgram_tx_ops_t *ops;
     void *owner;
     uint64_t *sent_total; /* the owner's count of datagrams sent */
-    mqvpn_scheduler_t sched;
+    /* Bumped by the owner when a tunnel ends (the client never does). A send
+     * can run the connection logic and end the tunnel, freeing the reorder
+     * engine it took a number from, so the number is committed only while gen
+     * stays the same. */
+    uint32_t gen;
+    /* The owner forwards: decrement the inner TTL / hop limit in the frame
+     * (the owner has checked that it is above 1). */
+    int dec_ttl;
+    mqvpn_scheduler_t sched; /* QoS level and UDP pinning; the owner may swap it */
     mqvpn_reorder_mode_t reorder_mode;
 
     xqc_h3_conn_t *h3_conn;
@@ -76,11 +86,11 @@ typedef struct mqvpn_dgram_tx_s {
     void *test_send_ud;
 } mqvpn_dgram_tx_t;
 
-/* Sets the fields that do not change for the connection; the rest start
- * zero (the struct is part of a calloc'd connection). */
+/* Sets the fields the owner supplies; the rest start zero (the struct is part
+ * of a calloc'd connection). */
 void mqvpn_dgram_tx_init(mqvpn_dgram_tx_t *tx, const mqvpn_dgram_tx_ops_t *ops,
                          void *owner, uint64_t *sent_total, mqvpn_scheduler_t sched,
-                         mqvpn_reorder_mode_t reorder_mode);
+                         mqvpn_reorder_mode_t reorder_mode, int dec_ttl);
 
 /* Frames pkt and sends it. stamp: the reorder header to carry (NULL: none),
  * committed once the send is accepted. redundant (needs redundant_tx, and

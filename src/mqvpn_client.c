@@ -4306,7 +4306,7 @@ cli_conn_init_tx(cli_conn_t *conn)
 {
     mqvpn_client_t *c = conn->client;
     mqvpn_dgram_tx_init(&conn->tx, &cli_tx_ops, conn, &c->dgram_sent, c->config.scheduler,
-                        c->config.reorder.mode);
+                        c->config.reorder.mode, /*dec_ttl=*/0);
 }
 
 /* Reorder STAMP/RAW/DROP_MTU decision + both ICMP PTB paths (stamped
