@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
-/* tests/test_mobile_reactor.c — the mobile reactor's Linux half: poll() and
- * eventfd (src/platform/mobile/reactor.c) over real loopback sockets, a real
- * unconnected client and the real posix bind. Linux only (eventfd). Own
+/* tests/test_mobile_reactor.c — the mobile reactor, its core
+ * (src/platform/mobile/reactor.c) and its Linux half (reactor_linux.c: poll()
+ * and eventfd), over real loopback sockets, a real unconnected client and
+ * the real posix bind. Linux only (eventfd). Own
  * CHECK, not assert(): ctest also runs this in Release builds.
  *
  * Every drain ends in mqvpn_client_on_socket_recv(), which feeds xquic junk

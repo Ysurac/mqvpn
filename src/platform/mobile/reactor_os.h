@@ -57,20 +57,29 @@ typedef struct {
     int tun;
 } reactor_ready_t;
 
-/* 0, or -1 after one ERR line. */
+/* 0, or -1 after one ERR line. On -1 it has released everything it
+ * acquired: the core does not call reactor_os_close() after a failed open. */
 int reactor_os_open(mqvpn_mobile_reactor_t *r);
 void reactor_os_close(mqvpn_mobile_reactor_t *r);
 /* Any thread. 0, or -1 (logged once). */
 int reactor_os_wake(mqvpn_mobile_reactor_t *r);
 /* Waits on the ATTACHED entries, the wake and, when tun_wanted, the TUN.
+ * tun_wanted is 0 or 1. The caller zeroes *ready; the OS half marks only
+ * what fired, so on EINTR and on -1 *ready stays all zero.
  * 0 (EINTR: 0 with nothing ready), or -1 (logged once). */
 int reactor_os_wait(mqvpn_mobile_reactor_t *r, int tun_wanted, int timeout_ms,
                     reactor_ready_t *ready);
-/* Consumes every pending wake; called after the path drains. */
+/* Consumes every pending wake. Called after the path drains, and only when
+ * the wait reported wake. A wake that arrives after the wait returned is
+ * never lost: it is either consumed here or makes the next wait return at
+ * once. */
 void reactor_os_consume_wake(mqvpn_mobile_reactor_t *r);
-/* > 0 packet length, 0 end of file, -1 with errno set. */
+/* > 0 packet length, 0 end of file only, -1 with errno set; an empty queue
+ * is -1 with errno EAGAIN or EWOULDBLOCK. The length and cap are those of
+ * the bare IP packet. */
 ssize_t reactor_os_tun_read(int fd, uint8_t *buf, size_t cap);
-/* 1 written, 0 dropped (queue full), -1 with errno set. */
+/* 1 the OS accepted the packet (Linux: any write() result >= 0), 0 dropped
+ * (queue full), -1 with errno left set for the caller's log line. */
 int reactor_os_tun_write(int fd, const uint8_t *pkt, size_t len);
 
 #endif /* MQVPN_MOBILE_REACTOR_OS_H */

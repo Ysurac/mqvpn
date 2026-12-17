@@ -11,9 +11,9 @@
  * CMake and into tests/test_mobile_reactor on Linux hosts, never into
  * libmqvpn (the library keeps no event loop). One wake object (Linux: an
  * eventfd), a fixed table of MQVPN_MAX_PATHS entries {fd, handle, bind ctx,
- * state} and one TUN fd. The
- * lifecycle composites (add / remove / released / destroy / set_tun) live
- * here so the host test covers the real code; the JNI layer only marshals.
+ * state} and one TUN fd. The lifecycle composites (add / remove / released /
+ * destroy / set_tun) live here so the host test covers the real code; the
+ * JNI layer only marshals.
  *
  * Threads: every call is tick-thread only, except mqvpn_mobile_reactor_wake()
  * (any thread). _new() may run before the poller thread exists; _free() runs
