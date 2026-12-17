@@ -2440,6 +2440,47 @@ test_rx_tick_skips_nothing_due(void)
     mqvpn_reorder_rx_free(rx);
 }
 
+/* A deliver that ends the owner's session frees the engine from inside
+ * on_packet or tick: nothing more is delivered, and ASan checks that the call
+ * touches nothing freed. */
+typedef struct {
+    mqvpn_reorder_rx_t *rx;
+    int n, free_at;
+} freer_t;
+
+static void
+freer_deliver(const uint8_t *pkt, size_t len, void *ctx)
+{
+    freer_t *fr = (freer_t *)ctx;
+    (void)pkt;
+    (void)len;
+    if (++fr->n == fr->free_at) mqvpn_reorder_rx_free(fr->rx);
+}
+
+static void
+test_rx_free_during_deliver(void)
+{
+    static const uint64_t order[] = {0, 2, 3, 4, 1};
+    mqvpn_reorder_config_t c = rx_cfg();
+    c.max_wait_ms = 30;
+
+    /* on_packet: 2..4 wait for 1, whose arrival drains them; the free comes
+     * on the delivery of 2. */
+    freer_t fr = {.free_at = 3};
+    fr.rx = mqvpn_reorder_rx_new(&c, 0x1, freer_deliver, &fr);
+    for (int i = 0; i < 5; i++)
+        feed(fr.rx, order[i], 0, 1000);
+    ASSERT_EQ_INT(fr.n, 3, "on_packet: nothing delivered after the free");
+
+    /* tick: the gap timeout delivers 2..4, and the free comes on 2. */
+    fr = (freer_t){.free_at = 2};
+    fr.rx = mqvpn_reorder_rx_new(&c, 0x1, freer_deliver, &fr);
+    for (int i = 0; i < 4; i++)
+        feed(fr.rx, order[i], 0, 2000);
+    mqvpn_reorder_rx_tick(fr.rx, 2000 + 30000);
+    ASSERT_EQ_INT(fr.n, 2, "tick: nothing delivered after the free");
+}
+
 int
 main(void)
 {
@@ -2525,6 +2566,7 @@ main(void)
     test_stats_accumulate_carries_residence();
 
     test_rx_next_deadline_tracks_armed_gap();
+    test_rx_free_during_deliver();
 
     fprintf(stderr, "test_reorder_rx: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
