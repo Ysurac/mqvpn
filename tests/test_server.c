@@ -4058,6 +4058,38 @@ TEST(client_close_ends_session_before_teardown)
     loopback_teardown(&lb);
 }
 
+static uint8_t g_tun_pkt[40];
+static int g_tun_rc;
+
+/* Feeds the client one TUN packet per round, until it refuses one. */
+static int
+done_tun_refused(loopback_t *lb)
+{
+    g_tun_rc = mqvpn_client_on_tun_packet(lb->cli, g_tun_pkt, sizeof(g_tun_pkt));
+    return g_tun_rc != MQVPN_OK;
+}
+
+/* Closed by the server: the client stops sending while xquic drains it.
+ * shortcut: a 3×PTO stall inside one pump round ends the drain unseen and fails
+ * the count check; hold the clock (mqvpn_clock_test_sources) if it ever flakes. */
+TEST(server_close_stops_client_sends)
+{
+    loopback_t lb;
+    lb_connect(&lb, srv_alice50_bob, cli_key_ka);
+    fx_inner_pkt(g_tun_pkt, g_cli_tunnel_info.assigned_ip, (const uint8_t[]){8, 8, 8, 8});
+    ASSERT_EQ(mqvpn_client_on_tun_packet(lb.cli, g_tun_pkt, sizeof(g_tun_pkt)), MQVPN_OK);
+
+    ASSERT_EQ(mqvpn_server_remove_user(lb.svr, "alice"), MQVPN_OK);
+    loopback_pump_until(&lb, done_tun_refused, 5000);
+    ASSERT_EQ(g_tun_rc, MQVPN_ERR_INVALID_ARG); /* MQVPN_ERR_ENGINE if xquic saw it */
+    ASSERT_EQ(g_cli_tunnel_closed_count, 0);    /* while closing, not after teardown */
+
+    loopback_pump_until(&lb, done_client_closed, 5000);
+    /* not PROTOCOL: tunnel_ok stays set while closing */
+    ASSERT_EQ(g_cli_tunnel_closed_reason, MQVPN_ERR_CLOSED);
+    loopback_teardown(&lb);
+}
+
 TEST(add_user_ip_rejects_without_side_effects)
 {
     mqvpn_server_t *s = fx_plain_server(srv_alice50_bob);
@@ -4199,6 +4231,7 @@ main(void)
     run_runtime_reserve_change_two_sessions();
     run_remove_then_reassign_while_old_conn_lingers();
     run_client_close_ends_session_before_teardown();
+    run_server_close_stops_client_sends();
     run_add_user_ip_rejects_without_side_effects();
     run_remove_user_frees_reservation();
 

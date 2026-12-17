@@ -112,6 +112,7 @@ struct cli_conn_s {
     xqc_cid_t cid;
     xqc_h3_request_t *masque_request;
     int tunnel_ok;
+    int closing; /* cb_conn_closing fired: xquic now refuses every send */
     /* xquic refused a datagram: stop reading the TUN until this connection's
      * write notify (a later connection never gets one for it) */
     int backpressure;
@@ -1582,6 +1583,19 @@ cli_notify_conn_closed(mqvpn_client_t *c, cli_conn_t *conn)
 {
     if (c->cbs.tunnel_closed && !conn->tunnel_notified)
         c->cbs.tunnel_closed(MQVPN_ERR_CLOSED, c->user_ctx);
+}
+
+/* xquic refuses sends on a closing connection but keeps it for 3×PTO: stop
+ * feeding it the TUN now, not at teardown. */
+static xqc_int_t
+cb_conn_closing(xqc_connection_t *xconn, const xqc_cid_t *cid, xqc_int_t err_code,
+                void *conn_user_data)
+{
+    (void)xconn;
+    (void)cid;
+    (void)err_code;
+    ((cli_conn_t *)conn_user_data)->closing = 1;
+    return XQC_OK;
 }
 
 static int
@@ -3549,6 +3563,7 @@ init_xquic_engine(mqvpn_client_t *c)
         .cert_verify_failed_notify = cb_cert_verify_failed,
         .ready_to_create_path_notify = cb_ready_to_create_path,
         .path_removed_notify = cb_path_removed,
+        .conn_closing = cb_conn_closing,
     };
 
     xqc_config_t xconfig;
@@ -4511,7 +4526,7 @@ mqvpn_client_on_tun_packet(mqvpn_client_t *c, const uint8_t *pkt, size_t len)
     ASSERT_TICK_THREAD(c);
 
     cli_conn_t *conn = c->conn;
-    if (!conn || !conn->tunnel_ok) return MQVPN_ERR_INVALID_ARG;
+    if (!conn || !conn->tunnel_ok || conn->closing) return MQVPN_ERR_INVALID_ARG;
     if (conn->backpressure) return MQVPN_ERR_AGAIN;
 
     uint8_t ip_ver = pkt[0] >> 4;
