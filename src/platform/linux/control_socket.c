@@ -717,6 +717,15 @@ ctrl_on_accept(evutil_socket_t fd, short what, void *arg)
         if (cfd >= 0) {
             const char *msg = "{\"ok\":false,\"error\":\"too many connections\"}\n";
             (void)write(cfd, msg, strlen(msg));
+            /* A client usually sends its request as soon as it connects, so
+             * it is often here already. Closed unread, the kernel would answer
+             * with a reset instead of a FIN, and a client that looks at the
+             * error before the data (OpenBSD nc) would never read the reply:
+             * end the reply with a FIN and drop what arrived (one request's
+             * worth at most) before closing. */
+            (void)shutdown(cfd, SHUT_WR);
+            char drain[CTRL_MAX_REQ];
+            (void)recv(cfd, drain, sizeof(drain), MSG_DONTWAIT);
             close(cfd);
         }
         return;
