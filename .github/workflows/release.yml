@@ -695,18 +695,18 @@ jobs:
           CMAKE_VERSION=$(sed -n 's/^project(mqvpn VERSION \([0-9.][0-9.]*\).*/\1/p' CMakeLists.txt)
           echo "VERSION=$CMAKE_VERSION" >> "$GITHUB_ENV"
 
-      - name: Install pinned NDK
+      - name: Install pinned NDK and CMake
         id: ndk
         # The runner image's default NDK drifts with image updates; the
         # reproducibility contract requires the exact NDK the repro gate and
-        # Gradle pin, so install it explicitly.
+        # Gradle pin, so install it explicitly. The Gradle step downloads
+        # neither (android.builder.sdkDownload=false). The script retries an
+        # install that is not whole.
         run: |
-          NDK_PATH="$ANDROID_HOME/ndk/$NDK_VERSION"
-          if [ ! -d "$NDK_PATH" ]; then
-            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
-          fi
-          [ -d "$NDK_PATH" ] || { echo "ERROR: NDK $NDK_VERSION install failed"; exit 1; }
-          echo "ndk_path=$NDK_PATH" >> "$GITHUB_OUTPUT"
+          CMAKE_PIN=$(sed -n 's/^[[:space:]]*version = "\(.*\)"$/\1/p' android/sdk-native/build.gradle.kts)
+          test -n "$CMAKE_PIN" || { echo "CMake version pin not found"; exit 1; }
+          scripts/ci_install_android_sdk.sh "ndk;$NDK_VERSION" "cmake;$CMAKE_PIN"
+          echo "ndk_path=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_OUTPUT"
 
       # arm64-v8a only: matches sdk-native's abiFilters. APK will not run in
       # x86_64 emulators — sample is for real-device evaluation. Expanding
@@ -842,7 +842,7 @@ jobs:
         # window (the keystore is destroyed in the next step). The .aab is the
         # Play Store upload artifact and carries the same license assets.
         working-directory: android
-        run: ./gradlew :app:assembleRelease :app:bundleRelease --no-daemon --stacktrace
+        run: ./gradlew :app:assembleRelease :app:bundleRelease --no-daemon --stacktrace -Pandroid.builder.sdkDownload=false
 
       - name: Clear signing material
         # Signing is done; drop the keystore and blank the env vars so the

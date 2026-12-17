@@ -1490,16 +1490,21 @@ jobs:
           path: android/sdk-native/prebuilt
           key: ${{ steps.ndk-cache-key.outputs.key }}
 
+      - name: Install the NDK and CMake
+        # Runs on a cache hit too: the Gradle steps build the JNI wrapper
+        # with both, and do not download them (android.builder.sdkDownload
+        # is false). The script retries an install that is not whole.
+        run: |
+          CMAKE_PIN=$(sed -n 's/^[[:space:]]*version = "\(.*\)"$/\1/p' android/sdk-native/build.gradle.kts)
+          test -n "$CMAKE_PIN" || { echo "CMake version pin not found"; exit 1; }
+          scripts/ci_install_android_sdk.sh "ndk;${{ steps.ndk-cache-key.outputs.ndk-version }}" "cmake;${CMAKE_PIN}"
+
       - name: NDK cross-compile (arm64-v8a)
         if: steps.ndk-cache.outputs.cache-hit != 'true'
         run: |
           # Use the gradle-pinned NDK (not the mutable runner default), so
           # the .a archives and the JNI wrapper are built by one toolchain.
-          NDK_VERSION="${{ steps.ndk-cache-key.outputs.ndk-version }}"
-          NDK_PATH="${ANDROID_HOME}/ndk/${NDK_VERSION}"
-          if [ ! -d "$NDK_PATH" ]; then
-            "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}"
-          fi
+          NDK_PATH="${ANDROID_HOME}/ndk/${{ steps.ndk-cache-key.outputs.ndk-version }}"
           echo "Using NDK: ${NDK_PATH}"
           scripts/build_android.sh --abi arm64-v8a --ndk "$NDK_PATH"
 
@@ -1527,11 +1532,11 @@ jobs:
 
       - name: Gradle build
         working-directory: android
-        run: ./gradlew assembleDebug --no-daemon --stacktrace
+        run: ./gradlew assembleDebug --no-daemon --stacktrace -Pandroid.builder.sdkDownload=false
 
       - name: Unit tests
         working-directory: android
-        run: ./gradlew test --no-daemon --stacktrace
+        run: ./gradlew test --no-daemon --stacktrace -Pandroid.builder.sdkDownload=false
 
       - name: Upload test reports
         if: always()
@@ -1583,16 +1588,19 @@ jobs:
           path: android/sdk-native/prebuilt
           key: ${{ steps.ndk-cache-key.outputs.key }}
 
+      - name: Install the NDK and CMake
+        # Runs on a cache hit too; see the arm64 twin above.
+        run: |
+          CMAKE_PIN=$(sed -n 's/^[[:space:]]*version = "\(.*\)"$/\1/p' android/sdk-native/build.gradle.kts)
+          test -n "$CMAKE_PIN" || { echo "CMake version pin not found"; exit 1; }
+          scripts/ci_install_android_sdk.sh "ndk;${{ steps.ndk-cache-key.outputs.ndk-version }}" "cmake;${CMAKE_PIN}"
+
       - name: NDK cross-compile (x86_64)
         if: steps.ndk-cache.outputs.cache-hit != 'true'
         run: |
           # Use the gradle-pinned NDK (not the mutable runner default), so
           # the .a archives and the JNI wrapper are built by one toolchain.
-          NDK_VERSION="${{ steps.ndk-cache-key.outputs.ndk-version }}"
-          NDK_PATH="${ANDROID_HOME}/ndk/${NDK_VERSION}"
-          if [ ! -d "$NDK_PATH" ]; then
-            "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}"
-          fi
+          NDK_PATH="${ANDROID_HOME}/ndk/${{ steps.ndk-cache-key.outputs.ndk-version }}"
           echo "Using NDK: ${NDK_PATH}"
           scripts/build_android.sh --abi x86_64 --ndk "$NDK_PATH"
 
@@ -1637,7 +1645,7 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot
           working-directory: android
-          script: ./gradlew :sdk-native:connectedAndroidTest :sdk-core:connectedAndroidTest -PmqvpnAbiFilters=x86_64 --no-daemon --stacktrace
+          script: ./gradlew :sdk-native:connectedAndroidTest :sdk-core:connectedAndroidTest -PmqvpnAbiFilters=x86_64 --no-daemon --stacktrace -Pandroid.builder.sdkDownload=false
 
       - name: Upload instrumented test reports
         if: always()

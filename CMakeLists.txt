@@ -1182,6 +1182,10 @@ if(BUILD_TESTING)
     # unconditionally alongside the profile check rather than behind the lane.
     add_test(NAME check_bssl_build_guard
              COMMAND bash ${CMAKE_SOURCE_DIR}/tests/check_bssl_build_guard.sh)
+    # CI-script test, likewise: the Android SDK installer of the android jobs
+    # against a fake sdkmanager in a temp dir. No SDK, no network.
+    add_test(NAME check_ci_install_android_sdk
+             COMMAND bash ${CMAKE_SOURCE_DIR}/tests/check_ci_install_android_sdk.sh)
 
     # Committed certificate fixtures must be one consistent set (openssl
     # verify on the DER files + the exact patched bytes the identity tests
