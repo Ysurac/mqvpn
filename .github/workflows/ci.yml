@@ -317,7 +317,7 @@ jobs:
               "$RUNNER_TEMP/corpus-control_dispatch" ../fuzz/corpus/control_dispatch/
 
   # Tunnel e2e under the sanitizers: clients, NAT, kill switch, PMTUD, ICMP,
-  # reconnect and connect links.
+  # reconnect, dropped sends and connect links.
   sanitizer-e2e-tunnel:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -430,6 +430,12 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: sudo -E scripts/ci_e2e/run_reconnect_test.sh
+
+      - name: E2E send drop test (netns)
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: sudo -E scripts/ci_e2e/run_send_drop_test.sh
 
       - name: E2E connect link and server key pin test (netns)
         env:

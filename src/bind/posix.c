@@ -25,8 +25,14 @@
 /* Allocation seam for the unit tests (NO_MEMORY constructor paths). */
 void *mqvpn_seam_calloc(size_t n, size_t sz);
 #  define BIND_CALLOC mqvpn_seam_calloc
+/* Single-datagram send seam for the unit tests (a datagram the kernel
+ * refuses); the tests' definition is the real sendto() unless armed. */
+ssize_t mqvpn_seam_sendto(int fd, const void *buf, size_t len, int flags,
+                          const struct sockaddr *to, socklen_t tolen);
+#  define BIND_SENDTO mqvpn_seam_sendto
 #else
 #  define BIND_CALLOC calloc
+#  define BIND_SENDTO sendto
 #endif
 
 /* was mqvpn_client.c SOCKET_BUF_SIZE */
@@ -50,6 +56,7 @@ typedef struct {
     uint64_t rx_queue_drops; /* summed from the kernel's 32-bit counter */
     uint32_t rx_queue_last;  /* last value counted; stale values are skipped */
     int send_err_logged;     /* one-shot guard for the single-datagram errno log */
+    int drop_errno_logged;   /* errno of the last dropped datagram logged; 0 = none */
 } bind_common_t;
 
 typedef struct {
@@ -200,6 +207,35 @@ bind_opts_valid(int fd, const mqvpn_bind_posix_opts_t *opts, void **out_ctx)
 
 /* ── TX ── */
 
+/* The kernel turned the datagram away, but the socket still works: a
+ * netfilter or eBPF verdict dropped it (EPERM), or the stack had no buffer
+ * or memory for it (ENOBUFS, ENOMEM). For QUIC that is a lost packet, which
+ * its loss recovery sends again, as for EMSGSIZE. As a hard error it would
+ * end the connection: xquic closes a connection whose write callback
+ * returns XQC_SOCKET_ERROR, so one datagram dropped by an OUTPUT rule on
+ * the server cut a client off. Route and socket errors stay hard errors;
+ * the client retries those while it has a path. */
+static int
+send_errno_drops_datagram(int e)
+{
+    return e == EPERM || e == ENOBUFS || e == ENOMEM;
+}
+
+/* Accounts for the datagram the kernel turned away (see above) as consumed,
+ * and logs the reason when it differs from the last one logged on this
+ * socket: a firewall dropping every datagram logs one line. */
+static int
+bind_send_dropped(bind_common_t *c, int e)
+{
+    if (e != c->drop_errno_logged) {
+        c->drop_errno_logged = e;
+        char lbl[32];
+        LOG_WRN("bind-posix: send on %s: %s, datagram dropped",
+                bind_label(c, lbl, sizeof(lbl)), strerror(e));
+    }
+    return 1;
+}
+
 /* Send up to BIND_POSIX_MAX_BATCH datagrams; contiguous-prefix contract.
  * gso_disabled is the caller's sticky slot (per path / per scope). warned
  * (nullable) gates the fallback WARN for callers whose slot is NOT sticky
@@ -220,7 +256,8 @@ bind_send(bind_common_t *c, int *gso_disabled, int *warned, const mqvpn_datagram
          * keeps the syscall mix (and CPU/packet) exactly as before. */
         ssize_t r;
         do {
-            r = sendto(c->fd, bufs[0].data, bufs[0].len, MSG_DONTWAIT, peer, peer_len);
+            r = BIND_SENDTO(c->fd, bufs[0].data, bufs[0].len, MSG_DONTWAIT, peer,
+                            peer_len);
         } while (r < 0 && errno == EINTR);
         if (r >= 0) {
             c->tx.tx_sends++;
@@ -230,6 +267,7 @@ bind_send(bind_common_t *c, int *gso_disabled, int *warned, const mqvpn_datagram
         if (errno == EAGAIN || errno == EWOULDBLOCK) return MQVPN_TX_WOULD_BLOCK;
         /* too large for the interface with DF set (PMTUD): a lost packet */
         if (errno == EMSGSIZE) return 1;
+        if (send_errno_drops_datagram(errno)) return bind_send_dropped(c, errno);
         /* Hard failure. The server logged this errno before the refactor
          * (its single-datagram helper owned a sendto()); the client did not,
          * because this arm carries every non-batched datagram and a dead
@@ -271,6 +309,9 @@ bind_send(bind_common_t *c, int *gso_disabled, int *warned, const mqvpn_datagram
     c->tx.tx_datagrams += tx.datagrams;
     if (r > 0) return (int)r;
     if (r == MQVPN_SEND_EAGAIN) return MQVPN_TX_WOULD_BLOCK;
+    /* The first datagram (or the first GSO run, which the core then offers
+     * again but its first datagram) was turned away: that one is lost. */
+    if (send_errno_drops_datagram(send_errno)) return bind_send_dropped(c, send_errno);
     /* The errno home for a hard batch failure: xquic's own |error send mmsg|
      * log carries none, and MQVPN_TX_FAILED can escalate to a connection
      * close. GSO-class errors are absorbed by the sticky fallback inside
@@ -286,11 +327,15 @@ bind_send(bind_common_t *c, int *gso_disabled, int *warned, const mqvpn_datagram
     for (; sent < n; sent++) {
         ssize_t r;
         do {
-            r = sendto(c->fd, bufs[sent].data, bufs[sent].len, MSG_DONTWAIT, peer,
-                       peer_len);
+            r = BIND_SENDTO(c->fd, bufs[sent].data, bufs[sent].len, MSG_DONTWAIT, peer,
+                            peer_len);
         } while (r < 0 && errno == EINTR);
         /* too large for the interface with DF set (PMTUD): a lost packet */
         if (r < 0 && errno == EMSGSIZE) continue;
+        if (r < 0 && send_errno_drops_datagram(errno)) {
+            bind_send_dropped(c, errno);
+            continue;
+        }
         if (r < 0) break;
         c->tx.tx_sends++;
         c->tx.tx_datagrams++;

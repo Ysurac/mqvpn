@@ -85,8 +85,11 @@ MQVPN_API int mqvpn_bind_posix_path_new(int fd, const mqvpn_bind_posix_opts_t *o
  *   yet, retries the batch through sendmmsg() within the same call. The
  *   core passes n > 1 only here, and only with UdpGso enabled.
  *   Other systems: one sendto() per datagram, within the same call.
- * EINTR is retried. When nothing is accepted: EAGAIN / EWOULDBLOCK ->
- * MQVPN_TX_WOULD_BLOCK, any other error -> MQVPN_TX_FAILED. */
+ * EINTR is retried. A datagram the kernel turns away while the socket still
+ * works counts as accepted, a lost packet for QUIC to recover: EMSGSIZE
+ * (DF set), EPERM (a netfilter or eBPF drop), ENOBUFS and ENOMEM. When
+ * nothing is accepted: EAGAIN / EWOULDBLOCK -> MQVPN_TX_WOULD_BLOCK, any
+ * other error -> MQVPN_TX_FAILED. */
 MQVPN_API const mqvpn_path_ops_t *mqvpn_bind_posix_path_ops(void);
 /* Destructor for a ctx the library never took ownership of (add_path failed).
  * Identical to ops.release; never closes the fd. */

@@ -3,9 +3,10 @@
 
 /* Contract tests for the bundled POSIX bind: constructor failure classes,
  * borrowed-fd rule, opts prefix copy / non-retention, per-scope sticky state,
- * get_stats struct_size prefix, RX budget accounting, the receive-queue drop
- * count, and the once-per-process "udp-gso: " marker (checked by the ctest
- * wrapper on this binary's output). */
+ * get_stats struct_size prefix, a datagram the kernel turns away counted as
+ * sent (lost), RX budget accounting, the receive-queue drop count, and the
+ * once-per-process "udp-gso: " marker (checked by the ctest wrapper on this
+ * binary's output). */
 #define _GNU_SOURCE
 #undef NDEBUG
 #include <arpa/inet.h>
@@ -126,10 +127,24 @@ mqvpn_seam_calloc(size_t n, size_t sz)
     return calloc(n, sz);
 }
 
+static int seam_sendto_errno; /* 0 = the real sendto() */
+
+ssize_t
+mqvpn_seam_sendto(int fd, const void *buf, size_t len, int flags,
+                  const struct sockaddr *to, socklen_t tolen)
+{
+    if (seam_sendto_errno) {
+        errno = seam_sendto_errno;
+        return -1;
+    }
+    return sendto(fd, buf, len, flags, to, tolen);
+}
+
 static void
 seam_reset(void)
 {
     seam_calloc_fail_next = 0;
+    seam_sendto_errno = 0;
     seam_fail_errno = 0;
     seam_fail_once_gso = 0;
     seam_sendmsg_calls = seam_sendmmsg_calls = seam_recvmsg_calls = 0;
@@ -362,6 +377,66 @@ test_send_contract_prefix_and_codes(void)
     mqvpn_bind_posix_path_free(ctx);
     close(fd);
     printf("  test_send_contract_prefix_and_codes: OK\n");
+}
+
+static void
+count_dropped_lines(mqvpn_log_level_t level, const char *msg, void *user_ctx)
+{
+    if (level == MQVPN_LOG_WARN && strstr(msg, ", datagram dropped") != NULL)
+        ++*(int *)user_ctx;
+}
+
+/* A datagram the kernel turns away while the socket still works, here
+ * dropped by an OUTPUT rule (EPERM) or short of buffer or memory (ENOBUFS,
+ * ENOMEM), counts as sent: QUIC recovers it as a lost packet, where a hard
+ * failure made the server close that client's connection. A single
+ * datagram and a batch (GSO run, or sendmmsg without UDP_SEGMENT) both take
+ * it; the batch accounts for its first datagram only and the core offers
+ * the rest again. A drop is no GSO failure, a route error stays a hard
+ * failure, and the reason is logged once per change of errno. */
+static void
+test_send_dropped_datagram_counts_as_sent(void)
+{
+    static const int drops[] = {EPERM, ENOBUFS, ENOMEM};
+    int fd = make_udp_fd();
+    void *ctx = NULL;
+    mqvpn_bind_posix_opts_t o = opts_default(1, 0);
+    assert(mqvpn_bind_posix_server_new(fd, &o, &ctx) == MQVPN_OK);
+    const mqvpn_server_transport_ops_t *ops = mqvpn_bind_posix_server_ops();
+    struct sockaddr_in p = peer4();
+    uint8_t pkt[100] = {0};
+    mqvpn_datagram_t d[2] = {{pkt, sizeof(pkt)}, {pkt, sizeof(pkt)}};
+    int gso_avail = mqvpn_udp_gso_probe();
+    int lines = 0;
+    mqvpn_log_fn old_fn;
+    void *old_ctx;
+    mqvpn_log_swap_sink(count_dropped_lines, &lines, &old_fn, &old_ctx);
+    for (int i = 0; i < 3; i++) {
+        seam_reset();
+        seam_sendto_errno = drops[i];
+        assert(ops->send(ctx, 7, d, 1, (struct sockaddr *)&p, sizeof(p)) == 1);
+        seam_reset();
+        seam_fail_errno = drops[i];
+        assert(ops->send(ctx, 7, d, 2, (struct sockaddr *)&p, sizeof(p)) == 1);
+        assert(lines == i + 1);
+    }
+    seam_reset();
+    seam_sendto_errno = ENETUNREACH;
+    assert(ops->send(ctx, 7, d, 1, (struct sockaddr *)&p, sizeof(p)) == MQVPN_TX_FAILED);
+    seam_reset();
+    seam_fail_errno = ENETUNREACH;
+    assert(ops->send(ctx, 7, d, 2, (struct sockaddr *)&p, sizeof(p)) == MQVPN_TX_FAILED);
+    mqvpn_log_swap_sink(old_fn, old_ctx, NULL, NULL);
+    assert(lines == 3);
+    mqvpn_transport_stats_t st = {0};
+    assert(ops->get_stats(ctx, &st) == MQVPN_OK);
+    assert(st.tx_sends == 0 && st.tx_datagrams == 0); /* nothing reached the wire */
+    seam_reset();
+    assert(ops->send(ctx, 7, d, 2, (struct sockaddr *)&p, sizeof(p)) == 2);
+    if (gso_avail) assert(seam_sendmsg_calls == 1 && seam_sendmmsg_calls == 0);
+    mqvpn_bind_posix_server_free(ctx);
+    close(fd);
+    printf("  test_send_dropped_datagram_counts_as_sent: OK\n");
 }
 
 /* Drives the sticky-scope logic. The process-wide probe + marker already
@@ -626,6 +701,7 @@ main(void)
     test_gro_on_udp_socket_is_consistent();
     test_send_contract_prefix_and_codes();
     /* GSO-allowed; the probe/marker already ran in the NO_MEMORY test */
+    test_send_dropped_datagram_counts_as_sent();
     test_server_scope_sticky_state();
     test_server_scope_table_many(); /* also GSO-allowed; no 2nd marker */
     test_get_stats_struct_size_prefix();
