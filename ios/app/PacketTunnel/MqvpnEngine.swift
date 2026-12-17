@@ -11,9 +11,8 @@ let log = Logger(subsystem: "org.mqvpn.app", category: "engine")
 /// send-error lines, the hybrid lwIP glue — reaches os_log instead of the
 /// extension's stderr, which nobody sees (per-client lines, the path state
 /// machine's included, arrive through cbs.log, which is this same function).
-/// Installed once per process (the first start(), via
-/// MqvpnEngine.logSinkInstalled); runs on whichever thread logged (os_log is
-/// thread-safe).
+/// Installed once per process (the first MqvpnEngine.installLogSink()); runs
+/// on whichever thread logged (os_log is thread-safe).
 private let mqvpnLogSink: mqvpn_log_fn = { level, msg, _ in
     // msg is not documented NULL-safe by the header; the JNI driver
     // substitutes "" too.
@@ -39,22 +38,28 @@ private let mqvpnCertVerify: mqvpn_cert_verify_fn = { certs, certLen, nCerts, ho
     return SystemTrust.evaluate(chain: chain, hostname: String(cString: hostname)) ? 0 : -1
 }
 
-/// Owns the libmqvpn client and the dedicated tick thread.
+/// Owns the libmqvpn client, the mobile reactor and the tick thread (a
+/// `TickLoop` that blocks in the reactor's wait, which reads the path sockets
+/// and the utun descriptor).
 ///
-/// THREADING CONTRACT: every libmqvpn call happens on `tickThread`. The core
-/// asserts pthread identity on entry (first call latches pthread_self, later
-/// calls pthread_equal-check it), so a GCD serial queue is NOT sufficient —
-/// it guarantees mutual exclusion, not thread affinity. All external events
-/// hop in via `perform{}`.
-final class MqvpnEngine: NSObject {
+/// THREADING CONTRACT: every call into the engine, the reactor and libmqvpn
+/// happens on the loop thread, except `perform` and `stop`, which any thread
+/// may call. The core asserts pthread identity on entry (first call latches
+/// pthread_self, later calls pthread_equal-check it), so a GCD serial queue
+/// is NOT sufficient — it guarantees mutual exclusion, not thread affinity.
+/// All external events hop in via `perform{}`.
+final class MqvpnEngine {
+    /// mqvpn_mobile_reactor_t*. A `let`, so tun_output reads it with no
+    /// exclusivity check; the loop's close frees it, after the last task.
+    private let reactor: OpaquePointer
+    private let loop = TickLoop(name: "mqvpn.tick")
     private var client: OpaquePointer?          // mqvpn_client_t*
     private var serverAddr: ResolvedServerAddress!
+    /// The Network Extension's utun descriptor: borrowed, never closed here.
+    private var tunFd: Int32 = -1
     private var startFailed = false
     private var connected = false
-    private var tickThread: Thread!
-    private let runLoopReady = DispatchSemaphore(value: 0)
-    private var runLoop: RunLoop!
-    private var tickTimer: Timer?
+    private var waitErrorLogged = false
     private(set) var reorderConfigured = false
     private(set) var hybridConfigured = false
     private var reorderStatsUnavailable = false
@@ -67,30 +72,37 @@ final class MqvpnEngine: NSObject {
     /// thread-safely, exactly once: later sessions in the same extension
     /// process reuse the installed sink.
     private static let logSinkInstalled: Void = { mqvpn_log_set_sink(mqvpnLogSink, nil) }()
-    /// Bind ctx per path handle (tick-thread confined). Library-owned once
-    /// add_path succeeded; the pointer is read for stats and drains only.
-    private var bindCtx: [mqvpn_path_handle_t: UnsafeMutableRawPointer] = [:]
-    /// The TUN batch the core is taking (tick-thread confined).
-    private let tunBacklog = TunBacklog()
-    /// What tun_output handed over during the current tick-thread pass
-    /// (tick-thread confined); flushTunOutput() writes it when the pass ends.
-    private var tunOut: [Data] = []
 
     // Injected by PacketTunnelProvider:
-    var onTunOutput: (([Data]) -> Void)?        // -> packetFlow.writePackets, one call per tick-thread pass
     var onTunnelConfig: ((mqvpn_tunnel_info_t) -> Void)?
     var onTunnelClosed: ((Int32) -> Void)?
-    var onStartFailed: ((Int32) -> Void)?   // engine-local failures (client_new/connect)
+    var onStartFailed: ((Int32) -> Void)?   // engine-local failures (client_new/connect/set_tun)
 
-    /// Blocks until the client exists on the tick thread — callers may start
-    /// PathBinder immediately after return without ordering assumptions.
+    /// nil when the reactor cannot be allocated (C logs a failed kqueue, not
+    /// a failed allocation).
+    init?() {
+        guard let r = mqvpn_mobile_reactor_new() else {
+            log.error("[engine] mqvpn_mobile_reactor_new failed")
+            return nil
+        }
+        reactor = r
+    }
+
+    /// Routes the library's global log lines to os_log; idempotent.
+    static func installLogSink() {
+        _ = logSinkInstalled
+    }
+
+    /// Blocks until the client exists on the tick thread. `tunFd` is the
+    /// utun descriptor tunActive() attaches.
     func start(server: ServerSettings, reorder: ReorderSettings = .disabled,
                hybrid: HybridSettings = .disabled,
                split: SplitSettings = SplitSettings(providerConfiguration: nil),
                protection: ProtectionSettings = ProtectionSettings(),
                packetSize: PacketSizeSettings = PacketSizeSettings(),
-               serverAddr: ResolvedServerAddress) {
+               serverAddr: ResolvedServerAddress, tunFd: Int32) {
         self.serverAddr = serverAddr
+        self.tunFd = tunFd
         // Provenance-independent ABI guard: the linked libmqvpn.a and this
         // extension must share the mqvpn_reorder_stats_t layout. On mismatch,
         // disable the monitor (never read the struct); a debug build asserts.
@@ -99,21 +111,22 @@ final class MqvpnEngine: NSObject {
             log.error("[reorder] stats layout mismatch — monitor disabled")
             assert(false, "reorder stats ABI layout mismatch (stale libmqvpn.a?)")
         }
-        _ = MqvpnEngine.logSinkInstalled
-        tickThread = Thread { [weak self] in
-            guard let self else { return }
-            self.runLoop = RunLoop.current
-            // A run loop with no sources exits immediately; NSMachPort keeps
-            // it alive so perform{} hops and timers are serviced.
-            self.runLoop.add(NSMachPort(), forMode: .default)
-            self.runLoopReady.signal()
-            while !self.tickThread.isCancelled {
-                self.runLoop.run(mode: .default, before: .distantFuture)
+        Self.installLogSink()
+        // Strong captures: the loop drops its closures after close, which
+        // breaks the engine -> loop -> closure cycle, and the engine must
+        // outlive close, which frees the reactor.
+        loop.start(wait: { timeoutMs in
+            if mqvpn_mobile_reactor_wait(self.reactor, self.client, timeoutMs) < 0 && !self.waitErrorLogged {
+                self.waitErrorLogged = true
+                log.error("[engine] reactor wait failed; continuing")
             }
-        }
-        tickThread.name = "mqvpn.tick"
-        tickThread.start()
-        runLoopReady.wait()
+        }, wake: {
+            _ = mqvpn_mobile_reactor_wake(self.reactor)
+        }, step: {
+            self.step()
+        }, close: {
+            mqvpn_mobile_reactor_free(self.reactor)
+        })
         let ready = DispatchSemaphore(value: 0)
         perform {
             self.setupClient(server, reorder: reorder, hybrid: hybrid,
@@ -123,70 +136,58 @@ final class MqvpnEngine: NSObject {
         ready.wait()
     }
 
-    /// Hop an arbitrary closure onto the tick thread (the ONLY entry point).
-    /// After destroy() the thread is gone — late hops (monitor updates) are
-    /// dropped and the caller is told: PathReadSource must still balance a
-    /// suspend when its hop is refused. Closures run one at a time on the
-    /// tick thread via performSelector(onThread:), whose submission order is
-    /// FIFO in practice but not documented by Apple. Path safety does not
-    /// rely on it (`drain` is a no-op once the path's release ran, or the
-    /// handle is poisoned). One residual does: destroy() ends the thread, so
-    /// a drain hop still queued behind the teardown completion would never
-    /// resume its suspended source. FIFO rules that out — each path's drain
-    /// hop is submitted before its release hop, and the completion only
-    /// after every release ran. The packets a hop's libmqvpn calls hand to
-    /// tun_output are written when the hop ends.
+    /// Queues `body` for the tick thread (any thread). False, and `body`
+    /// never runs, before start() and once stop() was accepted: late hops
+    /// (monitor updates, the settings completion) are dropped.
     @discardableResult
     func perform(_ body: @escaping () -> Void) -> Bool {
-        guard let t = tickThread, !t.isFinished, !t.isCancelled else { return false }
-        let wrapped = BlockOperation {
-            body()
-            self.flushTunOutput()
-        }
-        wrapped.perform(#selector(Operation.start), on: t,
-                        with: nil, waitUntilDone: false)
-        return true
+        loop.perform(body)
+    }
+
+    /// Queues `finalizer` as the tick thread's last task (any thread); the
+    /// loop then frees the reactor. False, and `finalizer` never runs, before
+    /// start() and after an earlier stop().
+    @discardableResult
+    func stop(_ finalizer: @escaping () -> Void) -> Bool {
+        loop.stop(finalizer)
+    }
+
+    /// Runs `body` on the tick thread every `seconds` until the loop exits.
+    /// Tick thread only.
+    func every(_ seconds: Double, _ body: @escaping () -> Void) {
+        loop.every(seconds, body)
+    }
+
+    /// The loop's step: -1 (no timeout) with no client and until the first
+    /// successful connect, as xquic arms no timer before a connection exists
+    /// and get_interest's 1 ms floor would spin the loop.
+    private func step() -> Int32 {
+        guard connected, let c = client else { return -1 }
+        mqvpn_client_tick(c)
+        var interest = mqvpn_interest_t()
+        interest.struct_size = UInt32(MemoryLayout<mqvpn_interest_t>.size)
+        mqvpn_client_get_interest(c, &interest)
+        return interest.next_timer_ms
     }
 
     /// Stops the session (tick thread) but keeps `client` alive:
-    /// binder.stop() runs after this, and its release hops must still reach
+    /// binder.stop() runs after this, and its path releases must still reach
     /// the library (on_platform_path_released); disconnect's synchronous
     /// CONNECTION_CLOSE goes out through the paths' transports, still
     /// attached (sockets open) at this point. Reconnects are suppressed from
     /// here on.
     func disconnect() {
-        tickTimer?.invalidate()
         if let c = client { mqvpn_client_disconnect(c) }
     }
 
-    /// Final teardown (tick thread). client goes nil first so any
-    /// already-queued hop on this run-loop pass sees the guard, not a freed
-    /// pointer. Every path was released before this (binder.stop's fence);
-    /// a ctx still in the dictionary is one whose release the library
-    /// refused — its counters are read now (the pointer dangles after the
-    /// destroy, which finalises it); a poisoned ctx is neither read nor
-    /// ever freed (deliberately leaked: nobody can prove who owns it). The
-    /// dictionary is then cleared without touching any ctx again.
+    /// Final teardown (tick thread). client goes nil first so a callback the
+    /// destroy fires sees the guard, not a freed pointer. The reactor
+    /// destroys the client (harvesting the paths' counters), then forgets
+    /// its paths and the utun descriptor, which stays open (borrowed).
     func destroy() {
-        if let c = client {
-            for (h, ctx) in bindCtx where !poisoned.contains(h) { logRxStats(h, ctx, tag: "at destroy") }
-            client = nil
-            mqvpn_client_destroy(c)
-            bindCtx.removeAll()
-            poisoned.removeAll()
-        }
-        tickThread.cancel()
-    }
-
-    /// Handles whose release the library did not recognise (path-ledger
-    /// corruption): never dereferenced or reused again; cleared by destroy.
-    private var poisoned: Set<mqvpn_path_handle_t> = []
-
-    private func logRxStats(_ h: mqvpn_path_handle_t, _ ctx: UnsafeMutableRawPointer, tag: String) {
-        var st = mqvpn_bind_posix_stats_t()
-        st.struct_size = UInt32(MemoryLayout<mqvpn_bind_posix_stats_t>.size)
-        mqvpn_bind_posix_path_get_stats(ctx, &st)
-        log.notice("[path] handle=\(h) \(tag, privacy: .public): rx receives=\(st.rx_receives) datagrams=\(st.rx_datagrams)")
+        let c = client
+        client = nil
+        mqvpn_mobile_reactor_client_destroy(reactor, c)
     }
 
     private func setupClient(_ server: ServerSettings, reorder: ReorderSettings, hybrid: HybridSettings,
@@ -294,9 +295,10 @@ final class MqvpnEngine: NSObject {
         var cbs = mqvpn_client_callbacks_t()
         cbs.abi_version = UInt32(MQVPN_CALLBACKS_ABI_VERSION)
         cbs.struct_size = UInt32(MemoryLayout<mqvpn_client_callbacks_t>.size)
+        // Per packet, on the tick thread: straight to the utun, no copy.
         cbs.tun_output = { pkt, len, ctx in
             let engine = Unmanaged<MqvpnEngine>.fromOpaque(ctx!).takeUnretainedValue()
-            engine.tunOut.append(Data(bytes: pkt!, count: len))
+            mqvpn_mobile_reactor_tun_write(engine.reactor, pkt, len)
         }
         cbs.tunnel_config_ready = { info, ctx in
             let engine = Unmanaged<MqvpnEngine>.fromOpaque(ctx!).takeUnretainedValue()
@@ -324,7 +326,6 @@ final class MqvpnEngine: NSObject {
         // address set before connect — so connection start is deferred until
         // the first path is registered (connectIfNeeded, same ordering as
         // the Android runtime: addPath -> setServerAddr -> connect).
-        scheduleTick(afterMs: 0)
     }
 
     /// v6 and server-scheduler fields were appended later: read them only when
@@ -383,133 +384,49 @@ final class MqvpnEngine: NSObject {
         if rc != 0 { fail("set_server_addr rc=\(rc)"); return }
         if mqvpn_client_connect(c) != 0 { fail("connect failed"); return }
         connected = true
-        scheduleTick(afterMs: 0)
     }
 
-    /// Called by the provider after NE tunnel settings are applied (hop to
-    /// tick thread first). The core gates TUN delivery on tun_active and
-    /// this call also drives TUNNEL_READY -> ESTABLISHED; the fd argument
-    /// is unused by the core (platform owns all I/O), so pass -1.
+    /// Called by the provider after NE tunnel settings are applied (tick
+    /// thread). Makes the utun descriptor the client's TUN, which also drives
+    /// TUNNEL_READY -> ESTABLISHED. A refusal is reported from a new task, so
+    /// the action batch that called this finishes first.
     func tunActive() {
         guard let c = client else { return }
-        mqvpn_client_set_tun_active(c, 1, -1)
-    }
-
-    /// get_interest-driven tick loop, mirroring the Android JNI driver.
-    private func scheduleTick(afterMs: Int32) {
-        let delay = max(0, Int(afterMs))
-        tickTimer?.invalidate()
-        let t = Timer(timeInterval: Double(delay) / 1000.0, repeats: false) { [weak self] _ in
-            guard let self, let c = self.client else { return }
-            mqvpn_client_tick(c)
-            var interest = mqvpn_interest_t()
-            interest.struct_size = UInt32(MemoryLayout<mqvpn_interest_t>.size)
-            mqvpn_client_get_interest(c, &interest)
-            self.scheduleTick(afterMs: interest.next_timer_ms)
-            // backpressure over: the held batch goes in, then the next read
-            if interest.tun_readable != 0 && self.tunBacklog.waiting {
-                self.tunBacklog.resume { Self.sendTun(c, $0) }
-                self.scheduleTick(afterMs: 0)
-            }
-            self.flushTunOutput()
-        }
-        runLoop.add(t, forMode: .default)
-        tickTimer = t
+        let rc = mqvpn_mobile_reactor_set_tun(reactor, c, tunFd)
+        guard rc != Int32(MQVPN_OK.rawValue) else { return }
+        log.error("[engine] set_tun rc=\(rc)")
+        perform { [weak self] in self?.onStartFailed?(rc) }
     }
 
     // All methods below assume the caller already hopped to the tick thread.
-    /// Hands the pass's downlink packets to the provider in one call. After
-    /// detach (onTunOutput nil) they are dropped, as a late packet always was.
-    private func flushTunOutput() {
-        guard !tunOut.isEmpty else { return }
-        let batch = tunOut
-        tunOut = []
-        onTunOutput?(batch)
-    }
-    /// Feeds one readPackets batch and calls `rearm` once it is in: after a
-    /// packet refused with MQVPN_ERR_AGAIN, only when the tick sees
-    /// tun_readable again (TunBacklog). Never once the client is gone.
-    func feedTunPackets(_ packets: [Data], rearm: @escaping () -> Void) {
-        guard let c = client else { return }
-        tunBacklog.feed(packets, send: { Self.sendTun(c, $0) }, then: rearm)
-        scheduleTick(afterMs: 0)   // input may arm new engine work; tick soon
-    }
-
-    /// False = MQVPN_ERR_AGAIN (backpressure); any other result goes on.
-    private static func sendTun(_ c: OpaquePointer, _ p: Data) -> Bool {
-        let rc = p.withUnsafeBytes { buf in
-            mqvpn_client_on_tun_packet(c, buf.baseAddress?.assumingMemoryBound(to: UInt8.self), p.count)
-        }
-        return rc != Int32(MQVPN_ERR_AGAIN.rawValue)
-    }
-    /// Registers a path: wraps the (borrowed) fd in the bundled POSIX bind
-    /// and hands ops + ctx to the library. Returns the handle and the
-    /// synchronous activation outcome — a valid handle with a failed outcome
-    /// is what the failover-flap gate observes; the path is kept either way
-    /// (the ctx is library-owned from here). On a refused registration the
-    /// ctx is freed here and the caller still owns the fd.
-    func addPath(_ fd: Int32, desc: inout mqvpn_path_desc_t)
+    /// Registers a path on its (borrowed) fd: the reactor wraps it in the
+    /// bundled POSIX bind, watches it and hands it to the library. Returns
+    /// the handle and the synchronous activation outcome — a valid handle
+    /// with a failed outcome is what the failover-flap gate observes; the
+    /// path is kept either way. On a refused registration (handle < 0) the
+    /// caller still owns the fd.
+    func addPath(fd: Int32, iface: String, flags: UInt32)
         -> (handle: mqvpn_path_handle_t, outcome: mqvpn_add_path_outcome_t) {
         var outcome = MQVPN_ADD_PATH_OK
         guard let c = client else { return (-1, outcome) }  // post-shutdown hop
-        var opts = mqvpn_bind_posix_opts_t()
-        opts.struct_size = UInt32(MemoryLayout<mqvpn_bind_posix_opts_t>.size)
-        // 7 MiB request, as the core used to make (same as the macOS
-        // platform); ENOBUFS keeps PathBinder's pre-set
-        opts.socket_buf_bytes = 0
-        // The core's config is the one source, as in the Android reactor.
-        opts.dont_fragment = mqvpn_client_pmtud_enabled(c)
-        withUnsafeMutableBytes(of: &opts.tag) { dst in
-            withUnsafeBytes(of: &desc.iface) { src in dst.copyBytes(from: src.prefix(dst.count - 1)) }
+        let h = iface.withCString {
+            mqvpn_mobile_reactor_add_path(reactor, c, fd, $0, 0, 0, flags, &outcome)
         }
-        var ctx: UnsafeMutableRawPointer?
-        let brc = mqvpn_bind_posix_path_new(fd, &opts, &ctx)
-        guard brc == 0, let bctx = ctx else {
-            log.error("[path] bind_posix_path_new rc=\(brc)")
-            return (-1, outcome)
-        }
-        let h = mqvpn_client_add_path(c, &desc, mqvpn_bind_posix_path_ops(), bctx, &outcome)
-        if h < 0 {
-            mqvpn_bind_posix_path_free(bctx)   // add failed: still ours
-            return (h, outcome)
-        }
-        bindCtx[h] = bctx
         return (h, outcome)
     }
     func removePath(_ handle: mqvpn_path_handle_t) {
         guard let c = client else { return }
-        mqvpn_client_remove_path(c, handle)
+        mqvpn_mobile_reactor_remove_path(reactor, c, handle)
     }
-    /// Reads the path's socket until it would block, delivering into the
-    /// library (tick thread). A hard error is ignored: NWPathMonitor and
-    /// reconcile own drop detection.
-    func drain(_ handle: mqvpn_path_handle_t) {
-        guard let c = client, let ctx = bindCtx[handle], !poisoned.contains(handle) else { return }
-        _ = mqvpn_bind_posix_path_drain(ctx, c, handle, 64)
-        scheduleTick(afterMs: 0)   // input may arm new engine work; tick soon
-    }
-    /// The platform closed the path's socket: report it. OK → the library
-    /// finalised the ctx, forget it. INVALID_STATE (no remove preceded) → it
-    /// stays library-owned until destroy. INVALID_ARG → the library does not
-    /// know a handle we hold: ledger corruption; the entry is poisoned and
-    /// the provider is asked to stop the tunnel.
+    /// The platform closed the path's socket: report it (the reactor logs
+    /// its counters and any refusal). POISONED: the library does not know a
+    /// handle we hold, ledger corruption; the provider is asked to stop the
+    /// tunnel.
     func pathReleased(_ handle: mqvpn_path_handle_t) {
-        guard let c = client, let ctx = bindCtx[handle], !poisoned.contains(handle) else { return }
-        logRxStats(handle, ctx, tag: "released")   // read BEFORE the call: the library finalises the ctx inside
-        let rc = mqvpn_client_on_platform_path_released(c, handle)
-        switch rc {
-        case 0:
-            bindCtx.removeValue(forKey: handle)
-        case Int32(MQVPN_ERR_INVALID_ARG.rawValue):
-            log.error("[path] handle=\(handle) unknown to the library: poisoned, stopping the tunnel")
+        guard let c = client else { return }
+        if mqvpn_mobile_reactor_path_released(reactor, c, handle) == MQVPN_REACTOR_POISONED {
             assertionFailure("path ledger corruption")
-            poisoned.insert(handle)
             onLedgerCorruption?()
-        default:
-            // Unreachable: PathBinder removes before it cancels, so the slot
-            // is CLOSED_DROPPED here. Were it reached, the ctx would stay
-            // library-owned on an already-closed fd until destroy.
-            log.warning("[path] handle=\(handle) path_released rc=\(rc); transport stays library-owned")
         }
     }
     /// Injected by PacketTunnelProvider: ends the session on ledger corruption.

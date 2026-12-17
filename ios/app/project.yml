@@ -74,7 +74,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: org.mqvpn.app.PacketTunnel
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_OBJC_BRIDGING_HEADER: PacketTunnel/BridgingHeader.h
-        OTHER_LDFLAGS: "-lmqvpn -llwip_core -lxquic-static -lssl -lcrypto -lc++"
+        OTHER_LDFLAGS: "-lmqvpn_mobile_reactor -lmqvpn -llwip_core -lxquic-static -lssl -lcrypto -lc++"
     entitlements:
       path: PacketTunnel.entitlements
       properties:

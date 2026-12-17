@@ -11,7 +11,7 @@ The library does not embed a platform event loop or device management, and it ow
 |  Platform Layer (owns I/O and the UDP sockets)                   |
 | +----------+ +----------+ +----------+ +----------+ +----------+ |
 | |Linux CLI | |macOS CLI | | Android  | | iOS (NE) | | Windows  | |
-| |(libevent)| |(libevent)| | (poll)   | |(RunLoop) | |(libevent)| |
+| |(libevent)| |(libevent)| | (poll)   | | (kqueue) | |(libevent)| |
 | +----+-----+ +----+-----+ +----+-----+ +----+-----+ +----+-----+ |
 |      | tick()     | tick()     | tick()     | tick()     | tick()|
 +------+------------+------------+------------+------------+-------+
@@ -30,11 +30,11 @@ The library does not embed a platform event loop or device management, and it ow
 +------------------------------------------------------------------+
 ```
 
-On Apple platforms the two entry points differ: the macOS CLI uses the Darwin platform layer (`src/platform/darwin/`, libevent event loop + `utun` device), while the iOS Network Extension wraps the sans-I/O core directly in Swift — a dedicated tick thread driven by a RunLoop timer, with packets exchanged through `NEPacketTunnelFlow` (no libevent, no `utun` handling of its own).
+On Apple platforms the two entry points differ: the macOS CLI uses the Darwin platform layer (`src/platform/darwin/`, libevent event loop + `utun` device), while the iOS Network Extension wraps the sans-I/O core in Swift: a dedicated tick thread runs the same reactor as Android, waiting with `kqueue`, and reads and writes the `utun` device directly (no libevent, no `NEPacketTunnelFlow`).
 
 ### Why Sans-I/O?
 
-- **Portability** — Each platform provides its own event loop (libevent on Linux, macOS and Windows, a `poll()` reactor on a dedicated engine thread on Android, a dedicated RunLoop thread in the iOS Network Extension). The platform chooses the event loop, but all library calls must run on one thread (the tick thread).
+- **Portability** — Each platform provides its own event loop (libevent on Linux, macOS and Windows, one shared reactor on a dedicated engine thread on Android and in the iOS Network Extension, waiting with `poll()` on Android and `kqueue` on iOS). The platform chooses the event loop, but all library calls must run on one thread (the tick thread).
 - **Testability** — The `tick()` function drives state transitions synchronously, making unit tests deterministic with no timing issues.
 - **Power efficiency** — The platform controls when to wake the CPU. The library reports idle state via `interest.is_idle`.
 - **Dependency separation** — The library itself does not own an event loop implementation; the platform layer owns libevent and OS-specific dependencies (including pthreads on Linux).

@@ -13,8 +13,9 @@ check it again.
 ## §1 Sans-I/O library and `tick()` (2026-09)
 
 libmqvpn does not have its own event loop or threads. The platform layer runs
-the reactor: libevent on Linux, macOS and Windows, a `poll()` reactor on the
-engine thread on Android, and a RunLoop thread in the iOS Network Extension.
+the reactor: libevent on Linux, macOS and Windows, and the mobile reactor on
+a dedicated engine thread on Android (`poll()`) and in the iOS Network
+Extension (`kqueue`).
 The platform drives the xquic engine by calling `tick()`.
 
 `connect()` only sets up the connection. Do not call
@@ -30,7 +31,7 @@ Platform layers:
 - `src/platform/linux/` (libevent, netlink)
 - `src/platform/windows/` (wintun, IP Helper)
 - `src/platform/darwin/`
-- `src/platform/mobile/` (the engine-thread reactor)
+- `src/platform/mobile/` (the engine-thread reactor shared by Android and iOS)
 - `src/platform/posix/` (shared by Linux and macOS)
 
 The shared library links shared xquic because static xquic is built without
@@ -606,3 +607,42 @@ A service has no terminal, so the client writes its own log file
 1 MiB. A rotator that renames the file cannot be used: macOS `newsyslog`
 cannot make the client reopen it, and the client would keep writing to the
 renamed file.
+
+## §20 One mobile reactor, with per-OS wait and TUN framing (2026-12)
+
+Android and the iOS Network Extension run the same reactor core,
+`src/platform/mobile/reactor.c`. The core holds the path table and its
+lifecycle steps, the drain dispatch, the TUN read loop with its
+backpressure, and the TUN write. Three things differ between the two
+systems: how the thread waits, how another thread wakes it, and how a
+packet is framed on the TUN. Each system keeps those in one file,
+`reactor_linux.c` and `reactor_darwin.c`, and the two meet the core in the
+internal header `reactor_os.h`. A per-OS file keeps no path state and never
+calls libmqvpn. A lifecycle fix is therefore made once. One test source is
+built against each file; a few cases run on one system only, where they
+test what only that system has.
+
+Android waits with `poll()` and an eventfd. `poll()` reports `POLLNVAL` for
+a descriptor that was closed behind the reactor. The reactor needs that
+report to mark the path's entry invalid and tell the platform which path
+it was.
+
+iOS waits with `kqueue`. A kqueue that lives as long as the session is told
+about a descriptor once, when the path is added; `poll()` would hand the
+kernel the whole set on every wait. A descriptor that is closed behind a
+kqueue leaves it without an event, so iOS has nothing like `POLLNVAL`. The
+extension therefore closes a path socket only after it has removed the
+path.
+
+The iOS extension reads and writes the `utun` descriptor that the system
+opened for it, and does not use `NEPacketTunnelFlow`. A packet then crosses
+no thread and is not copied into a `Data` object on its way between the
+socket and the TUN. WireGuard and Firezone read and write the descriptor
+themselves too. Apple does not document it, so each new major iOS release
+is checked on a device. The descriptor is borrowed: the reactor never
+closes it.
+
+There is no fallback to `NEPacketTunnelFlow`. A second packet path that
+never runs in normal use is not tested by use, and it would be wrong by the
+time it was needed. If the descriptor is not found, the tunnel does not
+start and reports "TUN device not found".

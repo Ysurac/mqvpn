@@ -1204,7 +1204,7 @@ JNI_FN(reactorAddPath)(JNIEnv *env, jobject thiz, jlong reactor, jlong client, j
     }
     return (jlong)mqvpn_mobile_reactor_add_path(
         (mqvpn_mobile_reactor_t *)(intptr_t)reactor, (mqvpn_client_t *)(intptr_t)client,
-        (int)fd, name, ANDROID_UDP_GSO, ANDROID_UDP_GRO, (uint32_t)flags);
+        (int)fd, name, ANDROID_UDP_GSO, ANDROID_UDP_GRO, (uint32_t)flags, NULL);
 }
 
 /* reactorRemovePath(reactor, client, pathHandle) → int. Orderly removal:

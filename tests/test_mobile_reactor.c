@@ -2,9 +2,10 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 /* tests/test_mobile_reactor.c — the mobile reactor, its core
- * (src/platform/mobile/reactor.c) and its Linux half (reactor_linux.c: poll()
- * and eventfd), over real loopback sockets, a real unconnected client and
- * the real posix bind. Linux only (eventfd). Own
+ * (src/platform/mobile/reactor.c) and one OS half, over real loopback
+ * sockets, a real unconnected client and the real posix bind. One source for
+ * both halves: on Linux it runs against reactor_linux.c (poll() and an
+ * eventfd), on macOS against reactor_darwin.c (kqueue, utun framing). Own
  * CHECK, not assert(): ctest also runs this in Release builds.
  *
  * Every drain ends in mqvpn_client_on_socket_recv(), which feeds xquic junk
@@ -13,13 +14,27 @@
  * accessor into the bind ctx. gro_policy is 0 everywhere a count matters
  * (one receive = one datagram, so the 64-unit drain budget is exact).
  *
- * The TUN cases use a SOCK_SEQPACKET pair for the TUN (one read = one packet,
- * and a closed peer reads as end of file) and three link-time wrappers
- * (-Wl,--wrap in CMakeLists.txt) for what an unconnected client cannot
- * produce: backpressure, and a callback fired from inside a path drain. Each
+ * The TUN cases use a socket pair for the TUN, one read = one packet: on
+ * Linux SOCK_SEQPACKET (a closed peer reads as end of file), on kqueue an
+ * AF_UNIX SOCK_DGRAM pair carrying the utun's 4-byte header. Three wrappers
+ * stand in for what an unconnected client cannot produce: backpressure, and
+ * a callback fired from inside a path drain. The reactor is compiled for
+ * this test with MOBILE_REACTOR_SEAM (CMakeLists.txt), which renames its
+ * calls to the __wrap_ functions below; this file calls the real ones. Each
  * wrapper is the real function unless a case arms it. */
 
+/* kqueue backend (reactor_darwin.c): utun framing on the TUN, no POLLNVAL.
+ * TEST_REACTOR_KQUEUE builds it on Linux against libkqueue, for iteration only. */
+#if defined(__APPLE__) || defined(TEST_REACTOR_KQUEUE)
+#  define KQ 1
+#else
+#  define KQ 0
+#endif
+
 #include "reactor.h"
+#ifdef __APPLE__
+#  include "utun_fd.h"
+#endif
 
 #include "log.h"
 #include "mqvpn_bind_posix.h"
@@ -32,6 +47,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,6 +94,16 @@ sink_count(const char *needle)
     return c;
 }
 
+/* Lines that are exactly line, at level. */
+static int
+sink_exact(const char *line, mqvpn_log_level_t level)
+{
+    int c = 0;
+    for (int i = 0; i < g_sink.n; i++)
+        if (strcmp(g_sink.msg[i], line) == 0 && g_sink.level[i] == level) c++;
+    return c;
+}
+
 static void
 sink_reset(void)
 {
@@ -99,7 +125,7 @@ now_ms(void)
 static int
 udp_socket(struct sockaddr_in *addr)
 {
-    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
     CHECK(fd >= 0);
     struct sockaddr_in a;
     memset(&a, 0, sizeof(a));
@@ -182,12 +208,7 @@ path_bytes_rx(mqvpn_client_t *c, mqvpn_path_handle_t h)
     return 0;
 }
 
-/* ── link-time wrappers (TUN cases) ── */
-
-int __real_mqvpn_client_get_interest(const mqvpn_client_t *c, mqvpn_interest_t *out);
-int __real_mqvpn_client_on_tun_packet(mqvpn_client_t *c, const uint8_t *pkt, size_t len);
-int __real_mqvpn_bind_posix_path_drain(void *ctx, mqvpn_client_t *client,
-                                       mqvpn_path_handle_t handle, int budget);
+/* ── wrappers the reactor calls (TUN cases) ── */
 
 #define SEAM_FED_MAX 128
 static struct {
@@ -208,7 +229,7 @@ seam_reset(void)
 int
 __wrap_mqvpn_client_get_interest(const mqvpn_client_t *c, mqvpn_interest_t *out)
 {
-    int rc = __real_mqvpn_client_get_interest(c, out);
+    int rc = mqvpn_client_get_interest(c, out);
     if (rc == MQVPN_OK && g_seam.backpressure) out->tun_readable = 0;
     return rc;
 }
@@ -223,14 +244,14 @@ __wrap_mqvpn_client_on_tun_packet(mqvpn_client_t *c, const uint8_t *pkt, size_t 
     if (g_seam.fed == g_seam.again_at) return MQVPN_ERR_AGAIN;
     /* The unconnected client refuses the packet (no tunnel): any code but
      * ERR_AGAIN, which is what the reactor must read on through. */
-    return __real_mqvpn_client_on_tun_packet(c, pkt, len);
+    return mqvpn_client_on_tun_packet(c, pkt, len);
 }
 
 int
 __wrap_mqvpn_bind_posix_path_drain(void *ctx, mqvpn_client_t *client,
                                    mqvpn_path_handle_t handle, int budget)
 {
-    int rc = __real_mqvpn_bind_posix_path_drain(ctx, client, handle, budget);
+    int rc = mqvpn_bind_posix_path_drain(ctx, client, handle, budget);
     if (g_seam.in_drain) {
         void (*fn)(void) = g_seam.in_drain;
         g_seam.in_drain = NULL;
@@ -247,17 +268,48 @@ __wrap_mqvpn_bind_posix_path_drain(void *ctx, mqvpn_client_t *client,
 static void
 tun_pair(int tun[2])
 {
+#if KQ
+    /* macOS's AF_UNIX datagram defaults are 2 KiB per datagram and 4 KiB
+     * queued. */
+    CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, tun) == 0);
+    int buf = 1 << 20;
+    for (int i = 0; i < 2; i++) {
+        CHECK(setsockopt(tun[i], SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf)) == 0);
+        CHECK(setsockopt(tun[i], SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf)) == 0);
+    }
+#else
     CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, tun) == 0);
+#endif
 }
 
-/* One packet of len bytes whose first byte is tag. */
+#define TUN_HDR (KQ ? 4 : 0) /* the utun's address family in front of a packet */
+
+/* One packet of len bytes whose first byte is tag (kqueue: an AF_INET frame). */
 static void
 tun_send(int dev, uint8_t tag, size_t len)
 {
-    uint8_t buf[256];
-    CHECK(len <= sizeof(buf));
-    memset(buf, tag, len);
-    CHECK(write(dev, buf, len) == (ssize_t)len);
+    uint8_t buf[4 + 256];
+    CHECK(len <= 256);
+#if KQ
+    uint32_t af = htonl(AF_INET);
+    memcpy(buf, &af, sizeof(af));
+#endif
+    memset(buf + TUN_HDR, tag, len);
+    CHECK(write(dev, buf, TUN_HDR + len) == (ssize_t)(TUN_HDR + len));
+}
+
+/* One packet off the device side without blocking, header removed: its
+ * length, or -1 with errno (EAGAIN: none). */
+static ssize_t
+tun_recv(int dev, uint8_t *buf, size_t cap)
+{
+    uint8_t frame[4 + 256];
+    CHECK(cap <= 256);
+    ssize_t n = recv(dev, frame, TUN_HDR + cap, MSG_DONTWAIT);
+    if (n < 0) return n;
+    CHECK(n >= TUN_HDR);
+    memcpy(buf, frame + TUN_HDR, (size_t)n - TUN_HDR);
+    return n - TUN_HDR;
 }
 
 /* Packets queued on fd, read off it. */
@@ -277,7 +329,7 @@ static int
 real_tun_readable(mqvpn_client_t *c)
 {
     mqvpn_interest_t in;
-    CHECK(__real_mqvpn_client_get_interest(c, &in) == MQVPN_OK);
+    CHECK(mqvpn_client_get_interest(c, &in) == MQVPN_OK);
     return in.tun_readable;
 }
 
@@ -372,11 +424,12 @@ test_rx_delivery_and_budget(void)
     int fd = udp_socket(&addr);
     int peer = udp_socket(NULL);
 
-    mqvpn_path_handle_t h = mqvpn_mobile_reactor_add_path(r, c, fd, "test0", 1, 0, 0);
+    mqvpn_path_handle_t h =
+        mqvpn_mobile_reactor_add_path(r, c, fd, "test0", 1, 0, 0, NULL);
     CHECK(h >= 0);
     CHECK(mqvpn_mobile_reactor_entry_state(r, h) == MQVPN_REACTOR_ENTRY_ATTACHED);
     /* The bind's construction line reaches the sink (global logger). */
-    CHECK(sink_count("bind-posix: socket buffers on test0") == 1);
+    CHECK(sink_count("bind-posix: socket buffers on test0: SO_SNDBUF=") == 1);
     /* Attached entry: a NULL client is a contract violation. */
     CHECK(mqvpn_mobile_reactor_wait(r, NULL, 0) == -1);
 
@@ -405,7 +458,8 @@ test_rx_delivery_and_budget(void)
      * advances both; the second pass finishes A. */
     struct sockaddr_in addr_b;
     int fd_b = udp_socket(&addr_b);
-    mqvpn_path_handle_t hb = mqvpn_mobile_reactor_add_path(r, c, fd_b, "test1", 1, 0, 0);
+    mqvpn_path_handle_t hb =
+        mqvpn_mobile_reactor_add_path(r, c, fd_b, "test1", 1, 0, 0, NULL);
     CHECK(hb >= 0 && hb != h);
     send_n(peer, &addr, 65);
     send_n(peer, &addr_b, 1);
@@ -461,12 +515,12 @@ test_add_failure_ownership(void)
     mqvpn_path_handle_t hs[MQVPN_MAX_PATHS];
     for (int i = 0; i < MQVPN_MAX_PATHS; i++) {
         fds[i] = udp_socket(NULL);
-        hs[i] = mqvpn_mobile_reactor_add_path(r1, c, fds[i], "full", 0, 0, 0);
+        hs[i] = mqvpn_mobile_reactor_add_path(r1, c, fds[i], "full", 0, 0, 0, NULL);
         CHECK(hs[i] >= 0);
     }
     /* Reactor table full: -1, nothing built, fd untouched. */
     int extra = udp_socket(NULL);
-    CHECK(mqvpn_mobile_reactor_add_path(r1, c, extra, "extra", 0, 0, 0) == -1);
+    CHECK(mqvpn_mobile_reactor_add_path(r1, c, extra, "extra", 0, 0, 0, NULL) == -1);
     CHECK(fd_is_open(extra));
     CHECK(sink_count("table full") == 1);
     CHECK(sink_count("bind-posix: socket buffers on extra") == 0); /* nothing built */
@@ -475,9 +529,10 @@ test_add_failure_ownership(void)
      * the ctx is freed here (ASan proves it), the reservation is released
      * and the fd is untouched. */
     sink_reset();
-    CHECK(mqvpn_mobile_reactor_add_path(r2, c, extra, "ninth", 0, 0, 0) == -1);
+    CHECK(mqvpn_mobile_reactor_add_path(r2, c, extra, "ninth", 0, 0, 0, NULL) == -1);
     CHECK(fd_is_open(extra));
-    CHECK(sink_count("bind-posix: socket buffers on ninth") == 1); /* ctx was built */
+    /* ctx was built */
+    CHECK(sink_count("bind-posix: socket buffers on ninth: SO_SNDBUF=") == 1);
     CHECK(sink_count("library refused the path") == 1);
     /* r2 has no live entry (the refused add released its reservation): its
      * free neither asserts nor WARNs. A zero count needs a sink with room. */
@@ -493,6 +548,38 @@ test_add_failure_ownership(void)
 }
 
 static void
+test_add_path_outcome(void)
+{
+    sink_reset();
+    mqvpn_mobile_reactor_t *r1 = mqvpn_mobile_reactor_new();
+    mqvpn_mobile_reactor_t *r2 = mqvpn_mobile_reactor_new();
+    CHECK(r1 && r2);
+    mqvpn_client_t *c = make_client();
+    int fds[MQVPN_MAX_PATHS];
+    for (int i = 0; i < MQVPN_MAX_PATHS; i++) {
+        /* A successful add writes the outcome. */
+        mqvpn_add_path_outcome_t outcome = (mqvpn_add_path_outcome_t)-1;
+        fds[i] = udp_socket(NULL);
+        CHECK(mqvpn_mobile_reactor_add_path(r1, c, fds[i], "oc", 0, 0, 0, &outcome) >= 0);
+        CHECK(outcome != (mqvpn_add_path_outcome_t)-1);
+    }
+    /* The library refuses the ninth path (its table is full): no handle, and
+     * the outcome is left alone. */
+    mqvpn_add_path_outcome_t outcome = (mqvpn_add_path_outcome_t)-1;
+    int extra = udp_socket(NULL);
+    CHECK(mqvpn_mobile_reactor_add_path(r2, c, extra, "ninth", 0, 0, 0, &outcome) == -1);
+    CHECK(sink_count("library refused the path") == 1);
+    CHECK(outcome == (mqvpn_add_path_outcome_t)-1);
+    mqvpn_mobile_reactor_free(r2);
+    CHECK(close(extra) == 0);
+    mqvpn_mobile_reactor_client_destroy(r1, c);
+    for (int i = 0; i < MQVPN_MAX_PATHS; i++)
+        CHECK(close(fds[i]) == 0);
+    mqvpn_mobile_reactor_free(r1);
+    printf("  test_add_path_outcome: OK\n");
+}
+
+static void
 test_released_state_errors(void)
 {
     sink_reset();
@@ -500,7 +587,7 @@ test_released_state_errors(void)
     CHECK(r);
     mqvpn_client_t *c = make_client();
     int fd = udp_socket(NULL);
-    mqvpn_path_handle_t h = mqvpn_mobile_reactor_add_path(r, c, fd, "st", 0, 0, 0);
+    mqvpn_path_handle_t h = mqvpn_mobile_reactor_add_path(r, c, fd, "st", 0, 0, 0, NULL);
     CHECK(h >= 0);
     /* Released on an ATTACHED entry: reactor argument error, nothing called. */
     CHECK(mqvpn_mobile_reactor_path_released(r, c, h) == MQVPN_ERR_INVALID_ARG);
@@ -509,6 +596,7 @@ test_released_state_errors(void)
     CHECK(mqvpn_mobile_reactor_remove_path(r, c, 12345) == MQVPN_ERR_INVALID_ARG);
     CHECK(mqvpn_mobile_reactor_path_released(r, c, 12345) == MQVPN_ERR_INVALID_ARG);
 
+#if !KQ
     /* Bad-fd chain WITHOUT remove_path: take_bad_fd detaches in the table
      * only, so the library slot is still PENDING and refuses the release
      * with INVALID_STATE; the entry stays DETACHED, ctx library-owned, and
@@ -521,12 +609,17 @@ test_released_state_errors(void)
     CHECK(mqvpn_mobile_reactor_path_released(r, c, h) == MQVPN_ERR_INVALID_STATE);
     CHECK(mqvpn_mobile_reactor_entry_state(r, h) == MQVPN_REACTOR_ENTRY_DETACHED);
     CHECK(sink_count("transport stays library-owned") == 1);
+#endif
     mqvpn_mobile_reactor_client_destroy(r, c);
     CHECK(mqvpn_mobile_reactor_entry_state(r, h) == -1);
+#if KQ
+    CHECK(close(fd) == 0);
+#endif
     mqvpn_mobile_reactor_free(r);
     printf("  test_released_state_errors: OK\n");
 }
 
+#if !KQ /* POLLNVAL */
 static void
 test_bad_fd_reuse(void)
 {
@@ -536,7 +629,7 @@ test_bad_fd_reuse(void)
     mqvpn_client_t *c = make_client();
     int fd = udp_socket(NULL);
     int peer = udp_socket(NULL);
-    mqvpn_path_handle_t h = mqvpn_mobile_reactor_add_path(r, c, fd, "bad", 0, 0, 0);
+    mqvpn_path_handle_t h = mqvpn_mobile_reactor_add_path(r, c, fd, "bad", 0, 0, 0, NULL);
     CHECK(h >= 0);
 
     /* 1. Closed behind the platform: the next wait sees POLLNVAL -> INVALID. */
@@ -580,6 +673,7 @@ test_bad_fd_reuse(void)
     mqvpn_mobile_reactor_free(r);
     printf("  test_bad_fd_reuse: OK\n");
 }
+#endif
 
 static void
 test_poisoned(void)
@@ -590,7 +684,8 @@ test_poisoned(void)
     mqvpn_client_t *a = make_client();
     mqvpn_client_t *b = make_client(); /* never saw the handle */
     int fd = udp_socket(NULL);
-    mqvpn_path_handle_t h = mqvpn_mobile_reactor_add_path(r, a, fd, "poison", 0, 0, 0);
+    mqvpn_path_handle_t h =
+        mqvpn_mobile_reactor_add_path(r, a, fd, "poison", 0, 0, 0, NULL);
     CHECK(h >= 0);
     CHECK(mqvpn_mobile_reactor_remove_path(r, a, h) == MQVPN_OK);
     /* Released against the wrong client: the library answers INVALID_ARG ->
@@ -625,20 +720,21 @@ test_error_branches(void)
     int fds[MQVPN_MAX_PATHS];
     for (int i = 0; i < MQVPN_MAX_PATHS - 1; i++) {
         fds[i] = udp_socket(NULL);
-        CHECK(mqvpn_mobile_reactor_add_path(r, c, fds[i], "err", 0, 0, 0) >= 0);
+        CHECK(mqvpn_mobile_reactor_add_path(r, c, fds[i], "err", 0, 0, 0, NULL) >= 0);
     }
     sink_reset();
-    CHECK(mqvpn_mobile_reactor_add_path(r, c, -1, "badfd", 0, 0, 0) == -1);
+    CHECK(mqvpn_mobile_reactor_add_path(r, c, -1, "badfd", 0, 0, 0, NULL) == -1);
     CHECK(sink_count("transport setup failed") == 1);
     CHECK(sink_count("getsockname") == 1);
     fds[MQVPN_MAX_PATHS - 1] = udp_socket(NULL);
-    CHECK(mqvpn_mobile_reactor_add_path(r, c, fds[MQVPN_MAX_PATHS - 1], "last", 0, 0,
-                                        0) >= 0);
+    CHECK(mqvpn_mobile_reactor_add_path(r, c, fds[MQVPN_MAX_PATHS - 1], "last", 0, 0, 0,
+                                        NULL) >= 0);
     mqvpn_mobile_reactor_client_destroy(r, c);
     for (int i = 0; i < MQVPN_MAX_PATHS; i++)
         CHECK(close(fds[i]) == 0);
     mqvpn_mobile_reactor_free(r);
 
+#if !KQ /* (ii) and (iii) need POLLNVAL */
     /* (ii) INVALID, then remove_path BEFORE take_bad_fd: the library is
      *      called and the entry detaches; the handle is never delivered by
      *      take_bad_fd afterwards; the release completes. */
@@ -646,7 +742,7 @@ test_error_branches(void)
     CHECK(r);
     c = make_client();
     int fd = udp_socket(NULL);
-    mqvpn_path_handle_t h = mqvpn_mobile_reactor_add_path(r, c, fd, "inv", 0, 0, 0);
+    mqvpn_path_handle_t h = mqvpn_mobile_reactor_add_path(r, c, fd, "inv", 0, 0, 0, NULL);
     CHECK(h >= 0);
     CHECK(close(fd) == 0); /* behind the reactor; nothing opened before the wait */
     CHECK(mqvpn_mobile_reactor_wait(r, c, 50) == 0);
@@ -667,7 +763,7 @@ test_error_branches(void)
     struct sockaddr_in addr;
     fd = udp_socket(&addr);
     int peer = udp_socket(NULL);
-    h = mqvpn_mobile_reactor_add_path(r, c, fd, "inv2", 0, 0, 0);
+    h = mqvpn_mobile_reactor_add_path(r, c, fd, "inv2", 0, 0, 0, NULL);
     CHECK(h >= 0);
     send_n(peer, &addr, 2);
     settle();
@@ -682,6 +778,7 @@ test_error_branches(void)
     CHECK(mqvpn_mobile_reactor_entry_state(r, h) == -1);
     CHECK(close(peer) == 0);
     mqvpn_mobile_reactor_free(r);
+#endif
     printf("  test_error_branches: OK\n");
 }
 
@@ -735,16 +832,17 @@ test_tun_read_write_and_budget(void)
     /* The other direction: tun_write puts one packet on the device side. */
     uint8_t in[256];
     mqvpn_mobile_reactor_tun_write(r, out, sizeof(out));
-    CHECK(recv(tun[1], in, sizeof(in), MSG_DONTWAIT) == (ssize_t)sizeof(out));
+    CHECK(tun_recv(tun[1], in, sizeof(in)) == (ssize_t)sizeof(out));
     CHECK(memcmp(in, out, sizeof(out)) == 0);
-    CHECK(recv(tun[1], in, sizeof(in), MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    CHECK(tun_recv(tun[1], in, sizeof(in)) == -1 && errno == EAGAIN);
 
     /* A path, the TUN and a wake ready together: one wait serves all three. */
     seam_reset();
     struct sockaddr_in addr;
     int fd = udp_socket(&addr);
     int peer = udp_socket(NULL);
-    mqvpn_path_handle_t h = mqvpn_mobile_reactor_add_path(r, c, fd, "test0", 1, 0, 0);
+    mqvpn_path_handle_t h =
+        mqvpn_mobile_reactor_add_path(r, c, fd, "test0", 1, 0, 0, NULL);
     CHECK(h >= 0);
     send_n(peer, &addr, 1);
     settle();
@@ -763,7 +861,7 @@ test_tun_read_write_and_budget(void)
     check_wait_times_out(r, NULL);
     CHECK(g_seam.fed == 0);
     mqvpn_mobile_reactor_tun_write(r, out, sizeof(out));
-    CHECK(recv(tun[1], in, sizeof(in), MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    CHECK(tun_recv(tun[1], in, sizeof(in)) == -1 && errno == EAGAIN);
 
     CHECK(close(fd) == 0);
     CHECK(close(peer) == 0);
@@ -887,7 +985,8 @@ test_tun_replace_and_lost(void)
     struct sockaddr_in addr;
     int fd = udp_socket(&addr);
     int peer = udp_socket(NULL);
-    mqvpn_path_handle_t h = mqvpn_mobile_reactor_add_path(r, c, fd, "test0", 1, 0, 0);
+    mqvpn_path_handle_t h =
+        mqvpn_mobile_reactor_add_path(r, c, fd, "test0", 1, 0, 0, NULL);
     CHECK(h >= 0);
     send_n(peer, &addr, 1);
     settle();
@@ -906,12 +1005,13 @@ test_tun_replace_and_lost(void)
     check_wait_times_out(r, c);
     CHECK(close(b[1]) == 0);
 
+    uint8_t out[60];
+    memset(out, 0x77, sizeof(out));
+#if !KQ /* the device end's close reads as end of file on SOCK_SEQPACKET only */
     /* The device side goes away. A refused write is logged once per TUN ... */
     sink_reset();
     seam_reset();
     CHECK(close(n[1]) == 0);
-    uint8_t out[60];
-    memset(out, 0x77, sizeof(out));
     mqvpn_mobile_reactor_tun_write(r, out, sizeof(out));
     mqvpn_mobile_reactor_tun_write(r, out, sizeof(out));
     CHECK(sink_count("reactor: tun: write to fd") == 1);
@@ -923,6 +1023,7 @@ test_tun_replace_and_lost(void)
     check_wait_times_out(r, c);
     CHECK(fd_is_open(n[0])); /* given up, not closed */
     CHECK(close(n[0]) == 0);
+#endif
 
     /* Nor is a given-up TUN written. Here the device side stays open (a
      * zero-length message reads as end of file), so a write would arrive. */
@@ -930,6 +1031,10 @@ test_tun_replace_and_lost(void)
     int e[2];
     tun_pair(e);
     CHECK(mqvpn_mobile_reactor_set_tun(r, c, e[0]) == MQVPN_OK);
+#if KQ
+    CHECK(close(n[0]) == 0); /* replaced by e[0]: no longer the reactor's */
+    CHECK(close(n[1]) == 0);
+#endif
     mqvpn_mobile_reactor_tun_write(r, out, sizeof(out));
     CHECK(tun_pending(e[1]) == 1);
     CHECK(write(e[1], out, 0) == 0);
@@ -940,6 +1045,7 @@ test_tun_replace_and_lost(void)
     CHECK(close(e[0]) == 0);
     CHECK(close(e[1]) == 0);
 
+#if !KQ /* test_tun_closed_behind is the kqueue form */
     /* A TUN closed behind the reactor (POLLNVAL) is given up the same way. */
     sink_reset();
     int d[2];
@@ -952,14 +1058,346 @@ test_tun_replace_and_lost(void)
     CHECK(real_tun_readable(c) == 0);
     check_wait_times_out(r, c);
     CHECK(close(d[1]) == 0);
+#endif
 
+    /* Every packet handed to a TUN counted once: the zero-length case's
+     * write, and on Linux the two refused by a TUN whose device side was
+     * gone (an error other than a full queue counts as dropped). */
+    sink_reset();
     mqvpn_mobile_reactor_client_destroy(r, c);
+    CHECK(sink_exact(KQ ? "reactor: tun: written=1 dropped=0"
+                        : "reactor: tun: written=1 dropped=2",
+                     MQVPN_LOG_INFO) == 1);
     CHECK(close(fd) == 0);
     CHECK(close(peer) == 0);
     mqvpn_mobile_reactor_free(r);
     signal(SIGPIPE, SIG_DFL);
     printf("  test_tun_replace_and_lost: OK\n");
 }
+
+static void
+test_tun_counters(void)
+{
+    enum { N = 20000, LEN = 64 };
+    sink_reset();
+    seam_reset();
+    mqvpn_mobile_reactor_t *r = mqvpn_mobile_reactor_new();
+    CHECK(r);
+    mqvpn_client_t *c = make_client();
+    int tun[2];
+    tun_pair(tun);
+    CHECK(mqvpn_mobile_reactor_set_tun(r, c, tun[0]) == MQVPN_OK);
+
+    /* The device side never reads: the queue fills, and every packet after
+     * that is dropped without a log line. */
+    uint8_t out[LEN];
+    memset(out, 0x45, sizeof(out));
+    for (int i = 0; i < N; i++)
+        mqvpn_mobile_reactor_tun_write(r, out, sizeof(out));
+    int w = tun_pending(tun[1]);
+    CHECK(w > 0);
+    CHECK(N - w > 0);
+    CHECK(sink_count("tun: write to fd") == 0);
+
+    /* Every packet counts once, as written or as dropped. */
+    char line[128];
+    snprintf(line, sizeof(line), "reactor: tun: written=%d dropped=%d", w, N - w);
+    sink_reset();
+    mqvpn_mobile_reactor_client_destroy(r, c);
+    CHECK(sink_count("reactor: tun: written=") == 1);
+    CHECK(sink_exact(line, MQVPN_LOG_INFO) == 1);
+
+    /* The TUN is forgotten: a later write reaches nothing. */
+    mqvpn_mobile_reactor_tun_write(r, out, sizeof(out));
+    CHECK(tun_pending(tun[1]) == 0);
+
+    CHECK(close(tun[0]) == 0);
+    CHECK(close(tun[1]) == 0);
+    mqvpn_mobile_reactor_free(r);
+    printf("  test_tun_counters: OK\n");
+}
+
+/* With a path in entry 0, the TUN's filter toggled off and on, a TUN frame
+ * is read and not taken for the path's event: every kqueue change rewrites
+ * a knote's udata, so the TUN's EV_ENABLE carries a NULL udata, which an
+ * identification by udata alone would read as entry 0. */
+static void
+test_tun_beside_slot0(void)
+{
+    sink_reset();
+    seam_reset();
+    mqvpn_mobile_reactor_t *r = mqvpn_mobile_reactor_new();
+    CHECK(r);
+    mqvpn_client_t *c = make_client();
+    int fd = udp_socket(NULL);
+    mqvpn_path_handle_t h =
+        mqvpn_mobile_reactor_add_path(r, c, fd, "slot0", 0, 0, 0, NULL);
+    CHECK(h >= 0);
+    int tun[2];
+    tun_pair(tun);
+    CHECK(mqvpn_mobile_reactor_set_tun(r, c, tun[0]) == MQVPN_OK);
+
+    /* Enabled (nothing queued), then a frame waits while it is disabled. */
+    check_wait_times_out(r, c);
+    tun_send(tun[1], 0x45, 20);
+    g_seam.backpressure = 1;
+    check_wait_times_out(r, c);
+    CHECK(g_seam.fed == 0);
+    /* Enabled again: the next wait feeds the frame. */
+    g_seam.backpressure = 0;
+    CHECK(mqvpn_mobile_reactor_wait(r, c, 2000) == 1);
+    CHECK(g_seam.fed == 1 && g_seam.fed_first[0] == 0x45);
+    CHECK(path_bytes_rx(c, h) == 0);
+    check_wait_times_out(r, c);
+
+    seam_reset();
+    mqvpn_mobile_reactor_client_destroy(r, c);
+    CHECK(close(fd) == 0);
+    CHECK(close(tun[0]) == 0);
+    CHECK(close(tun[1]) == 0);
+    mqvpn_mobile_reactor_free(r);
+    printf("  test_tun_beside_slot0: OK\n");
+}
+
+/* A path removed and closed, then another socket under the same number
+ * added as a new path: its datagram is drained once and counted on it. */
+static void
+test_path_fd_reuse(void)
+{
+    sink_reset();
+    mqvpn_mobile_reactor_t *r = mqvpn_mobile_reactor_new();
+    CHECK(r);
+    mqvpn_client_t *c = make_client();
+    int peer = udp_socket(NULL);
+    int a = udp_socket(NULL);
+    mqvpn_path_handle_t ha = mqvpn_mobile_reactor_add_path(r, c, a, "pa", 0, 0, 0, NULL);
+    CHECK(ha >= 0);
+    CHECK(mqvpn_mobile_reactor_remove_path(r, c, ha) == MQVPN_OK);
+    CHECK(close(a) == 0);
+    CHECK(mqvpn_mobile_reactor_path_released(r, c, ha) == MQVPN_OK);
+
+    /* The lowest-free rule usually hands the number back; dup2 forces it. */
+    struct sockaddr_in addr_b;
+    int b = udp_socket(&addr_b);
+    if (b != a) {
+        CHECK(dup2(b, a) == a);
+        CHECK(close(b) == 0);
+        b = a;
+    }
+    mqvpn_path_handle_t hb = mqvpn_mobile_reactor_add_path(r, c, b, "pb", 0, 0, 0, NULL);
+    CHECK(hb >= 0 && hb != ha);
+    send_n(peer, &addr_b, 1);
+    settle();
+    CHECK(mqvpn_mobile_reactor_wait(r, c, 2000) == 1);
+    CHECK(path_bytes_rx(c, hb) == DGRAM_LEN);
+    check_wait_times_out(r, c);
+
+    sink_reset();
+    mqvpn_mobile_reactor_client_destroy(r, c);
+    CHECK(sink_count("reactor: udp-rx: receives=1 datagrams=1") == 1);
+    CHECK(close(b) == 0);
+    CHECK(close(peer) == 0);
+    mqvpn_mobile_reactor_free(r);
+    printf("  test_path_fd_reuse: OK\n");
+}
+
+static atomic_int g_eintr_done;
+
+static void
+on_sigusr1(int sig)
+{
+    (void)sig;
+}
+
+/* Interrupts the main thread every 20 ms until its wait has returned. */
+static void *
+interrupter_thread(void *arg)
+{
+    pthread_t target = *(const pthread_t *)arg;
+    struct timespec ts = {0, 20 * 1000 * 1000};
+    for (int i = 0; i < 100 && !atomic_load(&g_eintr_done); i++) {
+        CHECK(pthread_kill(target, SIGUSR1) == 0);
+        nanosleep(&ts, NULL);
+    }
+    return NULL;
+}
+
+/* A wait interrupted by a signal returns 0, and the TUN still follows the
+ * library's backpressure afterwards: the kqueue backend no longer knows
+ * whether the interrupted kevent() applied its filter change. */
+static void
+test_wait_eintr(void)
+{
+    sink_reset();
+    seam_reset();
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sigusr1; /* no SA_RESTART */
+    sigemptyset(&sa.sa_mask);
+    CHECK(sigaction(SIGUSR1, &sa, &old) == 0);
+    mqvpn_mobile_reactor_t *r = mqvpn_mobile_reactor_new();
+    CHECK(r);
+    mqvpn_client_t *c = make_client();
+    int tun[2];
+    tun_pair(tun);
+    CHECK(mqvpn_mobile_reactor_set_tun(r, c, tun[0]) == MQVPN_OK);
+
+    /* A signal that lands before the wait only runs the handler; a later
+     * one interrupts it. */
+    atomic_store(&g_eintr_done, 0);
+    pthread_t self = pthread_self(), th;
+    CHECK(pthread_create(&th, NULL, interrupter_thread, &self) == 0);
+    int64_t t0 = now_ms();
+    int rc = mqvpn_mobile_reactor_wait(r, c, 2000);
+    int64_t el = now_ms() - t0;
+    atomic_store(&g_eintr_done, 1);
+    CHECK(pthread_join(th, NULL) == 0); /* no signal reaches a later wait */
+    CHECK(rc == 0);
+    CHECK(el < 1000);
+
+    /* Backpressure: a queued packet is not read. Then it is. */
+    tun_send(tun[1], 0x45, 20);
+    g_seam.backpressure = 1;
+    check_wait_times_out(r, c);
+    CHECK(g_seam.fed == 0);
+    g_seam.backpressure = 0;
+    CHECK(mqvpn_mobile_reactor_wait(r, c, 2000) == 1);
+    CHECK(g_seam.fed == 1 && g_seam.fed_first[0] == 0x45);
+
+    seam_reset();
+    mqvpn_mobile_reactor_client_destroy(r, c);
+    CHECK(close(tun[0]) == 0);
+    CHECK(close(tun[1]) == 0);
+    mqvpn_mobile_reactor_free(r);
+    CHECK(sigaction(SIGUSR1, &old, NULL) == 0);
+    printf("  test_wait_eintr: OK\n");
+}
+
+#if KQ
+/* The utun framing: a 4-byte address family in network byte order before
+ * every packet, in both directions. */
+static void
+test_tun_framing(void)
+{
+    sink_reset();
+    seam_reset();
+    mqvpn_mobile_reactor_t *r = mqvpn_mobile_reactor_new();
+    CHECK(r);
+    mqvpn_client_t *c = make_client();
+    int tun[2];
+    tun_pair(tun);
+    CHECK(mqvpn_mobile_reactor_set_tun(r, c, tun[0]) == MQVPN_OK);
+
+    /* [AF_INET | 20-byte packet] is fed as the 20-byte packet. */
+    tun_send(tun[1], 0x45, 20);
+    CHECK(mqvpn_mobile_reactor_wait(r, c, 2000) == 1);
+    CHECK(g_seam.fed == 1 && g_seam.fed_len[0] == 20 && g_seam.fed_first[0] == 0x45);
+
+    /* Frames of 4 and 3 bytes carry no packet: nothing is fed, and the TUN
+     * is still read. */
+    seam_reset();
+    uint32_t af = htonl(AF_INET);
+    CHECK(write(tun[1], &af, 4) == 4);
+    CHECK(write(tun[1], &af, 3) == 3);
+    CHECK(mqvpn_mobile_reactor_wait(r, c, 2000) == 0);
+    CHECK(g_seam.fed == 0);
+    CHECK(sink_count("no longer read or written") == 0);
+    tun_send(tun[1], 0x45, 21);
+    CHECK(mqvpn_mobile_reactor_wait(r, c, 2000) == 1);
+    CHECK(g_seam.fed == 1 && g_seam.fed_len[0] == 21 && g_seam.fed_first[0] == 0x45);
+
+    /* tun_write puts the family of the version nibble in front, then the
+     * packet unchanged. */
+    uint8_t v4[20], v6[40], in[64];
+    memset(v4, 0x45, sizeof(v4));
+    memset(v6, 0x60, sizeof(v6));
+    mqvpn_mobile_reactor_tun_write(r, v4, sizeof(v4));
+    mqvpn_mobile_reactor_tun_write(r, v6, sizeof(v6));
+    uint32_t got;
+    CHECK(recv(tun[1], in, sizeof(in), MSG_DONTWAIT) == 4 + (ssize_t)sizeof(v4));
+    memcpy(&got, in, 4);
+    CHECK(got == htonl(AF_INET) && memcmp(in + 4, v4, sizeof(v4)) == 0);
+    CHECK(recv(tun[1], in, sizeof(in), MSG_DONTWAIT) == 4 + (ssize_t)sizeof(v6));
+    memcpy(&got, in, 4);
+    CHECK(got == htonl(AF_INET6) && memcmp(in + 4, v6, sizeof(v6)) == 0);
+
+    seam_reset();
+    mqvpn_mobile_reactor_client_destroy(r, c);
+    CHECK(close(tun[0]) == 0);
+    CHECK(close(tun[1]) == 0);
+    mqvpn_mobile_reactor_free(r);
+    printf("  test_tun_framing: OK\n");
+}
+
+/* A TUN closed behind the reactor leaves the kqueue, so the next change of
+ * its filter fails: the TUN is given up once, and the loop does not spin on
+ * a change sent again. */
+static void
+test_tun_closed_behind(void)
+{
+    sink_reset();
+    seam_reset();
+    mqvpn_mobile_reactor_t *r = mqvpn_mobile_reactor_new();
+    CHECK(r);
+    mqvpn_client_t *c = make_client();
+    struct sockaddr_in addr;
+    int fd = udp_socket(&addr);
+    int peer = udp_socket(NULL);
+    mqvpn_path_handle_t h = mqvpn_mobile_reactor_add_path(r, c, fd, "cb", 0, 0, 0, NULL);
+    CHECK(h >= 0);
+    int tun[2];
+    tun_pair(tun);
+    CHECK(mqvpn_mobile_reactor_set_tun(r, c, tun[0]) == MQVPN_OK);
+    check_wait_times_out(r, c); /* the filter is enabled */
+
+    CHECK(close(tun[0]) == 0);
+    g_seam.backpressure = 1; /* the next wait disables the filter */
+    sink_reset();
+    CHECK(mqvpn_mobile_reactor_wait(r, c, 50) == 0);
+    CHECK(sink_count("no longer read or written") == 1);
+    g_seam.backpressure = 0;
+    CHECK(real_tun_readable(c) == 0);
+    for (int i = 0; i < 3; i++) {
+        int64_t t0 = now_ms();
+        CHECK(mqvpn_mobile_reactor_wait(r, c, 50) == 0);
+        CHECK(now_ms() - t0 >= 40);
+    }
+    CHECK(sink_count("no longer read or written") == 1);
+
+    /* The paths are still served. */
+    send_n(peer, &addr, 1);
+    settle();
+    CHECK(mqvpn_mobile_reactor_wait(r, c, 2000) == 1);
+    CHECK(path_bytes_rx(c, h) == DGRAM_LEN);
+
+    mqvpn_mobile_reactor_client_destroy(r, c);
+    CHECK(close(fd) == 0);
+    CHECK(close(peer) == 0);
+    CHECK(close(tun[1]) == 0);
+    mqvpn_mobile_reactor_free(r);
+    printf("  test_tun_closed_behind: OK\n");
+}
+#endif /* KQ */
+
+#ifdef __APPLE__
+/* No utun among this process's descriptors (finding one needs a Network
+ * Extension): -1 with ENOENT, nothing logged. */
+static void
+test_utun_fd_absent(void)
+{
+    int u = udp_socket(NULL);
+    int p[2];
+    CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, p) == 0);
+    sink_reset();
+    errno = 0;
+    CHECK(mqvpn_mobile_utun_fd() == -1 && errno == ENOENT);
+    CHECK(g_sink.n == 0);
+    CHECK(close(u) == 0);
+    CHECK(close(p[0]) == 0);
+    CHECK(close(p[1]) == 0);
+    printf("  test_utun_fd_absent: OK\n");
+}
+#endif
 
 int
 main(void)
@@ -969,13 +1407,27 @@ main(void)
     test_wake();
     test_rx_delivery_and_budget();
     test_add_failure_ownership();
+    test_add_path_outcome();
     test_released_state_errors();
+#if !KQ
     test_bad_fd_reuse();
+#endif
     test_poisoned();
     test_error_branches();
     test_tun_read_write_and_budget();
     test_tun_backpressure();
     test_tun_replace_and_lost();
+    test_tun_counters();
+    test_tun_beside_slot0();
+    test_path_fd_reuse();
+    test_wait_eintr();
+#if KQ
+    test_tun_framing();
+    test_tun_closed_behind();
+#endif
+#ifdef __APPLE__
+    test_utun_fd_absent();
+#endif
     mqvpn_log_set_sink(NULL, NULL); /* stderr again */
     printf("test_mobile_reactor: all OK\n");
     return 0;

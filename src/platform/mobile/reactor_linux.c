@@ -65,6 +65,40 @@ reactor_os_consume_wake(mqvpn_mobile_reactor_t *r)
 }
 
 int
+reactor_os_watch_path(mqvpn_mobile_reactor_t *r, int slot, int fd)
+{
+    /* Nothing to register: poll() takes the ATTACHED entries on every wait. */
+    (void)r;
+    (void)slot;
+    (void)fd;
+    return 0;
+}
+
+void
+reactor_os_unwatch_path(mqvpn_mobile_reactor_t *r, int fd)
+{
+    /* Nothing registered: poll() takes only the ATTACHED entries. */
+    (void)r;
+    (void)fd;
+}
+
+int
+reactor_os_watch_tun(mqvpn_mobile_reactor_t *r, int fd)
+{
+    /* Nothing to register: poll() takes r->tun_fd on every wait. */
+    (void)r;
+    (void)fd;
+    return 0;
+}
+
+void
+reactor_os_unwatch_tun(mqvpn_mobile_reactor_t *r)
+{
+    /* Nothing registered: poll() stops taking the TUN once tun_fd is -1. */
+    (void)r;
+}
+
+int
 reactor_os_wait(mqvpn_mobile_reactor_t *r, int tun_wanted, int timeout_ms,
                 reactor_ready_t *ready)
 {

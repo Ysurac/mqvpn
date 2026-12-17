@@ -6,6 +6,8 @@
 #include <libmqvpn.h>
 #include <mqvpn_bind_posix.h>
 #include "mqvpn_clock_shim.h"
+#include "platform/mobile/reactor.h"
+#include "platform/mobile/utun_fd.h"
 
 // Global library log sink (src/log.h, an internal symbol of the static
 // archive — like mqvpn_client_get_reorder_stats below): routes every global

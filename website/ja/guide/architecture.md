@@ -11,7 +11,7 @@ mqvpn は **[sans-I/O](https://sans-io.readthedocs.io/) C ライブラリ**（`l
 |  Platform Layer (owns I/O and the UDP sockets)                   |
 | +----------+ +----------+ +----------+ +----------+ +----------+ |
 | |Linux CLI | |macOS CLI | | Android  | | iOS (NE) | | Windows  | |
-| |(libevent)| |(libevent)| | (poll)   | |(RunLoop) | |(libevent)| |
+| |(libevent)| |(libevent)| | (poll)   | | (kqueue) | |(libevent)| |
 | +----+-----+ +----+-----+ +----+-----+ +----+-----+ +----+-----+ |
 |      | tick()     | tick()     | tick()     | tick()     | tick()|
 +------+------------+------------+------------+------------+-------+
@@ -30,11 +30,11 @@ mqvpn は **[sans-I/O](https://sans-io.readthedocs.io/) C ライブラリ**（`l
 +------------------------------------------------------------------+
 ```
 
-Apple プラットフォームでは 2 つのエントリポイントが異なる構成を取ります。macOS CLI は Darwin プラットフォーム層（`src/platform/darwin/`、libevent イベントループ + `utun` デバイス）を使います。一方、iOS Network Extension は sans-I/O コアを Swift で直接ラップします。RunLoop タイマーで駆動する専用の tick スレッドを使い、パケットは `NEPacketTunnelFlow` 経由でやり取りします（libevent も独自の `utun` 操作も使いません）。
+Apple プラットフォームでは 2 つのエントリポイントが異なる構成を取ります。macOS CLI は Darwin プラットフォーム層（`src/platform/darwin/`、libevent イベントループ + `utun` デバイス）を使います。一方、iOS Network Extension は sans-I/O コアを Swift でラップします。専用の tick スレッドで Android と共通のリアクターを動かし、`kqueue` で待ち受けて `utun` デバイスを直接読み書きします（libevent も `NEPacketTunnelFlow` も使いません）。
 
 ### Sans-I/Oである理由
 
-- **移植性**: 各プラットフォームが独自のイベントループ（Linux / macOS / Windows では libevent、Android では専用エンジンスレッド上の `poll()` リアクター、iOS では Network Extension 内の専用 RunLoop スレッド）を提供します。イベントループはプラットフォーム側で選べますが、ライブラリの呼び出しはすべて同じスレッド（tick スレッド）で行う必要があります。
+- **移植性**: 各プラットフォームが独自のイベントループ（Linux / macOS / Windows では libevent、Android と iOS Network Extension では専用エンジンスレッド上の共通リアクター。待ち受けは Android が `poll()`、iOS が `kqueue`）を提供します。イベントループはプラットフォーム側で選べますが、ライブラリの呼び出しはすべて同じスレッド（tick スレッド）で行う必要があります。
 - **テスト容易性**: `tick()` 関数が状態遷移を同期的に駆動するため、ユニットテストがタイミング問題なく決定的に実行できます。
 - **省電力**: プラットフォームが CPU のウェイクアップタイミングを制御します。ライブラリは `interest.is_idle` でアイドル状態を報告します。
 - **依存の分離**: ライブラリ自体はイベントループ実装を持たず、プラットフォーム層が libevent や OS 依存ライブラリ（Linux では pthread など）を扱います。

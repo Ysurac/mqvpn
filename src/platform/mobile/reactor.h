@@ -5,15 +5,16 @@
  *
  * One reactor core (reactor.c) for the mobile platforms; each OS supplies
  * reactor_<os>.c behind the internal reactor_os.h (Android:
- * reactor_linux.c, poll() and an eventfd).
+ * reactor_linux.c, poll() and an eventfd; iOS: reactor_darwin.c, a kqueue
+ * with an EVFILT_USER wake and the utun's framing).
  *
  * Platform code, not library code: compiled into libmqvpn_jni.so by the JNI
- * CMake and into tests/test_mobile_reactor on Linux hosts, never into
- * libmqvpn (the library keeps no event loop). One wake object (Linux: an
- * eventfd), a fixed table of MQVPN_MAX_PATHS entries {fd, handle, bind ctx,
- * state} and one TUN fd. The lifecycle composites (add / remove / released /
- * destroy / set_tun) live here so the host test covers the real code; the
- * JNI layer only marshals.
+ * CMake and into tests/test_mobile_reactor on Linux and macOS hosts, never
+ * into libmqvpn (the library keeps no event loop). One wake object (Linux:
+ * an eventfd; Darwin: the kqueue's EVFILT_USER), a fixed table of
+ * MQVPN_MAX_PATHS entries {fd, handle, bind ctx, state} and one TUN fd. The
+ * lifecycle composites (add / remove / released / destroy / set_tun) live
+ * here so the host test covers the real code; the JNI layer only marshals.
  *
  * Threads: every call is tick-thread only, except mqvpn_mobile_reactor_wake()
  * (any thread). _new() may run before the poller thread exists; _free() runs
@@ -46,13 +47,13 @@ typedef enum {
     MQVPN_REACTOR_ENTRY_FREE = 0,
     MQVPN_REACTOR_ENTRY_ATTACHED, /* polled; ctx library-owned */
     MQVPN_REACTOR_ENTRY_DETACHED, /* not polled; ctx still library-owned */
-    MQVPN_REACTOR_ENTRY_INVALID,  /* POLLNVAL seen; waiting for take_bad_fd */
+    MQVPN_REACTOR_ENTRY_INVALID,  /* POLLNVAL seen (Linux); waiting for take_bad_fd */
     MQVPN_REACTOR_ENTRY_POISONED, /* ledger corruption; cleared only by destroy */
 } mqvpn_mobile_reactor_entry_state_t;
 
-/* NULL on eventfd or allocation failure. */
+/* NULL on a failed eventfd or kqueue, or a failed allocation. */
 mqvpn_mobile_reactor_t *mqvpn_mobile_reactor_new(void);
-/* Closes the eventfd. Never touches a ctx: a non-empty table is a bug in the
+/* Closes the wake object. Never touches a ctx: a non-empty table is a bug in the
  * caller's shutdown order (asserted in Debug, leaked with a WARN in Release —
  * only client_destroy may finalise a ctx). */
 void mqvpn_mobile_reactor_free(mqvpn_mobile_reactor_t *r);
@@ -61,14 +62,16 @@ void mqvpn_mobile_reactor_free(mqvpn_mobile_reactor_t *r);
  * Returns 0, or -1 on any other error (logged once). */
 int mqvpn_mobile_reactor_wake(mqvpn_mobile_reactor_t *r);
 
-/* poll() over the ATTACHED fds plus the eventfd, in one pass: every path
- * whose revents has POLLIN | POLLERR | POLLHUP is drained with
+/* One wait over the ATTACHED fds plus the wake (Linux: poll() with the
+ * eventfd; Darwin: kevent() on the kqueue), in one pass: every path that is
+ * readable or has a pending error is drained with
  * mqvpn_bind_posix_path_drain(…, 64) (a hard error is ignored — the platform's
- * network monitor owns drop detection); the eventfd is read once (its counter
- * resets, so every pending wake is consumed); a POLLNVAL entry becomes INVALID
- * (out of the poll set, WARN, ctx untouched).
- * The TUN is in the poll set only while mqvpn_client_get_interest() reports
- * tun_readable, asked before every poll(): the library alone decides when
+ * network monitor owns drop detection); every pending wake is consumed at
+ * once; on Linux a POLLNVAL entry becomes INVALID (out of the poll set, WARN,
+ * ctx untouched). Darwin has no POLLNVAL: a descriptor closed behind the
+ * platform leaves the kqueue silently, and no entry becomes INVALID.
+ * The TUN is watched only while mqvpn_client_get_interest() reports
+ * tun_readable, asked before every wait: the library alone decides when
  * the TUN may be read (libmqvpn.h, mqvpn_client_on_tun_packet), so no pause
  * state lives here. When readable, up to 64 packets go to
  * mqvpn_client_on_tun_packet(); MQVPN_ERR_AGAIN ends the pass (the library
@@ -76,43 +79,53 @@ int mqvpn_mobile_reactor_wake(mqvpn_mobile_reactor_t *r);
  * the library refuses every packet, and the TUN is still emptied). The
  * caller ticks next, which sends what was accepted. A TUN that reports end
  * of file or a read error other than EAGAIN / EINTR (its interface was
- * deleted, or the fd was closed behind the platform) is given up: WARN, out
- * of the poll set, mqvpn_client_set_tun_active(client, 0), and tun_write()
- * becomes a no-op until the next set_tun().
- * The eventfd never has priority over RX: returning early on a pending wake
+ * deleted, or the fd was closed behind the platform; on Darwin also a TUN
+ * whose filter can no longer be changed) is given up: WARN, no longer
+ * watched, mqvpn_client_set_tun_active(client, 0), and tun_write() becomes a
+ * no-op until the next set_tun().
+ * The wake never has priority over RX: returning early on a pending wake
  * would starve receive under sustained enqueue.
  * Returns the number of drains performed (>= 0; a TUN pass that read a packet
- * counts as one); EINTR returns 0; any other poll() error returns -1 (logged
+ * counts as one); EINTR returns 0; any other wait error returns -1 (logged
  * once). client == NULL is accepted only while no entry is ATTACHED,
- * otherwise -1 without polling. */
+ * otherwise -1 without waiting.
+ * Re-entrancy: of the reactor's calls, only set_tun() may run from a library
+ * callback fired inside a drain (tunnel_config_ready on a reconnect); add,
+ * remove, path_released and client_destroy may not (Debug asserts that a
+ * reported entry is still ATTACHED). */
 int mqvpn_mobile_reactor_wait(mqvpn_mobile_reactor_t *r, mqvpn_client_t *client,
                               int timeout_ms);
 
-/* The next INVALID entry's handle, or -1. Consumes it: INVALID -> DETACHED,
- * so a handle is delivered once. The platform then runs remove_path ->
- * (drops the fd from its ledger WITHOUT closing it) -> path_released.
- * Limitation, on purpose: POLLNVAL is reported only for a closed number; an
- * fd closed behind the platform AND reused before the next poll() is
- * indistinguishable from the path and is drained as if it were the path. No
- * production caller closes an fd the reactor still polls. */
+/* The next INVALID entry's handle, or -1 (always -1 on Darwin, where no
+ * entry becomes INVALID). Consumes it: INVALID -> DETACHED, so a handle is
+ * delivered once. The platform then runs remove_path -> (drops the fd from
+ * its ledger WITHOUT closing it) -> path_released. Limitation, on purpose:
+ * POLLNVAL is reported only for a closed number; an fd closed behind the
+ * platform AND reused before the next poll() is indistinguishable from the
+ * path and is drained as if it were the path. No production caller closes
+ * an fd the reactor still polls. */
 mqvpn_path_handle_t mqvpn_mobile_reactor_take_bad_fd(mqvpn_mobile_reactor_t *r);
 
 /* Pick a FREE entry, which stays unmarked (still FREE) until the library
  * returns, then build a posix bind ctx on the BORROWED fd (udp_gso =
- * gso_policy, udp_gro = gro_policy, 7 MiB buffer request, tag = iface) and
- * register it with mqvpn_client_add_path(). Returns the library handle
- * (>= 0; the entry is ATTACHED whatever the activation outcome was — the
- * ctx is library-owned and the path is kept), or -1: table full (nothing
- * built), bind construction failure, or the library refusing the path (the
- * ctx is freed here, the entry left FREE). The fd is never touched on
- * failure: the caller closes it. No reactor call may re-enter from a callback
- * the library fires synchronously inside add_path (a path_event, say): the
- * entry is not marked yet, so a nested add_path would pick it again and a
- * call for this handle would not find it. */
+ * gso_policy, udp_gro = gro_policy, 7 MiB buffer request, tag = iface),
+ * watch the fd, and register it with mqvpn_client_add_path(). Returns the
+ * library handle (>= 0; the entry is ATTACHED whatever the activation
+ * outcome was — the ctx is library-owned and the path is kept), or -1:
+ * table full (nothing built), bind construction failure, an fd the OS half
+ * cannot watch (WARN), or the library refusing the path (the fd unwatched,
+ * the ctx freed here, the entry left FREE). outcome may be NULL; it is
+ * written only when a handle is returned, with the library's activation
+ * outcome. The fd is never touched on failure: the caller closes it. No
+ * reactor call may re-enter from a callback the library fires synchronously
+ * inside add_path (a path_event, say): the entry is not marked yet, so a
+ * nested add_path would pick it again and a call for this handle would not
+ * find it. */
 mqvpn_path_handle_t mqvpn_mobile_reactor_add_path(mqvpn_mobile_reactor_t *r,
                                                   mqvpn_client_t *client, int fd,
                                                   const char *iface, int gso_policy,
-                                                  int gro_policy, uint32_t path_flags);
+                                                  int gro_policy, uint32_t path_flags,
+                                                  mqvpn_add_path_outcome_t *outcome);
 
 /* mqvpn_client_remove_path() for every entry that is not FREE or POISONED
  * (ATTACHED, INVALID or already DETACHED — the library call is idempotent);
@@ -143,24 +156,31 @@ int mqvpn_mobile_reactor_path_released(mqvpn_mobile_reactor_t *r, mqvpn_client_t
  * reconnect creates the next TUN while the previous one is still open, and
  * closes the previous one after this returns): fd becomes non-blocking, then
  * mqvpn_client_set_tun_active(client, 1, fd), whose code is returned.
- * MQVPN_ERR_INVALID_ARG if client is NULL or fd is negative or not open; the
- * current TUN is then kept. There is no call to take the TUN away: the
- * session keeps it until client_destroy(). */
+ * MQVPN_ERR_INVALID_ARG if client is NULL or fd is negative or not open, or
+ * if the OS half cannot watch fd; the current TUN is then kept. There is no
+ * call to take the TUN away: the session keeps it until client_destroy(). */
 int mqvpn_mobile_reactor_set_tun(mqvpn_mobile_reactor_t *r, mqvpn_client_t *client,
                                  int fd);
 
-/* The client's tun_output callback: one write() to the TUN, nothing while
- * there is none. A packet the kernel refuses is dropped; the first such
- * error on a TUN is logged (EAGAIN is not: nothing is wrong with the TUN). */
+/* The client's tun_output callback: one write to the TUN (Darwin: with the
+ * utun's 4-byte address family in front), nothing while there is none.
+ * Every packet handed to a TUN is counted once, as written or as dropped
+ * (client_destroy logs the counts). A packet the kernel refuses is dropped;
+ * the first such error on a TUN is logged (a full queue is not: nothing is
+ * wrong with the TUN). */
 void mqvpn_mobile_reactor_tun_write(mqvpn_mobile_reactor_t *r, const uint8_t *pkt,
                                     size_t len);
 
 /* Whole-client teardown (the destroy contract of libmqvpn.h — the platform
- * quiesces RX, destroys, then closes its sockets): stop polling everything,
+ * quiesces RX, destroys, then closes its sockets): stop polling the paths,
  * harvest every remaining ctx's RX counters (one log line of totals),
- * mqvpn_client_destroy() (the library finalises every still-attached ctx),
- * then clear the table without dereferencing anything and forget the TUN. A
- * NULL client only clears the table and the TUN (no harvest, no log line).
+ * mqvpn_client_destroy() (the library finalises every still-attached ctx;
+ * the TUN is still the client's, so what the destroy writes to it is
+ * written), log the TUN counters (reactor: tun: written=W dropped=D, which
+ * include those packets), then stop watching the TUN, clear the table
+ * without dereferencing anything, forget the TUN and zero the counters. A
+ * NULL client only stops polling and clears the table, the TUN and the
+ * counters (no harvest, no log line).
  * Afterwards the table is empty and wait(r, NULL, …) is legal again. */
 void mqvpn_mobile_reactor_client_destroy(mqvpn_mobile_reactor_t *r,
                                          mqvpn_client_t *client);
