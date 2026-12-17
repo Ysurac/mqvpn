@@ -22,7 +22,7 @@ import java.net.InetSocketAddress
  * emulator: wait / wake / add / remove / release / destroy on a loopback
  * socket added before connect (the production order), and set_tun on a
  * socket pair standing in for the TUN. Behaviour is covered on the Linux
- * host by tests/test_android_reactor.c; this proves the bridge.
+ * host by tests/test_mobile_reactor.c; this proves the bridge.
  * Also covers [NativeBridge.closeFd], the close PathManager uses on path fds.
  */
 @RunWith(AndroidJUnit4::class)

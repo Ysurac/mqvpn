@@ -30,7 +30,7 @@ Platform layers:
 - `src/platform/linux/` (libevent, netlink)
 - `src/platform/windows/` (wintun, IP Helper)
 - `src/platform/darwin/`
-- `src/platform/android/` (the engine-thread reactor)
+- `src/platform/mobile/` (the engine-thread reactor)
 - `src/platform/posix/` (shared by Linux and macOS)
 
 The shared library links shared xquic because static xquic is built without

@@ -25,7 +25,7 @@ rules belong here, reasons there.
 - `src/bind/`, `include/mqvpn_bind_{posix,winsock}.h` — bundled transports
 - `src/mgmt/` (client management IPC protocol core), `src/common/ipc/`
   (wire constants and errors shared with the CLI), `src/cli/` (`mqvpnctl`)
-- `src/platform/{linux,windows,darwin,android,posix}/` — platform layers
+- `src/platform/{linux,windows,darwin,mobile,posix}/` — platform layers
 - `src/hybrid/` — hybrid TCP lane on lwIP
 - `third_party/xquic` — fork `mqvpn/xquic`, branch `mqvpn-main`;
   `third_party/lwip` — fork `mqvpn/heiher-lwip`, branch `mqvpn-main`

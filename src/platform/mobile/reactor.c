@@ -23,17 +23,17 @@
 
 #define REACTOR_DRAIN_BUDGET 64    /* the BULK_READ_COUNT every platform uses */
 #define REACTOR_TUN_BUF      65536 /* the largest IP packet: a read never truncates */
-#define RX_LINE_FMT          "android-reactor: udp-rx: receives=%" PRIu64 " datagrams=%" PRIu64
+#define RX_LINE_FMT          "reactor: udp-rx: receives=%" PRIu64 " datagrams=%" PRIu64
 
 typedef struct {
-    mqvpn_android_reactor_entry_state_t state;
+    mqvpn_mobile_reactor_entry_state_t state;
     int fd;
     mqvpn_path_handle_t handle;
     void *ctx; /* posix bind ctx; library-owned while the entry is not FREE */
     char tag[16];
 } entry_t;
 
-struct mqvpn_android_reactor {
+struct mqvpn_mobile_reactor {
     int wake_fd;
     entry_t e[MQVPN_MAX_PATHS];
     int wake_err_logged;
@@ -46,7 +46,7 @@ struct mqvpn_android_reactor {
 };
 
 static entry_t *
-find_entry(mqvpn_android_reactor_t *r, mqvpn_path_handle_t handle)
+find_entry(mqvpn_mobile_reactor_t *r, mqvpn_path_handle_t handle)
 {
     for (int i = 0; i < MQVPN_MAX_PATHS; i++) {
         if (r->e[i].state != MQVPN_REACTOR_ENTRY_FREE && r->e[i].handle == handle)
@@ -66,14 +66,14 @@ read_rx(const entry_t *e, uint64_t *receives, uint64_t *datagrams)
     *datagrams = st.rx_datagrams;
 }
 
-mqvpn_android_reactor_t *
-mqvpn_android_reactor_new(void)
+mqvpn_mobile_reactor_t *
+mqvpn_mobile_reactor_new(void)
 {
-    mqvpn_android_reactor_t *r = calloc(1, sizeof(*r));
+    mqvpn_mobile_reactor_t *r = calloc(1, sizeof(*r));
     if (!r) return NULL;
     r->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (r->wake_fd < 0) {
-        LOG_ERR("android-reactor: eventfd: %s", strerror(errno));
+        LOG_ERR("reactor: eventfd: %s", strerror(errno));
         free(r);
         return NULL;
     }
@@ -82,23 +82,21 @@ mqvpn_android_reactor_new(void)
 }
 
 void
-mqvpn_android_reactor_free(mqvpn_android_reactor_t *r)
+mqvpn_mobile_reactor_free(mqvpn_mobile_reactor_t *r)
 {
     if (!r) return;
     int live = 0;
     for (int i = 0; i < MQVPN_MAX_PATHS; i++)
         if (r->e[i].state != MQVPN_REACTOR_ENTRY_FREE) live++;
-    assert(live == 0 &&
-           "android-reactor: freed with live entries; destroy the client first");
+    assert(live == 0 && "reactor: freed with live entries; destroy the client first");
     if (live)
-        LOG_WRN("android-reactor: freed with %d live entries (leaked, never freed here)",
-                live);
+        LOG_WRN("reactor: freed with %d live entries (leaked, never freed here)", live);
     close(r->wake_fd);
     free(r);
 }
 
 int
-mqvpn_android_reactor_wake(mqvpn_android_reactor_t *r)
+mqvpn_mobile_reactor_wake(mqvpn_mobile_reactor_t *r)
 {
     const uint64_t one = 1;
     for (;;) {
@@ -109,13 +107,13 @@ mqvpn_android_reactor_wake(mqvpn_android_reactor_t *r)
             return 0; /* already pending */
         /* Any thread: the once-only latch is an atomic exchange. */
         if (!__atomic_exchange_n(&r->wake_err_logged, 1, __ATOMIC_RELAXED))
-            LOG_ERR("android-reactor: wake: %s", n < 0 ? strerror(errno) : "short write");
+            LOG_ERR("reactor: wake: %s", n < 0 ? strerror(errno) : "short write");
         return -1;
     }
 }
 
 static void
-consume_wake(mqvpn_android_reactor_t *r)
+consume_wake(mqvpn_mobile_reactor_t *r)
 {
     /* A non-EFD_SEMAPHORE eventfd read returns the whole counter and resets
      * it atomically: one read consumes every pending wake; a second one
@@ -139,7 +137,7 @@ tun_readable(const mqvpn_client_t *client)
 /* Up to one budget of packets from the TUN into the client. Returns 1 if a
  * packet was read. */
 static int
-drain_tun(mqvpn_android_reactor_t *r, mqvpn_client_t *client)
+drain_tun(mqvpn_mobile_reactor_t *r, mqvpn_client_t *client)
 {
     int got = 0;
     for (int i = 0; i < REACTOR_DRAIN_BUDGET; i++) {
@@ -157,7 +155,7 @@ drain_tun(mqvpn_android_reactor_t *r, mqvpn_client_t *client)
         if (len < 0 && errno == EINTR) continue;
         if (len < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
         /* Left alone, a dead TUN reports an event on every poll(). */
-        LOG_WRN("android-reactor: tun: fd %d: %s; no longer read or written", r->tun_fd,
+        LOG_WRN("reactor: tun: fd %d: %s; no longer read or written", r->tun_fd,
                 len == 0 ? "end of file" : strerror(errno));
         r->tun_fd = -1;
         (void)mqvpn_client_set_tun_active(client, 0, -1);
@@ -167,8 +165,8 @@ drain_tun(mqvpn_android_reactor_t *r, mqvpn_client_t *client)
 }
 
 int
-mqvpn_android_reactor_wait(mqvpn_android_reactor_t *r, mqvpn_client_t *client,
-                           int timeout_ms)
+mqvpn_mobile_reactor_wait(mqvpn_mobile_reactor_t *r, mqvpn_client_t *client,
+                          int timeout_ms)
 {
     struct pollfd pfd[MQVPN_MAX_PATHS + 2];
     int slot[MQVPN_MAX_PATHS];
@@ -198,7 +196,7 @@ mqvpn_android_reactor_wait(mqvpn_android_reactor_t *r, mqvpn_client_t *client,
         if (errno == EINTR) return 0;
         if (!r->poll_err_logged) {
             r->poll_err_logged = 1;
-            LOG_ERR("android-reactor: poll: %s", strerror(errno));
+            LOG_ERR("reactor: poll: %s", strerror(errno));
         }
         return -1;
     }
@@ -212,8 +210,7 @@ mqvpn_android_reactor_wait(mqvpn_android_reactor_t *r, mqvpn_client_t *client,
              * platform. Stop polling it; the platform learns the handle from
              * take_bad_fd() and finishes the removal without closing. */
             e->state = MQVPN_REACTOR_ENTRY_INVALID;
-            LOG_WRN("android-reactor: path[%" PRId64
-                    "] (%s): fd %d is not open (POLLNVAL); "
+            LOG_WRN("reactor: path[%" PRId64 "] (%s): fd %d is not open (POLLNVAL); "
                     "removed from the poll set",
                     e->handle, e->tag, e->fd);
             continue;
@@ -234,7 +231,7 @@ mqvpn_android_reactor_wait(mqvpn_android_reactor_t *r, mqvpn_client_t *client,
 }
 
 mqvpn_path_handle_t
-mqvpn_android_reactor_take_bad_fd(mqvpn_android_reactor_t *r)
+mqvpn_mobile_reactor_take_bad_fd(mqvpn_mobile_reactor_t *r)
 {
     for (int i = 0; i < MQVPN_MAX_PATHS; i++) {
         if (r->e[i].state == MQVPN_REACTOR_ENTRY_INVALID) {
@@ -246,9 +243,9 @@ mqvpn_android_reactor_take_bad_fd(mqvpn_android_reactor_t *r)
 }
 
 mqvpn_path_handle_t
-mqvpn_android_reactor_add_path(mqvpn_android_reactor_t *r, mqvpn_client_t *client, int fd,
-                               const char *iface, int gso_policy, int gro_policy,
-                               uint32_t path_flags)
+mqvpn_mobile_reactor_add_path(mqvpn_mobile_reactor_t *r, mqvpn_client_t *client, int fd,
+                              const char *iface, int gso_policy, int gro_policy,
+                              uint32_t path_flags)
 {
     entry_t *e = NULL;
     for (int i = 0; i < MQVPN_MAX_PATHS; i++) {
@@ -258,7 +255,7 @@ mqvpn_android_reactor_add_path(mqvpn_android_reactor_t *r, mqvpn_client_t *clien
         }
     }
     if (!e) {
-        LOG_ERR("android-reactor: add_path(%s): table full", iface ? iface : "");
+        LOG_ERR("reactor: add_path(%s): table full", iface ? iface : "");
         return -1;
     }
     memset(e, 0, sizeof(*e));
@@ -277,8 +274,7 @@ mqvpn_android_reactor_add_path(mqvpn_android_reactor_t *r, mqvpn_client_t *clien
         desc.local_addr_len = ss_len;
     } else {
         /* xquic learns the local address from the first packet instead. */
-        LOG_WRN("android-reactor: add_path(%s): getsockname: %s", e->tag,
-                strerror(errno));
+        LOG_WRN("reactor: add_path(%s): getsockname: %s", e->tag, strerror(errno));
     }
 
     mqvpn_bind_posix_opts_t bopts;
@@ -293,7 +289,7 @@ mqvpn_android_reactor_add_path(mqvpn_android_reactor_t *r, mqvpn_client_t *clien
     void *ctx = NULL;
     int brc = mqvpn_bind_posix_path_new(fd, &bopts, &ctx);
     if (brc != MQVPN_OK) {
-        LOG_ERR("android-reactor: add_path(%s): transport setup failed: %s", e->tag,
+        LOG_ERR("reactor: add_path(%s): transport setup failed: %s", e->tag,
                 mqvpn_error_string(brc));
         memset(e, 0, sizeof(*e));
         return -1;
@@ -303,7 +299,7 @@ mqvpn_android_reactor_add_path(mqvpn_android_reactor_t *r, mqvpn_client_t *clien
     mqvpn_path_handle_t h =
         mqvpn_client_add_path(client, &desc, mqvpn_bind_posix_path_ops(), ctx, &outcome);
     if (h < 0) {
-        LOG_ERR("android-reactor: add_path(%s): library refused the path", e->tag);
+        LOG_ERR("reactor: add_path(%s): library refused the path", e->tag);
         mqvpn_bind_posix_path_free(ctx); /* add failed: still ours */
         memset(e, 0, sizeof(*e));
         return -1;
@@ -316,8 +312,8 @@ mqvpn_android_reactor_add_path(mqvpn_android_reactor_t *r, mqvpn_client_t *clien
         /* The ctx is library-owned now and the path is kept: the library's
          * retry timer or the platform's next Lost resolves it (the same
          * policy as the iOS PathBinder). */
-        LOG_WRN("android-reactor: path[%" PRId64 "] (%s) activation outcome=%d, kept", h,
-                e->tag, (int)outcome);
+        LOG_WRN("reactor: path[%" PRId64 "] (%s) activation outcome=%d, kept", h, e->tag,
+                (int)outcome);
     }
     if (gro_policy) {
         if (mqvpn_bind_posix_path_gro_enabled(ctx)) {
@@ -332,8 +328,8 @@ mqvpn_android_reactor_add_path(mqvpn_android_reactor_t *r, mqvpn_client_t *clien
 }
 
 int
-mqvpn_android_reactor_remove_path(mqvpn_android_reactor_t *r, mqvpn_client_t *client,
-                                  mqvpn_path_handle_t handle)
+mqvpn_mobile_reactor_remove_path(mqvpn_mobile_reactor_t *r, mqvpn_client_t *client,
+                                 mqvpn_path_handle_t handle)
 {
     entry_t *e = find_entry(r, handle);
     if (!e || e->state == MQVPN_REACTOR_ENTRY_POISONED) return MQVPN_ERR_INVALID_ARG;
@@ -346,8 +342,8 @@ mqvpn_android_reactor_remove_path(mqvpn_android_reactor_t *r, mqvpn_client_t *cl
 }
 
 int
-mqvpn_android_reactor_path_released(mqvpn_android_reactor_t *r, mqvpn_client_t *client,
-                                    mqvpn_path_handle_t handle)
+mqvpn_mobile_reactor_path_released(mqvpn_mobile_reactor_t *r, mqvpn_client_t *client,
+                                   mqvpn_path_handle_t handle)
 {
     entry_t *e = find_entry(r, handle);
     if (!e || e->state != MQVPN_REACTOR_ENTRY_DETACHED) return MQVPN_ERR_INVALID_ARG;
@@ -362,7 +358,7 @@ mqvpn_android_reactor_path_released(mqvpn_android_reactor_t *r, mqvpn_client_t *
     if (rc == MQVPN_OK) {
         r->rx_receives += rx_r;
         r->rx_datagrams += rx_d;
-        LOG_INF("android-reactor: path[%" PRId64 "] (%s) released: receives=%" PRIu64
+        LOG_INF("reactor: path[%" PRId64 "] (%s) released: receives=%" PRIu64
                 " datagrams=%" PRIu64,
                 handle, e->tag, rx_r, rx_d);
         memset(e, 0, sizeof(*e)); /* FREE; the library finalised the ctx */
@@ -373,50 +369,47 @@ mqvpn_android_reactor_path_released(mqvpn_android_reactor_t *r, mqvpn_client_t *
          * corruption. Whether it still holds the ctx cannot be known here,
          * so the entry is never polled, dereferenced or reused again; the
          * caller ends the session (destroy clears the entry). */
-        LOG_ERR("android-reactor: path[%" PRId64 "] (%s): unknown to the library; entry "
+        LOG_ERR("reactor: path[%" PRId64 "] (%s): unknown to the library; entry "
                 "poisoned, session must end",
                 handle, e->tag);
         e->state = MQVPN_REACTOR_ENTRY_POISONED;
         return MQVPN_REACTOR_POISONED;
     }
-    LOG_WRN("android-reactor: path[%" PRId64
-            "] (%s): path_released returned %s; transport "
+    LOG_WRN("reactor: path[%" PRId64 "] (%s): path_released returned %s; transport "
             "stays library-owned",
             handle, e->tag, mqvpn_error_string(rc));
     return rc;
 }
 
 int
-mqvpn_android_reactor_set_tun(mqvpn_android_reactor_t *r, mqvpn_client_t *client, int fd)
+mqvpn_mobile_reactor_set_tun(mqvpn_mobile_reactor_t *r, mqvpn_client_t *client, int fd)
 {
     if (!client) return MQVPN_ERR_INVALID_ARG;
     int fl = fd >= 0 ? fcntl(fd, F_GETFL) : -1;
     if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
-        LOG_ERR("android-reactor: tun: fd %d refused: %s", fd,
+        LOG_ERR("reactor: tun: fd %d refused: %s", fd,
                 fd >= 0 ? strerror(errno) : "not a descriptor");
         return MQVPN_ERR_INVALID_ARG;
     }
     r->tun_fd = fd;
     r->tun_write_err_logged = 0;
-    LOG_INF("android-reactor: tun: fd %d attached", fd);
+    LOG_INF("reactor: tun: fd %d attached", fd);
     return mqvpn_client_set_tun_active(client, 1, fd);
 }
 
 void
-mqvpn_android_reactor_tun_write(mqvpn_android_reactor_t *r, const uint8_t *pkt,
-                                size_t len)
+mqvpn_mobile_reactor_tun_write(mqvpn_mobile_reactor_t *r, const uint8_t *pkt, size_t len)
 {
     if (r->tun_fd < 0) return;
     ssize_t n = write(r->tun_fd, pkt, len);
     if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && !r->tun_write_err_logged) {
         r->tun_write_err_logged = 1;
-        LOG_WRN("android-reactor: tun: write to fd %d failed: %s", r->tun_fd,
-                strerror(errno));
+        LOG_WRN("reactor: tun: write to fd %d failed: %s", r->tun_fd, strerror(errno));
     }
 }
 
 void
-mqvpn_android_reactor_client_destroy(mqvpn_android_reactor_t *r, mqvpn_client_t *client)
+mqvpn_mobile_reactor_client_destroy(mqvpn_mobile_reactor_t *r, mqvpn_client_t *client)
 {
     if (!client) {
         /* No client: nothing to harvest or destroy, the table is just cleared. */
@@ -450,9 +443,9 @@ mqvpn_android_reactor_client_destroy(mqvpn_android_reactor_t *r, mqvpn_client_t 
 }
 
 int
-mqvpn_android_reactor_entry_state(const mqvpn_android_reactor_t *r,
-                                  mqvpn_path_handle_t handle)
+mqvpn_mobile_reactor_entry_state(const mqvpn_mobile_reactor_t *r,
+                                 mqvpn_path_handle_t handle)
 {
-    const entry_t *e = find_entry((mqvpn_android_reactor_t *)r, handle);
+    const entry_t *e = find_entry((mqvpn_mobile_reactor_t *)r, handle);
     return e ? (int)e->state : -1;
 }

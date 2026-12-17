@@ -19,7 +19,7 @@
  *
  * Transport (ABI 3): the library owns no socket. Each path fd Kotlin creates
  * is wrapped in a bundled POSIX bind ctx (send: Linux GSO/sendmmsg with the
- * sticky fallback; receive: UDP_GRO) by the reactor in src/platform/android/,
+ * sticky fallback; receive: UDP_GRO) by the reactor in src/platform/mobile/,
  * which also poll()s the fds and drains them on the engine thread inside
  * reactorWait. The TUN fd Kotlin creates goes to the same reactor
  * (reactorSetTun), which reads it in reactorWait and writes it for
@@ -44,7 +44,7 @@
 #include "libmqvpn.h"
 #include "log.h"
 #include "mqvpn_internal.h"
-#include "platform/android/reactor.h"
+#include "platform/mobile/reactor.h"
 #include "reorder.h"
 
 #define LOG_TAG   "mqvpn_jni"
@@ -128,7 +128,7 @@ typedef struct {
     /* The reactor holding this client's TUN (set by reactorSetTun, NULL
      * before): tun_output writes through it. The executor owns the reactor
      * and frees it after reactorClientDestroy freed this context. */
-    mqvpn_android_reactor_t *reactor;
+    mqvpn_mobile_reactor_t *reactor;
 
     /* Cached jmethodIDs (looked up once in clientNew) */
     jmethodID mid_tunnel_config_ready;
@@ -336,7 +336,7 @@ static void
 jni_tun_output(const uint8_t *pkt, size_t len, void *user_ctx)
 {
     jni_ctx_t *ctx = (jni_ctx_t *)user_ctx;
-    if (ctx->reactor) mqvpn_android_reactor_tun_write(ctx->reactor, pkt, len);
+    if (ctx->reactor) mqvpn_mobile_reactor_tun_write(ctx->reactor, pkt, len);
 }
 
 /* tunnel_config_ready: JNI upcall to Java */
@@ -1037,7 +1037,7 @@ JNIEXPORT void JNICALL
 JNI_FN(reactorClientDestroy)(JNIEnv *env, jobject thiz, jlong reactor, jlong client)
 {
     (void)thiz;
-    mqvpn_android_reactor_t *r = (mqvpn_android_reactor_t *)(intptr_t)reactor;
+    mqvpn_mobile_reactor_t *r = (mqvpn_mobile_reactor_t *)(intptr_t)reactor;
     mqvpn_client_t *c = (mqvpn_client_t *)(intptr_t)client;
     if (!c) return;
 
@@ -1052,7 +1052,7 @@ JNI_FN(reactorClientDestroy)(JNIEnv *env, jobject thiz, jlong reactor, jlong cli
     }
 
     if (r) {
-        mqvpn_android_reactor_client_destroy(r, c);
+        mqvpn_mobile_reactor_client_destroy(r, c);
     } else {
         LOGE("reactorClientDestroy: no reactor; destroying the client directly");
         mqvpn_client_destroy(c);
@@ -1131,7 +1131,7 @@ JNI_FN(clientTick)(JNIEnv *env, jobject thiz, jlong client)
 
 /* ════════════════════════════════════════════════════════════════════════════
  *  Reactor — the engine thread's poll()/eventfd loop and the path lifecycle
- *  (src/platform/android/reactor.h). Owned by the Kotlin executor, not by a
+ *  (src/platform/mobile/reactor.h). Owned by the Kotlin executor, not by a
  *  client: it outlives sessions and reactorWake never touches a client.
  * ════════════════════════════════════════════════════════════════════════════ */
 
@@ -1141,7 +1141,7 @@ JNI_FN(reactorNew)(JNIEnv *env, jobject thiz)
 {
     (void)env;
     (void)thiz;
-    return (jlong)(intptr_t)mqvpn_android_reactor_new();
+    return (jlong)(intptr_t)mqvpn_mobile_reactor_new();
 }
 
 /* reactorFree(reactor): after the poller thread has left its loop and every
@@ -1151,7 +1151,7 @@ JNI_FN(reactorFree)(JNIEnv *env, jobject thiz, jlong reactor)
 {
     (void)env;
     (void)thiz;
-    mqvpn_android_reactor_free((mqvpn_android_reactor_t *)(intptr_t)reactor);
+    mqvpn_mobile_reactor_free((mqvpn_mobile_reactor_t *)(intptr_t)reactor);
 }
 
 /* reactorWake(reactor) → int. Any thread. */
@@ -1160,7 +1160,7 @@ JNI_FN(reactorWake)(JNIEnv *env, jobject thiz, jlong reactor)
 {
     (void)env;
     (void)thiz;
-    return mqvpn_android_reactor_wake((mqvpn_android_reactor_t *)(intptr_t)reactor);
+    return mqvpn_mobile_reactor_wake((mqvpn_mobile_reactor_t *)(intptr_t)reactor);
 }
 
 /* reactorWait(reactor, client, timeoutMs) → int: drains performed, or -1.
@@ -1171,8 +1171,8 @@ JNI_FN(reactorWait)(JNIEnv *env, jobject thiz, jlong reactor, jlong client,
 {
     (void)env;
     (void)thiz;
-    return mqvpn_android_reactor_wait((mqvpn_android_reactor_t *)(intptr_t)reactor,
-                                      (mqvpn_client_t *)(intptr_t)client, (int)timeoutMs);
+    return mqvpn_mobile_reactor_wait((mqvpn_mobile_reactor_t *)(intptr_t)reactor,
+                                     (mqvpn_client_t *)(intptr_t)client, (int)timeoutMs);
 }
 
 /* reactorTakeBadFd(reactor) → long: the next handle whose fd was found closed
@@ -1182,8 +1182,8 @@ JNI_FN(reactorTakeBadFd)(JNIEnv *env, jobject thiz, jlong reactor)
 {
     (void)env;
     (void)thiz;
-    return (jlong)mqvpn_android_reactor_take_bad_fd(
-        (mqvpn_android_reactor_t *)(intptr_t)reactor);
+    return (jlong)mqvpn_mobile_reactor_take_bad_fd(
+        (mqvpn_mobile_reactor_t *)(intptr_t)reactor);
 }
 
 /* reactorAddPath(reactor, client, fd, iface, flags) → long (path handle), -1 on
@@ -1202,8 +1202,8 @@ JNI_FN(reactorAddPath)(JNIEnv *env, jobject thiz, jlong reactor, jlong client, j
         snprintf(name, sizeof(name), "%s", n);
         (*env)->ReleaseStringUTFChars(env, iface, n);
     }
-    return (jlong)mqvpn_android_reactor_add_path(
-        (mqvpn_android_reactor_t *)(intptr_t)reactor, (mqvpn_client_t *)(intptr_t)client,
+    return (jlong)mqvpn_mobile_reactor_add_path(
+        (mqvpn_mobile_reactor_t *)(intptr_t)reactor, (mqvpn_client_t *)(intptr_t)client,
         (int)fd, name, ANDROID_UDP_GSO, ANDROID_UDP_GRO, (uint32_t)flags);
 }
 
@@ -1216,9 +1216,9 @@ JNI_FN(reactorRemovePath)(JNIEnv *env, jobject thiz, jlong reactor, jlong client
 {
     (void)env;
     (void)thiz;
-    return mqvpn_android_reactor_remove_path((mqvpn_android_reactor_t *)(intptr_t)reactor,
-                                             (mqvpn_client_t *)(intptr_t)client,
-                                             (mqvpn_path_handle_t)pathHandle);
+    return mqvpn_mobile_reactor_remove_path((mqvpn_mobile_reactor_t *)(intptr_t)reactor,
+                                            (mqvpn_client_t *)(intptr_t)client,
+                                            (mqvpn_path_handle_t)pathHandle);
 }
 
 /* reactorPathReleased(reactor, client, pathHandle) → int: MQVPN_OK, a library
@@ -1230,9 +1230,9 @@ JNI_FN(reactorPathReleased)(JNIEnv *env, jobject thiz, jlong reactor, jlong clie
 {
     (void)env;
     (void)thiz;
-    return mqvpn_android_reactor_path_released(
-        (mqvpn_android_reactor_t *)(intptr_t)reactor, (mqvpn_client_t *)(intptr_t)client,
-        (mqvpn_path_handle_t)pathHandle);
+    return mqvpn_mobile_reactor_path_released((mqvpn_mobile_reactor_t *)(intptr_t)reactor,
+                                              (mqvpn_client_t *)(intptr_t)client,
+                                              (mqvpn_path_handle_t)pathHandle);
 }
 
 /* reactorSetTun(reactor, client, tunFd) → int. Makes tunFd the client's TUN,
@@ -1246,13 +1246,13 @@ JNI_FN(reactorSetTun)(JNIEnv *env, jobject thiz, jlong reactor, jlong client, ji
 {
     (void)env;
     (void)thiz;
-    mqvpn_android_reactor_t *r = (mqvpn_android_reactor_t *)(intptr_t)reactor;
+    mqvpn_mobile_reactor_t *r = (mqvpn_mobile_reactor_t *)(intptr_t)reactor;
     mqvpn_client_t *c = (mqvpn_client_t *)(intptr_t)client;
     jni_ctx_t *ctx = ctx_lookup(c, 0);
     if (!r || !ctx) return MQVPN_ERR_INVALID_ARG;
     /* Before the library learns of the TUN: tun_output writes through it. */
     ctx->reactor = r;
-    return mqvpn_android_reactor_set_tun(r, c, (int)tunFd);
+    return mqvpn_mobile_reactor_set_tun(r, c, (int)tunFd);
 }
 
 /* closeFd(fd) → 0, or the errno of a failed close(2) (NativeBridge.closeFd
