@@ -15,6 +15,7 @@
 #include <stddef.h> /* size_t */
 
 #include "libmqvpn.h"          /* for MQVPN_MAX_PATHS, MQVPN_MAX_USERS */
+#include "user_spec.h"         /* mqvpn_user_spec_t */
 #include "mqvpn_pin.h"         /* MQVPN_PIN_STR_LEN */
 #include "reorder.h"           /* for embedded mqvpn_reorder_config_t (§16.1 INI) */
 #include "hybrid/classifier.h" /* for embedded mqvpn_hybrid_config_t ([Hybrid]) */
@@ -23,6 +24,9 @@
 #define MQVPN_CONFIG_MAX_PATHS MQVPN_MAX_PATHS
 #define MQVPN_CONFIG_MAX_DNS   4
 #define MQVPN_CONFIG_MAX_USERS 254
+/* A Windows adapter alias is at most 256 UTF-16 units, at most 768 UTF-8
+ * bytes. Other platforms cut to IFNAMSIZ at their own boundary. */
+#define MQVPN_CONFIG_IFNAME_MAX 1024
 _Static_assert(MQVPN_CONFIG_MAX_PATHS == MQVPN_MAX_PATHS,
                "Config path cap must equal library cap (libmqvpn.h)");
 _Static_assert(MQVPN_CONFIG_MAX_USERS == MQVPN_MAX_USERS,
@@ -36,7 +40,7 @@ _Static_assert(MQVPN_CONFIG_MAX_PATH_POLICY == MQVPN_MAX_PATH_POLICY,
                "Config path_policy cap must equal library cap (libmqvpn.h)");
 
 typedef struct {
-    char user[64]; /* matches user_names[][64] */
+    char user[64]; /* matches mqvpn_user_spec_t.name */
     char iface[MQVPN_PATH_LABEL_IFACE_MAX + 1];
     int has_weight;
     uint32_t weight;
@@ -46,7 +50,7 @@ typedef struct {
 
 typedef struct mqvpn_file_config_s {
     /* [Interface] — common */
-    char tun_name[32];
+    char tun_name[MQVPN_CONFIG_IFNAME_MAX];
     char log_level[16];
 
     /* [Interface] — server */
@@ -76,10 +80,7 @@ typedef struct mqvpn_file_config_s {
 
     /* [Auth] — server */
     char server_auth_key[256];
-    char user_names[MQVPN_CONFIG_MAX_USERS][64];
-    char user_keys[MQVPN_CONFIG_MAX_USERS][256];
-    char user_fixed_ips[MQVPN_CONFIG_MAX_USERS]
-                       [20]; /* "" = dynamic, "x.x.x.x" = pinned */
+    mqvpn_user_spec_t users[MQVPN_CONFIG_MAX_USERS];
     int n_users;
     int max_clients;
     int max_sessions_per_user; /* [Auth] MaxSessionsPerUser; 0 = unlimited */
@@ -95,7 +96,7 @@ typedef struct mqvpn_file_config_s {
     char client_mgmt_socket_group[33]; /* 32-char group name + NUL */
 
     /* [Multipath] */
-    char paths[MQVPN_CONFIG_MAX_PATHS][32];
+    char paths[MQVPN_CONFIG_MAX_PATHS][MQVPN_CONFIG_IFNAME_MAX];
     int path_backup[MQVPN_CONFIG_MAX_PATHS]; /* 1 = BackupPath / backup_paths */
     int n_paths;
     char scheduler[16];

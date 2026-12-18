@@ -1148,7 +1148,7 @@ svr_lease_slot(const mqvpn_server_t *s, const char *username)
         if (strcmp(s->leases[i].username, username) == 0) return i;
         int configured = 0;
         for (int u = 0; u < s->config.n_users; u++) {
-            if (strcmp(s->config.user_names[u], s->leases[i].username) == 0) {
+            if (strcmp(s->config.users[u].name, s->leases[i].username) == 0) {
                 configured = 1;
                 break;
             }
@@ -1256,22 +1256,36 @@ svr_evict_session(mqvpn_server_t *s, svr_conn_t *conn)
     xqc_h3_conn_close(s->engine, &conn->cid);
 }
 
+/* xquic refuses sends on a closing connection but keeps it for 3×PTO: end the
+ * session now, not at teardown. Before cb_accept, conn_user_data is the
+ * server itself (no SVR_CONN_TAG), which has no session to end. */
+static xqc_int_t
+cb_conn_closing(xqc_connection_t *xconn, const xqc_cid_t *cid, xqc_int_t err_code,
+                void *conn_user_data)
+{
+    (void)xconn;
+    (void)cid;
+    (void)err_code;
+    svr_conn_t *conn = (svr_conn_t *)conn_user_data;
+    if (conn && conn->tag == SVR_CONN_TAG) svr_session_release(conn->server, conn);
+    return XQC_OK;
+}
+
 /* svr_auth_check matches a login to the first user holding the key, so a later
  * user with the same key is never selected. Warn when that hides a reservation. */
 static void
 svr_warn_shared_keys(mqvpn_server_t *s)
 {
     for (int i = 0; i < s->config.n_users; i++) {
-        if (s->config.user_keys[i][0] == '\0') continue;
+        if (s->config.users[i].key[0] == '\0') continue;
         for (int j = i + 1; j < s->config.n_users; j++) {
-            if (strcmp(s->config.user_keys[i], s->config.user_keys[j]) != 0) continue;
-            if (!s->config.user_fixed_ips[i][0] && !s->config.user_fixed_ips[j][0])
-                continue;
+            if (strcmp(s->config.users[i].key, s->config.users[j].key) != 0) continue;
+            if (!s->config.users[i].ip4 && !s->config.users[j].ip4) continue;
             LOG_W(s,
                   "users %s and %s share a key: logins are matched to %s, so %s's "
                   "settings are never used",
-                  s->config.user_names[i], s->config.user_names[j],
-                  s->config.user_names[i], s->config.user_names[j]);
+                  s->config.users[i].name, s->config.users[j].name,
+                  s->config.users[i].name, s->config.users[j].name);
         }
     }
 }
@@ -2057,7 +2071,7 @@ svr_auth_check(const mqvpn_server_t *s, const char *auth_token, size_t auth_toke
 
         /* Always iterate all users to keep timing constant */
         for (int i = 0; i < s->config.n_users; i++) {
-            const char *expected_key = s->config.user_keys[i];
+            const char *expected_key = s->config.users[i].key;
             if (expected_key[0] == '\0') continue;
             authed |= (mqvpn_auth_ct_compare(auth_token, auth_token_len, expected_key,
                                              strlen(expected_key)) == 0);
@@ -2073,10 +2087,10 @@ svr_auth_check(const mqvpn_server_t *s, const char *auth_token, size_t auth_toke
         snprintf(out_username, username_cap, "(global)");
     } else {
         for (int i = 0; i < s->config.n_users; i++) {
-            const char *ek = s->config.user_keys[i];
+            const char *ek = s->config.users[i].key;
             if (ek[0] != '\0' &&
                 mqvpn_auth_ct_compare(auth_token, auth_token_len, ek, strlen(ek)) == 0) {
-                snprintf(out_username, username_cap, "%s", s->config.user_names[i]);
+                snprintf(out_username, username_cap, "%s", s->config.users[i].name);
                 break;
             }
         }
@@ -2127,7 +2141,7 @@ svr_x_user_name_acceptable(const mqvpn_server_t *s, const char *name)
 {
     if (!mqvpn_user_name_ok(name, sizeof(((svr_conn_t *)0)->username))) return 0;
     for (int i = 0; i < s->config.n_users; i++) {
-        if (strcmp(s->config.user_names[i], name) == 0) return 0;
+        if (strcmp(s->config.users[i].name, name) == 0) return 0;
     }
     return 1;
 }
@@ -3415,11 +3429,11 @@ mqvpn_server_new(const mqvpn_config_t *cfg, const mqvpn_server_callbacks_t *cbs,
      * any credential exists, auth stays required for the server's life. */
     s->auth_latched = (s->config.auth_key[0] != '\0') || (s->config.n_users > 0);
     for (int i = 0; i < s->config.n_users; i++) {
-        const char *k = s->config.user_keys[i];
+        const char *k = s->config.users[i].key;
         if (k[0] == '\0') continue;
         char fp[9];
         mqvpn_auth_debug_fingerprint(k, strlen(k), fp, sizeof(fp));
-        LOG_I(s, "auth: user '%s' psk loaded len=%zu fp=%s", s->config.user_names[i],
+        LOG_I(s, "auth: user '%s' psk loaded len=%zu fp=%s", s->config.users[i].name,
               strlen(k), fp);
     }
 
@@ -3468,24 +3482,26 @@ mqvpn_server_new(const mqvpn_config_t *cfg, const mqvpn_server_callbacks_t *cbs,
      * another user) fails startup: a silent skip would hand the user some
      * other address. */
     for (int i = 0; i < s->config.n_users; i++) {
-        if (s->config.user_fixed_ips[i][0] == '\0') continue;
+        if (s->config.users[i].ip4 == 0) continue;
         uint32_t offset;
         struct in_addr alloc_out;
-        if (svr_fixed_ip_offset(s, s->config.user_fixed_ips[i], &offset) < 0 ||
-            offset == 1 || mqvpn_addr_pool_alloc_at(&s->pool, offset, &alloc_out) < 0) {
+        char fixed_str[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &s->config.users[i].ip4, fixed_str, sizeof(fixed_str));
+        if (svr_fixed_ip_offset(s, fixed_str, &offset) < 0 || offset == 1 ||
+            mqvpn_addr_pool_alloc_at(&s->pool, offset, &alloc_out) < 0) {
             LOG_E(s, "user %s: fixed IP %s is not a free client address of %s",
-                  s->config.user_names[i], s->config.user_fixed_ips[i], cfg->subnet);
+                  s->config.users[i].name, fixed_str, cfg->subnet);
             goto cleanup;
         }
         int idx = s->n_pinned_ips;
         snprintf(s->pinned_ips[idx].username, sizeof(s->pinned_ips[idx].username), "%s",
-                 s->config.user_names[i]);
+                 s->config.users[i].name);
         s->pinned_ips[idx].offset = offset;
         s->pinned_ips[idx].ip = alloc_out;
         s->n_pinned_ips++;
         char ip_str[INET_ADDRSTRLEN];
         inet_ntop(AF_INET, &alloc_out, ip_str, sizeof(ip_str));
-        LOG_I(s, "pinned IP %s reserved for user '%s'", ip_str, s->config.user_names[i]);
+        LOG_I(s, "pinned IP %s reserved for user '%s'", ip_str, s->config.users[i].name);
     }
     svr_warn_shared_keys(s);
 
@@ -3536,6 +3552,7 @@ mqvpn_server_new(const mqvpn_config_t *cfg, const mqvpn_server_callbacks_t *cbs,
         .conn_send_packet_before_accept = cb_write_before_accept,
         .path_created_notify = cb_path_created,
         .path_removed_notify = cb_path_removed,
+        .conn_closing = cb_conn_closing,
     };
 
     xqc_config_t xconfig;
@@ -4279,6 +4296,7 @@ mqvpn_path_state_label(int state)
     }
 }
 
+#ifdef XQC_ENABLE_FEC
 /* Derive an operator-readable mp_state label by walking the per-path metrics
  * xquic populated. The raw xqc_conn_stats_t.mp_state field only distinguishes
  * "no multipath / not validated / validated" (values 0/2/1, see
@@ -4331,6 +4349,7 @@ derive_mp_state_label(const xqc_conn_stats_t *st)
     if (standby > 0) return "standby_only"; /* available == 0 */
     return "active_only";                   /* standby == 0 */
 }
+#endif /* XQC_ENABLE_FEC */
 
 int
 mqvpn_server_get_client_fec_stats(const mqvpn_server_t *s, const char *user,
@@ -4451,7 +4470,7 @@ mqvpn_server_list_users(const mqvpn_server_t *s, char names[][64], int max)
     if (!s || !names || max <= 0) return 0;
     int n = s->config.n_users < max ? s->config.n_users : max;
     for (int i = 0; i < n; i++)
-        snprintf(names[i], 64, "%s", s->config.user_names[i]);
+        snprintf(names[i], 64, "%s", s->config.users[i].name);
     return n;
 }
 
@@ -4460,12 +4479,12 @@ mqvpn_server_add_user(mqvpn_server_t *s, const char *username, const char *key)
 {
     if (!s || !username || !key || username[0] == '\0' || key[0] == '\0')
         return MQVPN_ERR_INVALID_ARG;
-    if (!mqvpn_user_name_ok(username, sizeof(s->config.user_names[0])))
+    if (!mqvpn_user_name_ok(username, sizeof(s->config.users[0].name)))
         return MQVPN_ERR_INVALID_ARG;
 
     for (int i = 0; i < s->config.n_users; i++) {
-        if (strcmp(s->config.user_names[i], username) == 0) {
-            snprintf(s->config.user_keys[i], sizeof(s->config.user_keys[i]), "%s", key);
+        if (strcmp(s->config.users[i].name, username) == 0) {
+            snprintf(s->config.users[i].key, sizeof(s->config.users[i].key), "%s", key);
             s->auth_latched = 1;
             svr_warn_shared_keys(s);
             return MQVPN_OK;
@@ -4474,10 +4493,11 @@ mqvpn_server_add_user(mqvpn_server_t *s, const char *username, const char *key)
 
     if (s->config.n_users >= MQVPN_MAX_USERS) return MQVPN_ERR_MAX_CLIENTS;
 
-    snprintf(s->config.user_names[s->config.n_users],
-             sizeof(s->config.user_names[s->config.n_users]), "%s", username);
-    snprintf(s->config.user_keys[s->config.n_users],
-             sizeof(s->config.user_keys[s->config.n_users]), "%s", key);
+    snprintf(s->config.users[s->config.n_users].name,
+             sizeof(s->config.users[s->config.n_users].name), "%s", username);
+    snprintf(s->config.users[s->config.n_users].key,
+             sizeof(s->config.users[s->config.n_users].key), "%s", key);
+    s->config.users[s->config.n_users].ip4 = 0;
     s->config.n_users++;
     s->auth_latched = 1;
     svr_warn_shared_keys(s);
@@ -4532,18 +4552,12 @@ mqvpn_server_remove_user(mqvpn_server_t *s, const char *username)
 
     int found = 0;
     for (int i = 0; i < s->config.n_users; i++) {
-        if (strcmp(s->config.user_names[i], username) == 0) {
-            for (int j = i + 1; j < s->config.n_users; j++) {
-                memcpy(s->config.user_names[j - 1], s->config.user_names[j],
-                       sizeof(s->config.user_names[j - 1]));
-                memcpy(s->config.user_keys[j - 1], s->config.user_keys[j],
-                       sizeof(s->config.user_keys[j - 1]));
-                memcpy(s->config.user_fixed_ips[j - 1], s->config.user_fixed_ips[j],
-                       sizeof(s->config.user_fixed_ips[j - 1]));
-            }
-            memset(s->config.user_fixed_ips[s->config.n_users - 1], 0,
-                   sizeof(s->config.user_fixed_ips[0]));
+        if (strcmp(s->config.users[i].name, username) == 0) {
             s->config.n_users--;
+            memmove(&s->config.users[i], &s->config.users[i + 1],
+                    (size_t)(s->config.n_users - i) * sizeof(s->config.users[0]));
+            /* nothing of the removed user survives in the vacated slot */
+            memset(&s->config.users[s->config.n_users], 0, sizeof(s->config.users[0]));
             found = 1;
             break;
         }
@@ -4573,7 +4587,7 @@ mqvpn_server_remove_user(mqvpn_server_t *s, const char *username)
         if (!conn) continue;
         if (strcmp(conn->username, username) == 0) {
             LOG_I(s, "disconnecting session for removed user '%s'", username);
-            xqc_h3_conn_close(s->engine, &conn->cid);
+            svr_evict_session(s, conn);
         }
     }
 
@@ -4744,7 +4758,7 @@ mqvpn_server_set_user_fixed_ip(mqvpn_server_t *s, const char *username, const ch
     /* Find user in config */
     int user_idx = -1;
     for (int i = 0; i < s->config.n_users; i++) {
-        if (strcmp(s->config.user_names[i], username) == 0) {
+        if (strcmp(s->config.users[i].name, username) == 0) {
             user_idx = i;
             break;
         }
@@ -4768,7 +4782,7 @@ mqvpn_server_set_user_fixed_ip(mqvpn_server_t *s, const char *username, const ch
                 s->pinned_ips[j - 1] = s->pinned_ips[j];
             s->n_pinned_ips--;
         }
-        s->config.user_fixed_ips[user_idx][0] = '\0';
+        s->config.users[user_idx].ip4 = 0;
         return MQVPN_OK;
     }
 
@@ -4782,8 +4796,7 @@ mqvpn_server_set_user_fixed_ip(mqvpn_server_t *s, const char *username, const ch
 
     /* Already pinned there: nothing to reserve. */
     if (pinned_idx >= 0 && s->pinned_ips[pinned_idx].offset == new_offset) {
-        snprintf(s->config.user_fixed_ips[user_idx],
-                 sizeof(s->config.user_fixed_ips[user_idx]), "%s", ip);
+        s->config.users[user_idx].ip4 = s->pinned_ips[pinned_idx].ip.s_addr;
         return MQVPN_OK;
     }
 
@@ -4808,8 +4821,7 @@ mqvpn_server_set_user_fixed_ip(mqvpn_server_t *s, const char *username, const ch
     s->pinned_ips[idx].offset = new_offset;
     s->pinned_ips[idx].ip = alloc_out;
 
-    snprintf(s->config.user_fixed_ips[user_idx],
-             sizeof(s->config.user_fixed_ips[user_idx]), "%s", ip);
+    s->config.users[user_idx].ip4 = alloc_out.s_addr;
 
     char ip_str[INET_ADDRSTRLEN];
     inet_ntop(AF_INET, &alloc_out, ip_str, sizeof(ip_str));

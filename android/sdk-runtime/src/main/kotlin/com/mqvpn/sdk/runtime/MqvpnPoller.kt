@@ -16,10 +16,10 @@ import kotlin.coroutines.resumeWithException
  * Each loop iteration:
  *   1. Drain the task queue — every enqueued API call, in order
  *   2. Call [tickFn] (clientTick)
- *   3. Call [interestFn] → [nextTimerMs, tunReadable, isIdle]; the loop
- *      uses nextTimerMs and isIdle (tunReadable is the caller's to act on)
- *   4. [Waiter.await] until nextTimerMs, I/O or a wake — path receive
- *      happens inside, on this thread
+ *   3. Call [interestFn] → [nextTimerMs, isIdle] (whether the TUN may be
+ *      read, the native reactor asks the library itself, inside the wait)
+ *   4. [Waiter.await] until nextTimerMs, I/O or a wake — path receive and
+ *      the TUN read happen inside, on this thread
  *   5. Report every bad fd the waiter found to [onBadFd]
  *
  * Idle: the wait extends to at most 25 s (power saving).
@@ -37,7 +37,7 @@ import kotlin.coroutines.resumeWithException
 class MqvpnPoller(
     private val waiter: Waiter,
     private val tickFn: () -> Int = { 0 },
-    private val interestFn: () -> IntArray = { intArrayOf(0, 0, 0) },
+    private val interestFn: () -> IntArray = { intArrayOf(0, 0) },
     private val clientFn: () -> Long = { 0L },
     private val onBadFd: (Long) -> Unit = {},
 ) : MqvpnExecutor {
@@ -70,7 +70,7 @@ class MqvpnPoller(
 
                 val interest = interestFn()
                 val nextMs = interest[0]
-                val isIdle = interest.getOrElse(2) { 0 } == 1
+                val isIdle = interest.getOrElse(1) { 0 } == 1
                 val sleepMs = if (isIdle) {
                     nextMs.coerceIn(1, MAX_IDLE_SLEEP_MS)
                 } else {

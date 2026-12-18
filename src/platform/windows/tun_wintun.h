@@ -4,9 +4,7 @@
 /*
  * tun_wintun.h — Wintun-based TUN device for Windows
  *
- * Provides the same logical interface as the Linux tun.h but backed
- * by the Wintun ring-buffer driver. A dedicated reader thread feeds
- * packets to the libevent loop through a socketpair.
+ * The event loop borrows packets directly from the Wintun ring.
  */
 
 #ifndef MQVPN_TUN_WINTUN_H
@@ -23,15 +21,19 @@
 
 #  include <event2/util.h>
 
+#  include "libmqvpn.h"
+#  include "config.h" /* MQVPN_CONFIG_IFNAME_MAX */
+
+/* An adapter name as the engine keeps it (UTF-8, NUL included): the path
+ * slots, the configured TUN name and the created TUN's name. */
+#  define MQVPN_WIN_IFNAME_MAX MQVPN_CONFIG_IFNAME_MAX
+
 /* Forward-declare Wintun opaque handle types (same as wintun.h) */
 typedef struct _WINTUN_ADAPTER *WINTUN_ADAPTER_HANDLE;
 typedef struct _TUN_SESSION *WINTUN_SESSION_HANDLE;
 
 /* mqvpn_tun_write() returns this when the ring is full. */
 #  define MQVPN_TUN_EAGAIN (-2)
-
-/* One socketpair frame: 2-byte big-endian length + up to 65535 bytes. */
-#  define MQVPN_TUN_WIN_FRAME_MAX (2 + 65535)
 
 typedef struct {
     /* Wintun handles */
@@ -42,16 +44,13 @@ typedef struct {
     /* Adapter identification */
     NET_LUID luid;
     DWORD if_index;
-    char name[256];
+    char name[MQVPN_WIN_IFNAME_MAX];
     int mtu;
 
-    /* Reader thread → libevent bridge (socketpair) */
-    HANDLE reader_thread;
-    evutil_socket_t pipe_rd; /* libevent monitors this */
-    evutil_socket_t pipe_wr; /* reader thread writes here */
-    volatile LONG stop;      /* InterlockedExchange flag */
-    uint8_t *rx_buf;         /* main-thread frame reassembly (FRAME_MAX bytes) */
-    int rx_len;              /* bytes of the current frame received so far */
+    /* One outstanding byte keeps libevent readable until the ring is empty. */
+    PTP_WAIT wait;
+    evutil_socket_t wake_rd;
+    evutil_socket_t wake_wr;
 
     /* Address state */
     struct in_addr addr;
@@ -81,19 +80,16 @@ int mqvpn_tun_win_set_mtu(mqvpn_tun_win_t *tun, int mtu);
  * an IPv6 address is set, IPv6. Lives and dies with the adapter. */
 int mqvpn_tun_win_set_metric(mqvpn_tun_win_t *tun, ULONG metric);
 
-/* Start the reader thread that bridges Wintun → socketpair. */
-int mqvpn_tun_win_start_reader(mqvpn_tun_win_t *tun);
+/* Bridge Wintun readiness to the socket-based event loop. */
+int mqvpn_tun_win_start_wait(mqvpn_tun_win_t *tun);
 
-/* Main thread: the next complete packet from the reader thread's pipe,
- * reassembled across partial reads. Returns its length (> 0) with *pkt valid
- * until the next call, 0 if no complete packet is buffered yet, -1 on a pipe
- * error. */
-int mqvpn_tun_win_read(mqvpn_tun_win_t *tun, const uint8_t **pkt);
+/* Called on the tick thread when wake_rd is readable. */
+void mqvpn_tun_win_drain(mqvpn_tun_win_t *tun, mqvpn_client_t *client, int budget);
 
 /* Write a single IP packet to Wintun (called from main thread). */
 int mqvpn_tun_win_write(mqvpn_tun_win_t *tun, const uint8_t *buf, size_t len);
 
-/* Destroy adapter, stop reader, close socketpair. */
+/* Cancel the wait before releasing the session and adapter. */
 void mqvpn_tun_win_destroy(mqvpn_tun_win_t *tun);
 
 #endif /* _WIN32 */

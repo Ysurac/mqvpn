@@ -5,14 +5,14 @@
 # install.sh — mqvpn server setup for Ubuntu/Debian
 #
 # Usage:
-#   curl -fsSL https://github.com/mp0rta/mqvpn/releases/latest/download/install.sh | sudo bash
+#   curl -fsSL https://github.com/mqvpn/mqvpn/releases/latest/download/install.sh | sudo bash
 #   curl -fsSL .../install.sh | sudo bash -s -- --port 10020 --subnet 10.8.0.0/24
 #   curl -fsSL .../install.sh | sudo bash -s -- --uninstall
 #   curl -fsSL .../install.sh | sudo bash -s -- --purge
 
 set -euo pipefail
 
-REPO="mp0rta/mqvpn"
+REPO="mqvpn/mqvpn"
 INSTALL_PREFIX="/usr/local"
 # Local units go to /etc/systemd/system: /lib/systemd/system belongs to dpkg
 # (the mqvpn .deb ships its own units there under /usr).

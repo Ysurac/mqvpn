@@ -20,6 +20,7 @@ on:
     paths:
       - 'android/**'
       - 'scripts/build_android.sh'
+      - 'scripts/ci_install_android_sdk.sh'
       - 'scripts/stage_apk_license_assets.sh'
       - 'LICENSE'
       - 'NOTICE'
@@ -30,6 +31,7 @@ on:
       - 'third_party/xquic'
       - 'third_party/lwip'
       - '.github/workflows/android-repro.yml'
+      - '.github/maven-central-mirror.init.gradle.kts'
       # Toolchain pins live here too; a release-only bump must re-run the gate.
       - '.github/workflows/release.yml'
   workflow_dispatch:
@@ -40,7 +42,7 @@ permissions:
   contents: read
 
 env:
-  NDK_VERSION: "28.2.13676358"
+  NDK_VERSION: "30.0.16248370"
 
 jobs:
   android-repro:
@@ -69,6 +71,13 @@ jobs:
             || fail "NDK pin drift: release.yml has $rel_ndk, this gate has $NDK_VERSION"
           [ "$gradle_ndk" = "$NDK_VERSION" ] \
             || fail "NDK pin drift: sdk-native has $gradle_ndk, this gate has $NDK_VERSION"
+          # The modules whose APKs package native libraries strip them with
+          # their own NDK pin.
+          for m in app sdk-core; do
+            v=$(sed -n 's/.*ndkVersion = "\([^"]*\)".*/\1/p' "android/$m/build.gradle.kts" | head -1)
+            [ "$v" = "$NDK_VERSION" ] \
+              || fail "NDK pin drift: $m has ${v:-no ndkVersion}, this gate has $NDK_VERSION"
+          done
           echo "NDK pin in sync ($NDK_VERSION). BoringSSL is a submodule (single pin)."
 
       - name: Set up JDK 21
@@ -87,15 +96,23 @@ jobs:
           # nondeterminism this gate exists to catch.
           cache-disabled: true
 
-      - name: Install NDK
-        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VERSION}" > /dev/null
+      - name: Install the NDK and CMake
+        # Both builds use them, and download neither
+        # (android.builder.sdkDownload=false); tree B's SDK is read-only.
+        # The script retries an install that is not whole.
+        run: |
+          CMAKE_PIN=$(sed -n 's/^[[:space:]]*version = "\(.*\)"$/\1/p' android/sdk-native/build.gradle.kts)
+          test -n "$CMAKE_PIN" || { echo "CMake version pin not found"; exit 1; }
+          scripts/ci_install_android_sdk.sh "ndk;${NDK_VERSION}" "cmake;${CMAKE_PIN}"
 
       - name: Build tree A on the runner
         # tar -m (not cp -a): extraction-time mtimes, so the trees also differ
         # in file timestamps. --sort differs per tree so directory entries are
         # created in a different order too. --exclude=.git keeps repo metadata
         # out of the build trees. Distinct Gradle homes give full cache
-        # isolation and expose a Gradle-home path leaking into outputs.
+        # isolation and expose a Gradle-home path leaking into outputs. Both
+        # builds fetch Maven Central's files from a mirror of it (see the init
+        # script for why).
         run: |
           set -euo pipefail
           d="$RUNNER_TEMP/repro-a"
@@ -107,7 +124,8 @@ jobs:
           ANDROID_NDK="$ANDROID_HOME/ndk/${NDK_VERSION}" \
             scripts/build_android.sh --abi arm64-v8a > /dev/null
           cd android
-          ./gradlew --no-daemon -q :app:assembleRelease
+          ./gradlew --no-daemon -q --init-script ../.github/maven-central-mirror.init.gradle.kts \
+            -Pandroid.builder.sdkDownload=false :app:assembleRelease
 
       - name: Build tree B in a Debian container
         # Debian with Debian's OpenJDK, mirroring where F-Droid rebuilds us.
@@ -132,7 +150,9 @@ jobs:
               scripts/stage_apk_license_assets.sh
               ANDROID_NDK=/sdk/ndk/'"$NDK_VERSION"' \
                 scripts/build_android.sh --abi arm64-v8a > /dev/null
-              cd android && ./gradlew --no-daemon -q :app:assembleRelease'
+              cd android && ./gradlew --no-daemon -q \
+                --init-script ../.github/maven-central-mirror.init.gradle.kts \
+                -Pandroid.builder.sdkDownload=false :app:assembleRelease'
 
       - name: Compare APKs
         run: |

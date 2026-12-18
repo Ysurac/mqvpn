@@ -8,19 +8,19 @@ mqvpn は MASQUE CONNECT-IP (RFC 9484) と Multipath QUIC をベースとしたL
 
 #### Debian / Ubuntu（deb パッケージ）
 
-`mqvpn` deb にはクライアントとサーバーの両方で使う VPN プログラムが含まれ、`mqvpn-server` deb はサーバーのサービス・NAT 設定・初回設定を追加します。[Releases](https://github.com/mp0rta/mqvpn/releases/latest) から同じバージョンの `mqvpn` と `mqvpn-server` の deb をダウンロードし、両方をインストールします。
+`mqvpn` deb にはクライアントとサーバーの両方で使う VPN プログラムが含まれ、`mqvpn-server` deb はサーバーのサービス・NAT 設定・初回設定を追加します。[Releases](https://github.com/mqvpn/mqvpn/releases/latest) から同じバージョンの `mqvpn` と `mqvpn-server` の deb をダウンロードし、両方をインストールします。
 
 ```bash
 # 最新リリースのバージョンと、このマシンのアーキテクチャ
-V=$(curl -fsSL https://api.github.com/repos/mp0rta/mqvpn/releases/latest \
+V=$(curl -fsSL https://api.github.com/repos/mqvpn/mqvpn/releases/latest \
   | grep -Po '"tag_name": "v\K[^"]+')
 A=$(dpkg --print-architecture)
-B=https://github.com/mp0rta/mqvpn/releases/download/v$V
+B=https://github.com/mqvpn/mqvpn/releases/download/v$V
 curl -fLO $B/mqvpn_${V}_$A.deb -fLO $B/mqvpn-server_${V}_$A.deb
 sudo apt install ./mqvpn_${V}_$A.deb ./mqvpn-server_${V}_$A.deb
 ```
 
-インストール時に証明書・認証キー・設定ファイルを生成し、サーバーを起動して OS 起動時の自動起動も登録します。証明書や設定ファイルがすでにある場合は、そのまま使います。生成される設定ではサーバー側のハイブリッドモードと reorder バッファが有効になっており、クライアント側でも有効にしたときだけ動作します。`AllowClientScheduler = true` も設定されるので、クライアントは自分のダウンロード方向のスケジューラを指定できます。
+インストール時に証明書・認証キー・設定ファイルを生成し、サーバーを起動して OS 起動時の自動起動も登録します。証明書や設定ファイルがすでにある場合は、そのまま使います。生成される設定ではサーバー側の TCP boost（`[Hybrid]`）と reorder バッファが有効になっており、クライアント側でも有効にしたときだけ動作します。`AllowClientScheduler = true` も設定されるので、クライアントは自分のダウンロード方向のスケジューラを指定できます。
 
 インストール時に認証キーと、QR コード付きの接続リンクが表示されます（[クイックスタート](#クイックスタート)を参照）。あとから `sudo mqvpn-server-info` で再表示できます。
 
@@ -44,20 +44,20 @@ sudo env MQVPN_PORT=10020 apt install ./mqvpn_${V}_$A.deb ./mqvpn-server_${V}_$A
 以下を実行すると、バイナリを `/usr/local` にインストールし、deb と同じ証明書・認証キー・設定ファイルを生成します。
 
 ```bash
-curl -fsSL https://github.com/mp0rta/mqvpn/releases/latest/download/install.sh | sudo bash
+curl -fsSL https://github.com/mqvpn/mqvpn/releases/latest/download/install.sh | sudo bash
 ```
 
 `--start` を付けると、サーバーの起動と OS 起動時の自動起動登録も同時に行います。
 
 ```bash
-curl -fsSL https://github.com/mp0rta/mqvpn/releases/latest/download/install.sh \
+curl -fsSL https://github.com/mqvpn/mqvpn/releases/latest/download/install.sh \
     | sudo bash -s -- --start
 ```
 
 ポートやサブネットのカスタマイズもオプションで指定できます。
 
 ```bash
-curl -fsSL https://github.com/mp0rta/mqvpn/releases/latest/download/install.sh \
+curl -fsSL https://github.com/mqvpn/mqvpn/releases/latest/download/install.sh \
     | sudo bash -s -- --start --port 10020 --subnet 10.8.0.0/24
 ```
 
@@ -79,7 +79,7 @@ docker run -d --name mqvpn --restart unless-stopped \
   --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1 \
   --sysctl net.ipv4.conf.all.accept_local=1 \
   -p 443:443/udp -v mqvpn-data:/etc/mqvpn \
-  ghcr.io/mp0rta/mqvpn
+  ghcr.io/mqvpn/mqvpn
 ```
 
 | オプション | 役割 |
@@ -144,7 +144,7 @@ docker rm -f mqvpn
 更新するときは、イメージを取り直してコンテナを作り直します。
 
 ```bash
-docker pull ghcr.io/mp0rta/mqvpn
+docker pull ghcr.io/mqvpn/mqvpn
 docker rm -f mqvpn
 # 上の docker run をもう一度実行します
 ```
@@ -180,12 +180,12 @@ IPv6 を無効にしているホストでは、`--sysctl net.ipv6.conf.all.forwa
 
 ```bash
 docker run --rm -v mqvpn-data:/etc/mqvpn -v "$PWD/server.conf:/in/server.conf:ro" \
-  ghcr.io/mp0rta/mqvpn install -m 600 /in/server.conf /etc/mqvpn/server.conf
+  ghcr.io/mqvpn/mqvpn install -m 600 /in/server.conf /etc/mqvpn/server.conf
 ```
 
 ##### Compose
 
-同じ設定の Compose ファイルは [`packaging/docker/compose.yaml`](https://github.com/mp0rta/mqvpn/blob/main/packaging/docker/compose.yaml) にあります。
+同じ設定の Compose ファイルは [`packaging/docker/compose.yaml`](https://github.com/mqvpn/mqvpn/blob/main/packaging/docker/compose.yaml) にあります。
 
 ::: warning
 どちらのインストール方法でも、サーバーに証明書がない場合は自己署名証明書が生成されます。その証明書のままでも、リンクを使えば安全に接続できます。リンクにサーバーの公開鍵の指紋（「ピン」）が入っていて、クライアントが本物のサーバーかどうかを見分けられるからです。ドメイン名でサーバーを運用したい場合は、Let's Encrypt などの認証局の証明書に置き換えてください。どちらも正式な運用方法です。`--pinned-pubkey` でサーバーの公開鍵を自分でピン留めすることもできます（設定ガイドの `PinnedPubkey` を参照）。`--insecure` はサーバーの確認を一切行わないので、テスト専用です。クライアントの設定ファイルに `Insecure = true` が残っている場合は、ピンやリンクを使うときにその行を削除してください。deb はすでにある証明書をそのまま使います。
@@ -194,24 +194,24 @@ docker run --rm -v mqvpn-data:/etc/mqvpn -v "$PWD/server.conf:/in/server.conf:ro
 
 ### クライアント（Debian / Ubuntu）
 
-[Releases](https://github.com/mp0rta/mqvpn/releases/latest) から `mqvpn` の deb をダウンロードしてインストールします。
+[Releases](https://github.com/mqvpn/mqvpn/releases/latest) から `mqvpn` の deb をダウンロードしてインストールします。
 
 ```bash
 # 最新リリースのバージョンと、このマシンのアーキテクチャ
-V=$(curl -fsSL https://api.github.com/repos/mp0rta/mqvpn/releases/latest \
+V=$(curl -fsSL https://api.github.com/repos/mqvpn/mqvpn/releases/latest \
   | grep -Po '"tag_name": "v\K[^"]+')
 A=$(dpkg --print-architecture)
-curl -fLO https://github.com/mp0rta/mqvpn/releases/download/v$V/mqvpn_${V}_$A.deb
+curl -fLO https://github.com/mqvpn/mqvpn/releases/download/v$V/mqvpn_${V}_$A.deb
 sudo apt install ./mqvpn_${V}_$A.deb
 ```
 
 ### Windows クライアント
 
-Windows amd64 / arm64 向けにビルド済みバイナリを配布しています。[Releases](https://github.com/mp0rta/mqvpn/releases/latest) から `mqvpn_<VERSION>_windows_<ARCH>.zip` をダウンロードし、展開して同梱の `README.txt` に従ってください（管理者 PowerShell 必須）。
+Windows amd64 / arm64 向けにビルド済みバイナリを配布しています。[Releases](https://github.com/mqvpn/mqvpn/releases/latest) から `mqvpn_<VERSION>_windows_<ARCH>.zip` をダウンロードし、展開して同梱の `README.txt` に従ってください（管理者 PowerShell 必須）。
 
 ### macOS クライアント
 
-Apple silicon (arm64) 向けにビルド済みバイナリを配布しています。[Releases](https://github.com/mp0rta/mqvpn/releases/latest) から `mqvpn_<VERSION>_darwin_arm64.tar.gz` をダウンロードし、展開して同梱の `README.txt` に従ってください（sudo 必須）。
+Apple silicon (arm64) 向けにビルド済みバイナリを配布しています。[Releases](https://github.com/mqvpn/mqvpn/releases/latest) から `mqvpn_<VERSION>_darwin_arm64.tar.gz` をダウンロードし、展開して同梱の `README.txt` に従ってください（sudo 必須）。
 
 ### ソースからビルド
 
@@ -273,7 +273,7 @@ sudo mqvpn --mode client --server YOUR_SERVER:443 \
 `--pin`（設定ファイルでは `[Server]` セクションの `Pin`）はリンクに入っているピンです。サーバーが認証局の証明書を使っている場合は省略してください。`--insecure`（または `Insecure = true`）は「サーバーを一切確認しない」という意味で、テスト専用です。ピンとは併用できず、両方を指定すると mqvpn は起動しません。
 
 ::: tip
-`--path` を指定しない場合、クライアントはデフォルトインターフェースを使います（シングルパス）。マルチパスには2つ以上の `--path` が必要です。詳しくは[マルチパス](./multipath)を参照してください。
+Linux では、`--path` を指定しない場合、クライアントはデフォルトインターフェースを使います（シングルパス）。Windows では `--path "Ethernet"` のように必ず指定します。マルチパスには2つ以上の `--path` が必要です。詳しくは[マルチパス](./multipath)を参照してください。
 :::
 
 ::: warning

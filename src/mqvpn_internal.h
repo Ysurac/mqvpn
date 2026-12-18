@@ -14,6 +14,8 @@
 #include "reorder.h"           /* mqvpn_reorder_config_t embedded in the builder config */
 #include "hybrid/classifier.h" /* mqvpn_hybrid_config_t embedded in the builder config */
 #include "cert_pin.h"          /* MQVPN_MAX_PINNED_PUBKEYS / MQVPN_PIN_LEN */
+#include "mqvpn_negotiated.h" /* mqvpn_negotiated_t, shared with the iOS bridging header */
+#include "mqvpn_path_fail.h"  /* mqvpn_path_fail_t, shared with path_entry_internal.h */
 #include <stdbool.h>
 
 /* ─── Constants ─── */
@@ -121,9 +123,11 @@ struct mqvpn_config_s {
     int server_port;
     char auth_key[256];
     char auth_username[64]; /* client-only: name to send in x-user header */
-    char user_names[MQVPN_MAX_USERS][64];
-    char user_keys[MQVPN_MAX_USERS][256];
-    char user_fixed_ips[MQVPN_MAX_USERS][20]; /* "" = dynamic, "x.x.x.x" = pinned */
+    struct {
+        char name[64];
+        char key[256];
+        uint32_t ip4; /* fixed tunnel IPv4, network order; 0 = from the pool */
+    } users[MQVPN_MAX_USERS];
     int n_users;
     int insecure;
     /* Client: server SPKI SHA-256 pins (PinnedPubkey); n == 0 = no pinning. */
@@ -251,9 +255,7 @@ struct mqvpn_config_s {
 
     /* Server-only: persisted per-(user,iface) weight/dscp_mask overrides —
      * see mqvpn_config_add_path_policy() / config.h's mqvpn_path_policy_t
-     * (this file's JSON-parsing counterpart). Parallel arrays, mirroring
-     * user_names/user_keys/user_fixed_ips above rather than an
-     * array-of-struct, for the same reason those are parallel arrays.
+     * (this file's JSON-parsing counterpart). Parallel arrays.
      * Consulted in mqvpn_server.c's svr_connect_ip_on_body() the first time
      * a connection announces a PATH_LABEL for a matching iface. */
     char path_policy_user[MQVPN_MAX_PATH_POLICY][64];
@@ -371,7 +373,7 @@ MQVPN_INTERNAL const char *mqvpn_path_state_label(int state);
 /* ── Redundant-mode client test hooks (tests/test_api.c) ──
  * The fixture gives the connection masque_stream_id 4.
  * The send stub stands in for every xquic datagram send of the ingress →
- * lane decision → tun_send_datagram sequence: a pinned copy gets the slot's
+ * lane decision → mqvpn_dgram_tx_send sequence: a pinned copy gets the slot's
  * xquic path id, the ordinary (non-pinned) send gets UINT64_MAX. Returns the
  * xquic send result (0 or -XQC_*). */
 typedef int (*mqvpn_test_send_fn)(void *ud, uint64_t xqc_path_id, const uint8_t *frame,
@@ -436,6 +438,10 @@ MQVPN_INTERNAL int mqvpn_client_test_force_validating_then_remove(
 MQVPN_INTERNAL int mqvpn_client_test_force_validating(mqvpn_client_t *c,
                                                       mqvpn_path_handle_t handle,
                                                       uint64_t xqc_path_id);
+/* Dispatches VALIDATION_OK (target ACTIVE) on the slot, as the validation
+ * poll does; pairs with mqvpn_client_test_force_validating. */
+MQVPN_INTERNAL void mqvpn_client_test_validation_ok(mqvpn_client_t *c,
+                                                    mqvpn_path_handle_t h);
 MQVPN_INTERNAL int mqvpn_client_test_abandon_due(mqvpn_client_t *c,
                                                  mqvpn_path_handle_t handle);
 MQVPN_INTERNAL int
@@ -466,6 +472,13 @@ MQVPN_INTERNAL int mqvpn_client_test_conn_tunnel_ok(const mqvpn_client_t *c);
 MQVPN_INTERNAL int mqvpn_client_test_set_shutting_down(mqvpn_client_t *c, int v);
 MQVPN_INTERNAL int mqvpn_client_test_scan_headers(mqvpn_client_t *c, const char **names,
                                                   const char **values, int n);
+#ifdef MQVPN_HYBRID_TCP_LANE_ENABLED
+/* The :status of one mqvpn-tcp response, as the TCP lane's header handler
+ * notes it, on the test connection; whether a 501 was seen on it (-1 without
+ * a connection). */
+MQVPN_INTERNAL void mqvpn_client_test_tcp_note_status(mqvpn_client_t *c, int status);
+MQVPN_INTERNAL int mqvpn_client_test_conn_tcp_refused(const mqvpn_client_t *c);
+#endif
 MQVPN_INTERNAL int mqvpn_client_test_conn_peer_reorder(const mqvpn_client_t *c);
 MQVPN_INTERNAL int mqvpn_client_test_conn_peer_dedup(const mqvpn_client_t *c);
 MQVPN_INTERNAL int mqvpn_client_test_set_dedup_advertised(mqvpn_client_t *c, int v);
@@ -595,6 +608,34 @@ MQVPN_INTERNAL int mqvpn_client_get_reorder_stats(const mqvpn_client_t *c,
  *   MQVPN_ERR_INVALID_ARG -> bad arguments */
 MQVPN_INTERNAL int mqvpn_client_get_info(const mqvpn_client_t *c,
                                          mqvpn_client_info_t *out);
+/* Whether reorder and the TCP lane (hybrid) are in effect on the current
+ * connection; the types and their meaning are in mqvpn_negotiated.h. Read by
+ * status.get. 0: *out filled (valid may be 0). -1: NULL argument. */
+MQVPN_INTERNAL int mqvpn_client_get_negotiated(const mqvpn_client_t *c,
+                                               mqvpn_negotiated_t *out);
+
+/* 1 from the handshake watchdog firing until the next connection attempt
+ * starts or the tunnel is established, unless a failure was already reported
+ * for that connection (it stays 0 then); *stalled (may be NULL) is then the
+ * handle of the path the handshake ran on. Reads fields only and drives
+ * nothing, so it is safe to call from a callback. The watchdog's close still
+ * fires tunnel_closed(MQVPN_ERR_CLOSED), not MQVPN_ERR_TIMEOUT: Android takes
+ * any other reason as terminal and stops reconnecting (SessionStateMachine.kt
+ * tunnelClosed), so the timeout travels through this getter instead. */
+MQVPN_INTERNAL int mqvpn_client_handshake_timed_out(const mqvpn_client_t *c,
+                                                    mqvpn_path_handle_t *stalled);
+
+/* Why a path did not come up or was closed (mqvpn_path_fail.h). 0: filled.
+ * -1: unknown handle or NULL (nothing written). reason is
+ * meaningful for DROPPED only; status is the path's current public status
+ * (the platform keeps no mirror of it, and mqvpn_client_get_paths() calls
+ * into xquic). Reads fields only and drives nothing, so it is safe to call
+ * from a callback. */
+MQVPN_INTERNAL int mqvpn_client_get_path_fail(const mqvpn_client_t *c,
+                                              mqvpn_path_handle_t h,
+                                              mqvpn_path_fail_t *fail,
+                                              mqvpn_platform_reason_t *reason,
+                                              mqvpn_path_status_t *status);
 
 /* Per-client snapshot of per-path reinjection TX byte counters
  * (xqc_path_metrics_t.path_send_reinject_bytes). INTERNAL — not in public

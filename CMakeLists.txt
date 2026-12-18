@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.10)
-project(mqvpn VERSION 0.22.0.20261208 LANGUAGES C)
+project(mqvpn VERSION 0.24.0.20261218 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -79,6 +79,12 @@ int main(void) { return 0; }" MQVPN_FORTIFY_ALREADY_SET)
             $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>,$<CONFIG:MinSizeRel>>:_FORTIFY_SOURCE=2>)
     endif()
 endif()
+# The mobile reactor test's seam: the reactor calls these by the __wrap_
+# names when it is compiled for test_mobile_reactor (Linux and macOS).
+set(MOBILE_REACTOR_SEAM
+    mqvpn_client_get_interest=__wrap_mqvpn_client_get_interest
+    mqvpn_client_on_tun_packet=__wrap_mqvpn_client_on_tun_packet
+    mqvpn_bind_posix_path_drain=__wrap_mqvpn_bind_posix_path_drain)
 
 # ---------- xquic ----------
 # xquic has its own complex build system (SSL dependency, etc).
@@ -315,6 +321,7 @@ set(MQVPN_LIB_SOURCES
     src/redundant_tx.c
     src/dedup_rx.c
     src/dgram_fq.c
+    src/dgram_tx.c
     src/addr_pool.c
     src/auth.c
     src/cert_pin.c
@@ -627,6 +634,18 @@ if(NOT ANDROID_CROSS_COMPILE)
     endif()
 endif()
 
+# ---------- mqvpn_mobile_reactor: the iOS extension's reactor ----------
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    # Platform code: kept out of mqvpn_lib, which has no event loop.
+    add_library(mqvpn_mobile_reactor STATIC
+        src/platform/mobile/reactor.c
+        src/platform/mobile/reactor_darwin.c
+        src/platform/mobile/utun_fd.c)
+    target_include_directories(mqvpn_mobile_reactor PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/include)
+endif()
+
 # Everything below requires libevent and a platform layer — skip for Android
 if(NOT ANDROID_CROSS_COMPILE)
 
@@ -788,6 +807,18 @@ if(BUILD_TESTING)
         ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
     target_link_libraries(test_bind_winsock ws2_32)
     add_test(NAME test_bind_winsock COMMAND test_bind_winsock)
+    # Real Windows wake events and loopback sockets, no adapter or admin rights.
+    add_executable(test_wintun tests/test_wintun.c src/platform/windows/mgmt_win_charset.c src/log.c)
+    target_include_directories(test_wintun PRIVATE
+        ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/platform/windows
+        ${WINTUN_INCLUDE_DIR})
+    if(Libevent_FOUND)
+        target_link_libraries(test_wintun libevent::core ws2_32 iphlpapi ole32)
+    else()
+        target_include_directories(test_wintun PRIVATE ${EVENT_INCLUDE_DIR})
+        target_link_libraries(test_wintun ${EVENT_LIB} ws2_32 iphlpapi ole32)
+    endif()
+    add_test(NAME test_wintun COMMAND test_wintun)
     # Re-add decision shared with the POSIX path monitors (header only; own
     # checks, not assert(), so the Release CI build is fine).
     add_executable(test_path_readd tests/test_path_readd.c)
@@ -862,7 +893,7 @@ if(BUILD_TESTING)
     endforeach()
     if(MSVC)
         # same gate as the product build; target-scoped options are not inherited
-        foreach(t test_cert_identity test_cert_verify_win test_bind_winsock test_path_readd test_path_line test_clock_source test_mgmt_win_charset test_mgmt_group test_log_file
+        foreach(t test_cert_identity test_cert_verify_win test_bind_winsock test_wintun test_path_readd test_path_line test_clock_source test_mgmt_win_charset test_mgmt_group test_log_file
                   test_cmp_error test_cmp_endpoint test_mgmt_dispatch test_mgmt_session test_mgmt_status test_mgmt_paths test_mgmt_stats test_mgmt_events test_mgmt_obs test_mgmt_provider_common test_mgmt_conn test_session_ctl mgmt_endpoint_host mgmt_raw_client)
             target_compile_options(${t} PRIVATE /WX /utf-8)
             target_compile_definitions(${t} PRIVATE _CRT_SECURE_NO_WARNINGS)
@@ -1094,6 +1125,29 @@ if(BUILD_TESTING)
     set_target_properties(test_conn_settings PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
     add_test(NAME test_conn_settings COMMAND test_conn_settings)
+
+    # The mobile reactor's kqueue half (the iOS extension's) with the utun
+    # lookup, from the Linux test's source; keep in sync with the Linux twin
+    # (the test_mobile_reactor block in the Linux branch below). Linked like
+    # test_conn_settings.
+    add_library(test_mobile_reactor_objs OBJECT
+        src/platform/mobile/reactor.c
+        src/platform/mobile/reactor_darwin.c
+        src/platform/mobile/utun_fd.c)
+    target_compile_definitions(test_mobile_reactor_objs PRIVATE ${MOBILE_REACTOR_SEAM})
+    target_include_directories(test_mobile_reactor_objs PRIVATE
+        ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_SOURCE_DIR}/src/platform/mobile)
+    add_executable(test_mobile_reactor tests/test_mobile_reactor.c
+        $<TARGET_OBJECTS:test_mobile_reactor_objs>)
+    target_include_directories(test_mobile_reactor PRIVATE
+        ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_SOURCE_DIR}/src/platform/mobile)
+    target_link_libraries(test_mobile_reactor mqvpn_lib ${XQUIC_LIB} ${SSL_LIB}
+                          ${CRYPTO_LIB} c++)
+    set_target_properties(test_mobile_reactor PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+    add_test(NAME test_mobile_reactor COMMAND test_mobile_reactor)
 endif()
 
 else() # NOT WIN32, NOT APPLE — Linux
@@ -1235,6 +1289,10 @@ if(BUILD_TESTING)
     # unconditionally alongside the profile check rather than behind the lane.
     add_test(NAME check_bssl_build_guard
              COMMAND bash ${CMAKE_SOURCE_DIR}/tests/check_bssl_build_guard.sh)
+    # CI-script test, likewise: the Android SDK installer of the android jobs
+    # against a fake sdkmanager in a temp dir. No SDK, no network.
+    add_test(NAME check_ci_install_android_sdk
+             COMMAND bash ${CMAKE_SOURCE_DIR}/tests/check_ci_install_android_sdk.sh)
 
     # Committed certificate fixtures must be one consistent set (openssl
     # verify on the DER files + the exact patched bytes the identity tests
@@ -1385,16 +1443,27 @@ if(BUILD_TESTING)
     set_target_properties(test_bind_posix_socket PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
     add_test(NAME test_bind_posix_socket COMMAND test_bind_posix_socket)
 
-    # The Android platform's reactor (src/platform/android/, platform code:
+    # The mobile platforms' reactor (src/platform/mobile/, platform code:
     # never in MQVPN_LIB_SOURCES) over real loopback sockets, a real
-    # unconnected client and the archive's own posix bind — no seam, so the
-    # bind sources are not re-listed. Linux only: eventfd.
-    add_executable(test_android_reactor tests/test_android_reactor.c
-                   src/platform/android/reactor.c)
-    target_include_directories(test_android_reactor PRIVATE src include src/platform/android)
-    target_link_libraries(test_android_reactor mqvpn_lib ${XQUIC_LIB} ${SSL_LIB} ${CRYPTO_LIB} pthread dl m stdc++)
-    set_target_properties(test_android_reactor PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
-    add_test(NAME test_android_reactor COMMAND test_android_reactor)
+    # unconnected client and the archive's own posix bind (the bind's own
+    # test seam stays off, so its sources are not re-listed). The TUN cases
+    # wrap three library calls for what an unconnected client cannot produce
+    # (backpressure, a callback fired inside a drain); each wrapper is the
+    # real function unless a case arms it. The Linux half here (eventfd and
+    # poll()); the macOS test below in the APPLE branch runs the kqueue half
+    # from the same source. The reactor objects alone are compiled with
+    # MOBILE_REACTOR_SEAM: Apple's linker has no --wrap.
+    add_library(test_mobile_reactor_objs OBJECT
+                src/platform/mobile/reactor.c
+                src/platform/mobile/reactor_linux.c)
+    target_compile_definitions(test_mobile_reactor_objs PRIVATE ${MOBILE_REACTOR_SEAM})
+    target_include_directories(test_mobile_reactor_objs PRIVATE src include src/platform/mobile)
+    add_executable(test_mobile_reactor tests/test_mobile_reactor.c
+                   $<TARGET_OBJECTS:test_mobile_reactor_objs>)
+    target_include_directories(test_mobile_reactor PRIVATE src include src/platform/mobile)
+    target_link_libraries(test_mobile_reactor mqvpn_lib ${XQUIC_LIB} ${SSL_LIB} ${CRYPTO_LIB} pthread dl m stdc++)
+    set_target_properties(test_mobile_reactor PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+    add_test(NAME test_mobile_reactor COMMAND test_mobile_reactor)
 
     # Kernel-backed UDP GSO/GRO round trip (issue #167): built WITHOUT
     # MQVPN_OFFLOAD_TEST_SEAM, so every syscall is the real one — this pins
@@ -1522,8 +1591,11 @@ if(BUILD_TESTING)
     # mqvpn_client.c (via tests/mbt_client_tu.c, against the scripted fake
     # xquic) and path_state_machine.c, both with asserts on; never mqvpn_lib's.
     set(MBT_LIB_SOURCES ${MQVPN_LIB_SOURCES})
+    # src/dgram_tx.c: unused by this fork's client and server; built it would
+    # pull in xquic's real h3 conn, which clashes with the fake.
     list(REMOVE_ITEM MBT_LIB_SOURCES src/mqvpn_client.c src/mqvpn_server.c
-         src/path_state_machine.c ${CMAKE_SOURCE_DIR}/src/hybrid/tcp_egress.c)
+         src/path_state_machine.c ${CMAKE_SOURCE_DIR}/src/hybrid/tcp_egress.c
+         src/dgram_tx.c)
     add_executable(test_path_slot_mbt tests/test_path_slot_mbt.c tests/mbt_client_tu.c
         tests/fake_xquic.c tests/fake_transport.c src/path_state_machine.c
         ${MBT_LIB_SOURCES} ${MQVPN_BIND_SOURCES})
@@ -1859,13 +1931,15 @@ foreach(_comp runtime server)
             DIRECTORY_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
                                   GROUP_READ GROUP_EXECUTE)
 endforeach()
-# Resident client for a desktop GUI; not enabled by the package.
+# Resident client for a desktop GUI. Component desktop is in no deb: the
+# mqvpn-desktop deb carries its own mqvpn and takes these two files from the
+# release tarball.
 configure_file(systemd/mqvpn-desktop.service.in
     ${CMAKE_BINARY_DIR}/systemd/mqvpn-desktop.service @ONLY)
 install(FILES ${CMAKE_BINARY_DIR}/systemd/mqvpn-desktop.service
-    DESTINATION lib/systemd/system COMPONENT runtime)
+    DESTINATION lib/systemd/system COMPONENT desktop)
 install(FILES packaging/desktop/desktop-linux.conf
-    DESTINATION share/mqvpn RENAME desktop.conf COMPONENT runtime)
+    DESTINATION share/mqvpn RENAME desktop.conf COMPONENT desktop)
 install(FILES packaging/sysusers.d/mqvpn.conf
     DESTINATION lib/sysusers.d COMPONENT runtime)
 install(FILES systemd/client.conf.example systemd/client.json.example
@@ -1955,7 +2029,7 @@ if(DPKG_CMD)
     set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
     set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "${DPKG_ARCH}")
     set(CPACK_DEBIAN_PACKAGE_MAINTAINER "mp0rta")
-    set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/mp0rta/mqvpn")
+    set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/mqvpn/mqvpn")
     set(CPACK_DEBIAN_PACKAGE_SECTION "net")
     # Policy modes: 0755 for maintainer scripts, 0644 for templates.
     set(CPACK_DEBIAN_PACKAGE_CONTROL_STRICT_PERMISSION TRUE)
@@ -1968,6 +2042,9 @@ if(DPKG_CMD)
     set(CPACK_DEBIAN_RUNTIME_PACKAGE_SHLIBDEPS ON)
     # Not Recommends: apt installs those by default, and this one starts a server.
     set(CPACK_DEBIAN_RUNTIME_PACKAGE_SUGGESTS "mqvpn-server")
+    # An mqvpn-desktop deb before 0.2.0 runs mqvpn-desktop.service from this
+    # package, which no longer has it; from 0.2.0 it has its own.
+    set(CPACK_DEBIAN_RUNTIME_PACKAGE_BREAKS "mqvpn-desktop (<< 0.2.0~)")
     set(CPACK_DEBIAN_RUNTIME_DESCRIPTION
         "Multipath QUIC VPN using MASQUE CONNECT-IP (RFC 9484)")
     configure_file(packaging/postinst ${CMAKE_BINARY_DIR}/packaging/postinst @ONLY)

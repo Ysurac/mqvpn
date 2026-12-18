@@ -43,6 +43,9 @@ mqvpn_reorder_rx_t *mqvpn_reorder_rx_new(const mqvpn_reorder_config_t *cfg,
                                          uint64_t hash_seed,
                                          mqvpn_reorder_deliver_fn deliver,
                                          void *deliver_ctx);
+/* Safe from inside a deliver (a deliver can end the owner's session): the
+ * engine then delivers nothing more and is released when the on_packet or tick
+ * call returns. */
 void mqvpn_reorder_rx_free(mqvpn_reorder_rx_t *rx);
 
 /*

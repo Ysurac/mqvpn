@@ -14,7 +14,7 @@ hero:
       link: /ja/guide/getting-started
     - theme: alt
       text: GitHub で見る
-      link: https://github.com/mp0rta/mqvpn
+      link: https://github.com/mqvpn/mqvpn
 
 features:
   - icon: 🔄
@@ -22,7 +22,7 @@ features:
     details: パスが切り替わっても接続を維持し、複数パスを束ねて安定性を高め、帯域を有効に使います。
   - icon: 🖥️
     title: マルチプラットフォーム
-    details: Linux（クライアント・サーバー）、Windows（クライアント）、macOS（クライアント）、Android/Kotlin、iOS（開発中）に対応。
+    details: Linux（クライアント・サーバー）、Windows（クライアント）、macOS（クライアント）、Android/Kotlin、iOS（実験的）に対応。
   - icon: 🏗️
     title: QUIC + MASQUE ベース
     details: オープンなインターネット標準上に構築された、モダンな VPN アーキテクチャ。

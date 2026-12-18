@@ -13,6 +13,7 @@
 #endif
 
 #include "addr_pool.h"         /* MQVPN_ADDR_POOL_MAX */
+#include "user_spec.h"         /* mqvpn_user_spec_t */
 #include "reorder.h"           /* mqvpn_reorder_config_t (INI [Reorder] bridge) */
 #include "hybrid/classifier.h" /* mqvpn_hybrid_config_t (INI [Hybrid] bridge) */
 
@@ -46,10 +47,8 @@ typedef struct mqvpn_server_cfg_s {
                        5=wlb_udp_pin,  6=wrtt, 7=wrr, 8=redundant, 9=dscp */
     int fec_enable; /* 1=enable FEC */
     int fec_scheme; /* 0=reed_solomon, 1=xor, 2=packet_mask, 3=galois_calculation */
-    const char *auth_key; /* PSK for client authentication (NULL = no auth) */
-    const char *user_names[MQVPN_ADDR_POOL_MAX];
-    const char *user_keys[MQVPN_ADDR_POOL_MAX];
-    const char *user_fixed_ips[MQVPN_ADDR_POOL_MAX]; /* NULL/"" = dynamic, else pinned */
+    const char *auth_key;           /* PSK for client authentication (NULL = no auth) */
+    const mqvpn_user_spec_t *users; /* n_users entries, owned by the caller */
     int n_users;
     int max_clients;           /* max concurrent clients, 1..254 (default 253) */
     int max_sessions_per_user; /* per-credential session cap (0 = unlimited) */
@@ -82,9 +81,8 @@ typedef struct mqvpn_server_cfg_s {
                                    * 0 = never push (pre-existing behavior) */
     /* [Multipath] persisted per-(user,iface) weight/dscp_mask overrides;
      * JSON "path_policy" array only (config.h), no CLI/INI equivalent.
-     * Matches MQVPN_CONFIG_MAX_PATH_POLICY (config.h), hardcoded here the
-     * same way user_names/user_keys above mirror MQVPN_MAX_USERS
-     * without including that header (main.c asserts both). */
+     * Matches MQVPN_CONFIG_MAX_PATH_POLICY (config.h), hardcoded here so
+     * this header does not include config.h (main.c asserts it). */
     mqvpn_path_policy_entry_t path_policy[128];
     int n_path_policy;
     int tun_offload; /* [Advanced] TunOffload; default 1 */

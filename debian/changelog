@@ -1,3 +1,29 @@
+mqvpn (0.24.0+20261218-1) UNRELEASED; urgency=medium
+
+  * Merge of upstream 0.23.0 and 0.24.0 (up to 42ddc270).
+  * feat(mgmt): the client management API reports whether reorder and
+    TCP boost are in effect, and why a connection attempt or a path
+    failed.
+  * fix(client): a client that runs out of path IDs (the server grants no
+    more within 15 s) reconnects, so new paths can join again.
+  * fix(client): a connection attempt whose CONNECTION_CLOSE cannot be
+    sent is ended at once, and nothing more is sent into a connection
+    that is closing.
+  * fix(client): the session's received bytes are counted at the socket,
+    for every lane; a failing path's send errors are logged at most once
+    per interval.
+  * fix(server): a session ends when its client closes the connection;
+    remove_user ends the user's session the same way.
+  * Users are kept as one name/key/fixed-IP entry each (upstream #631);
+    the fork's 254-user limit is kept.
+  * Android and iOS read the TUN in the native reactor; Windows drains
+    the Wintun ring on the event loop (both from upstream).
+  * xquic: bump to 68ab102 (mqvpn-omr-main; mqvpn-main 94eca5a): WLB
+    keeps its flow pins when a path returns and rebalances them by
+    weight; this replaces the fork's recovery_prefer.
+
+ -- mqvpn maintainers <maintainers@example.com>  Fri, 18 Dec 2026 12:00:00 +0100
+
 mqvpn (0.22.0+20261208-1) UNRELEASED; urgency=medium
 
   * Merge of upstream 0.22.0 (up to 86cd2a9).
@@ -38,6 +64,11 @@ mqvpn (0.22.0+20261208-1) UNRELEASED; urgency=medium
     removing it".
   * fix: a client setting the library refuses stops the client, naming
     the setting, instead of running on the default.
+  * fix(control): get_status on a client's control socket returns empty
+    vpn_ip and vpn_ip6 fields instead of leftover memory.
+  * fix(packaging): the CPack debs are split again into mqvpn,
+    mqvpn-server and mqvpn-dev, as announced for 0.20.0; the split was
+    lost in that merge.
   * xquic: bump to 2e46cc5 (mqvpn-omr-main; mqvpn-main b1fbf64): the
     MASQUE datagram framing takes the Context ID.
   * libmqvpn-dev no longer ships libmqvpn.a (upstream stopped installing

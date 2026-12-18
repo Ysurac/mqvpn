@@ -4,6 +4,8 @@
 package com.mqvpn.sdk.core
 
 import com.mqvpn.sdk.core.model.MqvpnConfig
+import com.mqvpn.sdk.core.model.Negotiated
+import com.mqvpn.sdk.core.model.Negotiation
 import com.mqvpn.sdk.core.model.ReorderStats
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -11,8 +13,8 @@ import org.junit.Test
 
 /**
  * A destroyed tunnel (client handle 0) answers every call without a JNI
- * call: a task queued behind the cleanup that destroyed the client (a TUN
- * batch, say) must never reach a freed pointer. Reaching NativeBridge here
+ * call: a task queued behind the cleanup that destroyed the client (a path
+ * event, say) must never reach a freed pointer. Reaching NativeBridge here
  * would throw UnsatisfiedLinkError in the unit-test JVM, so "no exception"
  * is the proof.
  */
@@ -24,16 +26,16 @@ class MqvpnTunnelTest {
         assertEquals(MqvpnTunnel.ERR_INVALID_STATE, t.setServerAddr("h", 1))
         assertEquals(MqvpnTunnel.ERR_INVALID_STATE, t.connect())
         assertEquals(MqvpnTunnel.ERR_INVALID_STATE, t.disconnect())
-        assertEquals(MqvpnTunnel.ERR_INVALID_STATE, t.setTunActive(true, 3))
+        assertEquals(MqvpnTunnel.ERR_INVALID_STATE, t.setTun(3))
         assertEquals(-1L, t.addPath(5, "wlan0"))
         assertEquals(MqvpnTunnel.ERR_INVALID_STATE, t.removePath(1L))
         assertEquals(MqvpnTunnel.ERR_INVALID_STATE, t.pathReleased(1L))
-        assertEquals(MqvpnTunnel.ERR_INVALID_STATE, t.onTunPacket(ByteArray(4), 0, 4))
         assertEquals(MqvpnTunnel.ERR_INVALID_STATE, t.tick())
         assertEquals(6, t.getState()) // CLOSED
         assertTrue(t.getPaths().isEmpty())
         assertEquals(0L, t.getStats().bytesTx)
         assertEquals(MqvpnTunnel.Interest(0, false, false), t.getInterest())
+        assertEquals(Negotiated(null, null), t.getNegotiated())
         // With reorder enabled getReorderStats() passes its own short-circuit
         // and reaches the handle-0 check: an empty ReorderStats, no JNI.
         val reorder = TestReflection.createDummyTunnel(reorderEnabled = true)
@@ -68,15 +70,6 @@ class MqvpnTunnelTest {
     }
 
     @Test
-    fun `onTunPacket rejects a slice outside the array without JNI`() {
-        assertEquals(MqvpnTunnel.ERR_INVALID_ARG, t.onTunPacket(ByteArray(4), -1, 2))
-        assertEquals(MqvpnTunnel.ERR_INVALID_ARG, t.onTunPacket(ByteArray(4), 0, 0))
-        assertEquals(MqvpnTunnel.ERR_INVALID_ARG, t.onTunPacket(ByteArray(4), 0, 5))
-        assertEquals(MqvpnTunnel.ERR_INVALID_ARG, t.onTunPacket(ByteArray(4), 3, 2))
-        assertEquals(MqvpnTunnel.ERR_INVALID_ARG, t.onTunPacket(ByteArray(4), Int.MAX_VALUE, 1))
-    }
-
-    @Test
     fun `destroy on a destroyed tunnel is a no-op`() {
         t.destroy()
         t.destroy()
@@ -95,5 +88,20 @@ class MqvpnTunnelTest {
     @Test
     fun `decodeReorderStats of a stale 7-entry array is the empty default`() {
         assertEquals(ReorderStats(), decodeReorderStats(LongArray(7) { 1L }))
+    }
+
+    @Test
+    fun `decodeNegotiated of an invalid result is unknown for both`() {
+        assertEquals(Negotiated(null, null), decodeNegotiated(intArrayOf(0, 0, 0)))
+        assertEquals(Negotiated(null, null), decodeNegotiated(intArrayOf(1, 1)))
+    }
+
+    @Test
+    fun `decodeNegotiated maps mqvpn_neg_t in the order valid, reorder, hybrid`() {
+        assertEquals(
+            Negotiated(Negotiation.REFUSED, Negotiation.ON),
+            decodeNegotiated(intArrayOf(1, 2, 1)),
+        )
+        assertEquals(Negotiated(Negotiation.ON, null), decodeNegotiated(intArrayOf(1, 1, 3)))
     }
 }

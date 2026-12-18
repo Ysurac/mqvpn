@@ -28,6 +28,7 @@
 #  include "platform_windows.h"
 #  include "mgmt_win_charset.h"
 #  include <winsock2.h>
+#  include <ipexport.h> /* MAX_ADAPTER_NAME: the longest name Wintun takes, + 1 */
 #elif defined(__APPLE__)
 #  include "platform_darwin.h"
 #  include "status.h"
@@ -43,10 +44,11 @@
 #include <string.h>
 #include <getopt.h>
 
-_Static_assert(sizeof(((mqvpn_server_cfg_t *)0)->user_names) /
-                       sizeof(((mqvpn_server_cfg_t *)0)->user_names[0]) ==
-                   MQVPN_MAX_USERS,
-               "vpn_server.h user arrays must match MQVPN_MAX_USERS (libmqvpn.h)");
+_Static_assert(
+    sizeof(((mqvpn_server_cfg_t *)0)->path_policy) /
+            sizeof(((mqvpn_server_cfg_t *)0)->path_policy[0]) ==
+        MQVPN_CONFIG_MAX_PATH_POLICY,
+    "vpn_server.h path_policy must match MQVPN_CONFIG_MAX_PATH_POLICY (config.h)");
 
 #ifndef MQVPN_GIT_COMMIT
 #  define MQVPN_GIT_COMMIT "unknown"
@@ -257,9 +259,7 @@ struct cli_args {
     int show_link;
     const char *host_str;
     const char *link_user;
-    char user_names[MQVPN_CONFIG_MAX_USERS][64];
-    char user_keys[MQVPN_CONFIG_MAX_USERS][256];
-    char user_ips[MQVPN_CONFIG_MAX_USERS][16];
+    mqvpn_user_spec_t users[MQVPN_CONFIG_MAX_USERS];
     int n_users;
     int genkey;
     const char *log_level_str;
@@ -291,6 +291,11 @@ struct cli_args {
     int status_mode;
     const char *log_file;
     int service; /* --service (Windows builds only) */
+#ifdef _WIN32
+    /* tun_name and path_ifaces as UTF-8: argv is in the ANSI code page */
+    char tun_name_buf[MQVPN_CONFIG_IFNAME_MAX];
+    char path_bufs[MQVPN_MAX_PATH_IFACES][MQVPN_CONFIG_IFNAME_MAX];
+#endif
 };
 
 /* An empty command line: nothing passed. */
@@ -314,6 +319,25 @@ cli_args_init(struct cli_args *cli)
         .push_path_labels = -1,
     };
 }
+
+#ifdef _WIN32
+/* *name, from argv in the ANSI code page, as UTF-8 in buf, and *name pointed
+ * at buf. -1 after printing the error when it is longer than an adapter name or
+ * not valid in the code page (the converter does not say which). */
+static int
+win_name_arg(const char **name, char *buf, size_t len, const char *what)
+{
+    mgmt_win_acp_to_utf8(*name, buf, len);
+    if ((*name)[0] && !buf[0]) {
+        fprintf(stderr,
+                "error: %s name is too long or is not valid in the system code page\n",
+                what);
+        return -1;
+    }
+    *name = buf;
+    return 0;
+}
+#endif
 
 /* Fills *cli from argv, then applies the rules that involve only the command
  * line. Returns -1 to go on, or the exit code: 0 after --version or --help,
@@ -424,31 +448,31 @@ parse_args(int argc, char *argv[], struct cli_args *cli)
                 fprintf(stderr, "error: --user must be NAME:KEY or NAME:KEY:IP\n");
                 return 1;
             }
-            if (strlen(uname) >= sizeof(cli->user_names[0])) {
+            if (strlen(uname) >= sizeof(cli->users[0].name)) {
                 fprintf(stderr, "error: --user name exceeds %zu bytes\n",
-                        sizeof(cli->user_names[0]) - 1);
+                        sizeof(cli->users[0].name) - 1);
                 return 1;
             }
             /* Same rule as [Auth] User / mqvpn_config_add_user: a name the
              * library would reject must stop startup here, not be dropped
              * later and leave the server running without that credential. */
-            if (!mqvpn_user_name_ok(uname, sizeof(cli->user_names[0]))) {
+            if (!mqvpn_user_name_ok(uname, sizeof(cli->users[0].name))) {
                 fprintf(stderr,
                         "error: --user name must be 1-%zu bytes without '\"', '\\' "
                         "or control characters\n",
-                        sizeof(cli->user_names[0]) - 1);
+                        sizeof(cli->users[0].name) - 1);
                 return 1;
             }
-            if (strlen(ukey) >= sizeof(cli->user_keys[0])) {
+            if (strlen(ukey) >= sizeof(cli->users[0].key)) {
                 fprintf(stderr, "error: --user key too long (max %zu bytes)\n",
-                        sizeof(cli->user_keys[0]) - 1);
+                        sizeof(cli->users[0].key) - 1);
                 return 1;
             }
-            snprintf(cli->user_names[cli->n_users], sizeof(cli->user_names[cli->n_users]),
+            snprintf(cli->users[cli->n_users].name, sizeof(cli->users[cli->n_users].name),
                      "%s", uname);
-            snprintf(cli->user_keys[cli->n_users], sizeof(cli->user_keys[cli->n_users]),
+            snprintf(cli->users[cli->n_users].key, sizeof(cli->users[cli->n_users].key),
                      "%s", ukey);
-            snprintf(cli->user_ips[cli->n_users], sizeof(cli->user_ips[cli->n_users]),
+            snprintf(cli->users[cli->n_users].ip, sizeof(cli->users[cli->n_users].ip),
                      "%s", uip ? uip : "");
             cli->n_users++;
             break;
@@ -561,6 +585,18 @@ parse_args(int argc, char *argv[], struct cli_args *cli)
         }
     }
 
+#ifdef _WIN32
+    /* A name outside the code page cannot be given here: the CRT has already
+     * replaced its characters. A config file or session.connect can. */
+    if (cli->tun_name && win_name_arg(&cli->tun_name, cli->tun_name_buf,
+                                      sizeof(cli->tun_name_buf), "tunnel") < 0)
+        return 1;
+    for (int i = 0; i < cli->n_paths; i++)
+        if (win_name_arg(&cli->path_ifaces[i], cli->path_bufs[i],
+                         sizeof(cli->path_bufs[i]), "interface") < 0)
+            return 1;
+#endif
+
     if (cli->service && !cli->config_path) {
         fprintf(stderr, "error: --service requires --config\n");
         return 1;
@@ -642,9 +678,8 @@ struct eff_settings {
     const char *key;
     const char *auth_key;      /* NULL = none */
     const char *auth_username; /* client: x-user name, NULL = none */
-    const char *user_names[MQVPN_CONFIG_MAX_USERS];
-    const char *user_keys[MQVPN_CONFIG_MAX_USERS];
-    const char *user_fixed_ips[MQVPN_CONFIG_MAX_USERS]; /* NULL = from the pool */
+    /* the CLI's users when it names any, else the file's */
+    const mqvpn_user_spec_t *users;
     int n_users;
     int insecure;
     int allow_client_sched;
@@ -768,20 +803,11 @@ merge_settings(const struct cli_args *cli, const mqvpn_file_config_t *f,
                                                  : (f->auth_key[0] ? f->auth_key : NULL));
 
     if (cli->n_users > 0) {
+        eff->users = cli->users;
         eff->n_users = cli->n_users;
-        for (int i = 0; i < eff->n_users; i++) {
-            eff->user_names[i] = cli->user_names[i];
-            eff->user_keys[i] = cli->user_keys[i];
-            eff->user_fixed_ips[i] = cli->user_ips[i][0] ? cli->user_ips[i] : NULL;
-        }
-    } else if (f->n_users > 0) {
+    } else {
+        eff->users = f->users;
         eff->n_users = f->n_users;
-        for (int i = 0; i < eff->n_users; i++) {
-            eff->user_names[i] = f->user_names[i];
-            eff->user_keys[i] = f->user_keys[i];
-            eff->user_fixed_ips[i] =
-                f->user_fixed_ips[i][0] ? f->user_fixed_ips[i] : NULL;
-        }
     }
     eff->auth_username = f->auth_username[0] ? f->auth_username : NULL;
 
@@ -851,8 +877,8 @@ show_server_link(const struct cli_args *cli, const struct eff_settings *eff)
         link_key = NULL;
         for (int i = 0; i < eff->n_users; i++) {
             /* no break: a repeated name keeps its last key, as the server does */
-            if (strcmp(eff->user_names[i], cli->link_user) == 0)
-                link_key = eff->user_keys[i];
+            if (strcmp(eff->users[i].name, cli->link_user) == 0)
+                link_key = eff->users[i].key;
         }
         if (!link_key) {
             /* the name is not echoed: NAME:KEY typed here would leak the key */
@@ -1080,8 +1106,8 @@ build_client_cfg(const mqvpn_file_config_t *f, const struct eff_settings *eff,
     if (!cfg->auth_key && eff->n_users > 0) {
         if (eff->n_users > 1)
             LOG_WRN("client mode: only the first user credential is used");
-        cfg->auth_key = eff->user_keys[0];
-        if (!cfg->auth_username) cfg->auth_username = eff->user_names[0];
+        cfg->auth_key = eff->users[0].key;
+        if (!cfg->auth_username) cfg->auth_username = eff->users[0].name;
     }
     memcpy(cfg->redundant_ports, eff->redundant_ports,
            (size_t)eff->n_redundant_ports * sizeof(eff->redundant_ports[0]));
@@ -1154,6 +1180,25 @@ check_client_settings(const mqvpn_file_config_t *f, const struct eff_settings *e
         snprintf(err, errlen, "the TUN name cannot contain '\"' on Windows");
         return -1;
     }
+    /* The name is under MQVPN_CONFIG_IFNAME_MAX bytes and UTF-8 never has fewer
+     * bytes than UTF-16 units, so only invalid UTF-8 (an INI file saved in the
+     * code page; JSON is checked by the parser) fails to convert here. */
+    wchar_t wtun[MQVPN_CONFIG_IFNAME_MAX];
+    if (eff->tun_name) {
+        if (mgmt_win_utf8_to_wide(eff->tun_name, wtun, sizeof(wtun) / sizeof(wtun[0])) <
+            0) {
+            snprintf(err, errlen,
+                     "the TUN name is not valid UTF-8: save the configuration file as "
+                     "UTF-8");
+            return -1;
+        }
+        if (wcslen(wtun) >= MAX_ADAPTER_NAME) {
+            snprintf(err, errlen,
+                     "the TUN name cannot be longer than %d characters on Windows",
+                     MAX_ADAPTER_NAME - 1);
+            return -1;
+        }
+    }
 #endif
     return 0;
 }
@@ -1212,69 +1257,6 @@ capture_first_error(mqvpn_log_level_t level, const char *msg, void *ctx)
     }
 }
 
-#ifdef _WIN32
-/* A string the loader takes (no embedded NUL). */
-static int
-win_plain_str(yyjson_val *v)
-{
-    return yyjson_is_str(v) && strlen(yyjson_get_str(v)) == yyjson_get_len(v);
-}
-
-static int
-win_name_to_acp(yyjson_val *v, char *dst, size_t dstlen, char *err, size_t errlen)
-{
-    char acp[MGMT_WIN_NAME_MAX];
-    if (yyjson_get_len(v) >= sizeof(acp)) {
-        snprintf(err, errlen, "interface name is too long");
-        return -1;
-    }
-    if (mgmt_win_utf8_to_acp(yyjson_get_str(v), acp, sizeof(acp)) < 0) {
-        snprintf(err, errlen,
-                 "interface name cannot be represented in the system code page");
-        return -1;
-    }
-    if (strlen(acp) >= dstlen) {
-        snprintf(err, errlen, "interface name is too long");
-        return -1;
-    }
-    memcpy(dst, acp, strlen(acp) + 1);
-    return 0;
-}
-
-/* The adapter names reach Windows in the ANSI code page, where a non-ASCII
- * name is shorter than in UTF-8, but the loader cuts the UTF-8 bytes to the
- * buffer. Converts tun_name, paths and backup_paths from the JSON itself and
- * replaces what the loader stored. Returns -1 with the reason in err. */
-static int
-win_names_to_acp(yyjson_val *root, mqvpn_file_config_t *f, char *err, size_t errlen)
-{
-    yyjson_val *tun = yyjson_obj_get(root, "tun_name");
-    if (win_plain_str(tun) &&
-        win_name_to_acp(tun, f->tun_name, sizeof(f->tun_name), err, errlen) < 0)
-        return -1;
-    /* the loader's order: "paths", then "backup_paths", up to f->n_paths names;
-     * it skips an array that holds anything but strings */
-    static const char *const keys[] = {"paths", "backup_paths"};
-    int n = 0;
-    for (int k = 0; k < 2; k++) {
-        yyjson_val *arr = yyjson_obj_get(root, keys[k]);
-        size_t i, max;
-        yyjson_val *el;
-        int ok = yyjson_is_arr(arr);
-        yyjson_arr_foreach(arr, i, max, el) ok = ok && win_plain_str(el);
-        if (!ok) continue;
-        yyjson_arr_foreach(arr, i, max, el)
-        {
-            if (n >= f->n_paths) break;
-            if (win_name_to_acp(el, f->paths[n], sizeof(f->paths[n]), err, errlen) < 0)
-                return -1;
-            n++;
-        }
-    }
-    return 0;
-}
-#endif
-
 /* from_json of k_cfg_source: the steps main() takes for a JSON --config file
  * in client mode, with an empty command line. The client_mgmt_* and log_level
  * values come from startup. */
@@ -1332,9 +1314,6 @@ client_cfg_from_json(const char *json_text, const mqvpn_client_cfg_t *startup,
                  "(\"mode\": \"server\" or \"listen\")");
         rc = -1;
     }
-#ifdef _WIN32
-    if (rc == 0) rc = win_names_to_acp(yyjson_doc_get_root(doc), &s->f, err, errlen);
-#endif
     yyjson_doc_free(doc);
 
     int port = 0;
@@ -1441,6 +1420,7 @@ build_server_cfg(const mqvpn_file_config_t *f, const struct eff_settings *eff,
         .fec_scheme = eff->fec_scheme,
         .allow_client_scheduler = eff->allow_client_sched,
         .auth_key = eff->auth_key,
+        .users = eff->users,
         .n_users = eff->n_users,
         .max_clients = eff->max_clients,
         .max_sessions_per_user = f->max_sessions_per_user,
@@ -1481,11 +1461,6 @@ build_server_cfg(const mqvpn_file_config_t *f, const struct eff_settings *eff,
         .tun_offload = f->tun_offload,
         .tun_gro = f->tun_gro,
     };
-    for (int i = 0; i < eff->n_users; i++) {
-        cfg->user_names[i] = eff->user_names[i];
-        cfg->user_keys[i] = eff->user_keys[i];
-        cfg->user_fixed_ips[i] = eff->user_fixed_ips[i];
-    }
     for (int i = 0; i < f->n_path_policy; i++) {
         snprintf(cfg->path_policy[i].user, sizeof(cfg->path_policy[i].user), "%s",
                  f->path_policy[i].user);
@@ -1527,8 +1502,8 @@ run_server(const mqvpn_file_config_t *f, const struct eff_settings *eff)
 #endif
 }
 
-int
-main(int argc, char *argv[])
+static int
+run(int argc, char *argv[])
 {
 #ifdef _WIN32
     WSADATA wsa;
@@ -1613,4 +1588,19 @@ main(int argc, char *argv[])
     if (strcmp(eff.mode, "server") == 0) return run_server(&file_cfg, &eff);
     LOG_ERR("--mode must be 'client' or 'server'");
     return 1;
+}
+
+int
+main(int argc, char *argv[])
+{
+#ifdef _WIN32
+    /* log lines are UTF-8, adapter names included */
+    UINT old_cp = GetConsoleOutputCP();
+    if (old_cp != 0 && old_cp != CP_UTF8) SetConsoleOutputCP(CP_UTF8);
+    int rc = run(argc, argv);
+    if (old_cp != 0) SetConsoleOutputCP(old_cp);
+    return rc;
+#else
+    return run(argc, argv);
+#endif
 }

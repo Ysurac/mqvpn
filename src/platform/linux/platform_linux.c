@@ -18,6 +18,7 @@
 #include "control_socket.h"
 #include "mgmt_runtime.h"
 #include "session_ctl.h"
+#include "mgmt_provider_common.h"
 #include "log.h"
 #include "compat/socket_compat.h"
 #include "platform/path_line.h"
@@ -229,7 +230,7 @@ fail:
     p->shutting_down = 1;
     /* Record it now: the disconnect reaches CLOSED at once, but tunnel_closed
      * fires only when the client is destroyed. */
-    session_ctl_on_tunnel_closed(p->sctl, MQVPN_ERR_CLOSED, 1);
+    session_ctl_on_tunnel_closed(p->sctl, MQVPN_ERR_CLOSED, 1, NULL);
     mqvpn_client_disconnect(p->client);
 }
 
@@ -237,8 +238,15 @@ static void
 cb_tunnel_closed(mqvpn_error_t reason, void *user_ctx)
 {
     platform_ctx_t *p = (platform_ctx_t *)user_ctx;
-    session_ctl_on_tunnel_closed(p->sctl, reason,
-                                 p->fatal_error == PLATFORM_FATAL_TUNNEL_SETUP);
+    int setup_failed = p->fatal_error == PLATFORM_FATAL_TUNNEL_SETUP;
+    mqvpn_path_status_t st;
+    if (session_ctl_on_tunnel_closed(p->sctl, reason, setup_failed,
+                                     mgmt_prov_timeout_message(p->client)))
+        for (int i = 0; i < p->n_paths; i++) /* no state change reports these */
+            if (mgmt_prov_path_attempt_failed(p->client, p->paths[i].handle, setup_failed,
+                                              &st))
+                mgmt_prov_record_path_event(&p->obs, p->client, p->paths[i].handle, st, 0,
+                                            p->paths[i].iface);
     LOG_INF("tunnel closed: %s", mqvpn_error_string(reason));
 }
 
@@ -321,8 +329,7 @@ cb_path_event(mqvpn_path_handle_t path, mqvpn_path_status_t status, void *user_c
     char line[PLATFORM_PATH_LINE_MAX];
     platform_fmt_path_line(line, sizeof(line), path, iface, status);
     LOG_INF("%s", line);
-    if (p->obs.events)
-        mgmt_obs_on_path_event(&p->obs, path, status, iface, mgmt_obs_now_ms());
+    mgmt_prov_record_path_event(&p->obs, p->client, path, status, 1, iface);
 }
 
 static void
@@ -1811,21 +1818,14 @@ linux_platform_run_server(const mqvpn_server_cfg_t *cfg)
         return 1;
     }
     for (int i = 0; i < cfg->n_users; i++) {
-        const char *name = cfg->user_names[i];
-        const char *key = cfg->user_keys[i];
-        if (!name && !key) continue;
-        if (!name || !key || mqvpn_config_add_user(lib_cfg, name, key) != MQVPN_OK) {
-            LOG_ERR("cannot add user '%s': a name and a key are required, the name "
-                    "must not contain quotes, backslashes or control characters, and "
-                    "the user table must not be full",
-                    name ? name : "(none)");
-            mqvpn_config_free(lib_cfg);
-            return 1;
-        }
-        if (cfg->user_fixed_ips[i] && cfg->user_fixed_ips[i][0] &&
-            mqvpn_config_set_user_fixed_ip(lib_cfg, name, cfg->user_fixed_ips[i]) !=
-                MQVPN_OK) {
-            LOG_ERR("cannot set fixed IP %s for user '%s'", cfg->user_fixed_ips[i], name);
+        const mqvpn_user_spec_t *u = &cfg->users[i];
+        const char *uip = u->ip[0] ? u->ip : NULL;
+        if (mqvpn_config_add_user_ip(lib_cfg, u->name, u->key, uip) != MQVPN_OK) {
+            LOG_ERR("cannot add user '%s' (fixed IP %s): a name and a key are required, "
+                    "the name must not contain quotes, backslashes or control "
+                    "characters, a fixed IP must be an IPv4 address no other user has, "
+                    "and the user table must not be full",
+                    u->name, uip ? uip : "none");
             mqvpn_config_free(lib_cfg);
             return 1;
         }

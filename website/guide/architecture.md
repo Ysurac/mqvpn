@@ -7,34 +7,34 @@ mqvpn is built as a **[sans-I/O](https://sans-io.readthedocs.io/) C library** (`
 The library does not embed a platform event loop or device management, and it owns none of the UDP sockets the tunnel runs over, in either direction. It is driven via `tick()` and data-injection APIs: received UDP datagrams and TUN packets are pushed in via `on_socket_recv()` / `on_tun_packet()`, and every UDP send goes out through the transport ops the platform installs for each path (one shared table on the server). The one exception is the server side of the [hybrid TCP lane](./hybrid-mode), which opens the relayed TCP connections itself. For ordinary UDP sockets the library ships two implementations of those ops — a POSIX one (including Linux GSO / `sendmmsg` batching) and a Winsock one — so the platform creates, binds and closes its sockets and lets the transport read them when they become readable.
 
 ```
-┌──────────────────────────────────────────────────────────────────┐
-│  Platform Layer (owns I/O and the UDP sockets)                   │
-│ ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐ │
-│ │Linux CLI │ │macOS CLI │ │ Android  │ │ iOS (NE) │ │ Windows  │ │
-│ │(libevent)│ │(libevent)│ │ (poll)   │ │(RunLoop) │ │(libevent)│ │
-│ └────┬─────┘ └────┬─────┘ └────┬─────┘ └────┬─────┘ └────┬─────┘ │
-│      │ tick()     │ tick()     │ tick()     │ tick()     │ tick()│
-├──────┴────────────┴────────────┴────────────┴────────────┴───────┤
-│  libmqvpn (event-loop agnostic, owns no UDP socket)              │
-│  ┌──────────────────────────────────┐ ┌────────────────────────┐ │
-│  │ core engine                      │ │ bundled transports     │ │
-│  │ mqvpn_client.c / mqvpn_server.c  │ │ bind/posix.c           │ │
-│  │ mqvpn_config.c / auth.c          │ │ bind/winsock.c         │ │
-│  │ path_state_machine.c             │ │ (transport ops for     │ │
-│  │ flow_sched.c / addr_pool.c       │ │  UDP sockets)          │ │
-│  └────┬─────────────────────────────┘ └────────────────────────┘ │
-│       │ xquic callbacks                                          │
-├───────┴──────────────────────────────────────────────────────────┤
-│  xquic (QUIC / HTTP/3 / MASQUE engine)                           │
-│  BoringSSL (TLS 1.3)                                             │
-└──────────────────────────────────────────────────────────────────┘
++------------------------------------------------------------------+
+|  Platform Layer (owns I/O and the UDP sockets)                   |
+| +----------+ +----------+ +----------+ +----------+ +----------+ |
+| |Linux CLI | |macOS CLI | | Android  | | iOS (NE) | | Windows  | |
+| |(libevent)| |(libevent)| | (poll)   | | (kqueue) | |(libevent)| |
+| +----+-----+ +----+-----+ +----+-----+ +----+-----+ +----+-----+ |
+|      | tick()     | tick()     | tick()     | tick()     | tick()|
++------+------------+------------+------------+------------+-------+
+|  libmqvpn (event-loop agnostic, owns no UDP socket)              |
+|  +----------------------------------+ +------------------------+ |
+|  | core engine                      | | bundled transports     | |
+|  | mqvpn_client.c / mqvpn_server.c  | | bind/posix.c           | |
+|  | mqvpn_config.c / auth.c          | | bind/winsock.c         | |
+|  | path_state_machine.c             | | (transport ops for     | |
+|  | flow_sched.c / addr_pool.c       | |  UDP sockets)          | |
+|  +----+-----------------------------+ +------------------------+ |
+|       | xquic callbacks                                          |
++-------+----------------------------------------------------------+
+|  xquic (QUIC / HTTP/3 / MASQUE engine)                           |
+|  BoringSSL (TLS 1.3)                                             |
++------------------------------------------------------------------+
 ```
 
-On Apple platforms the two entry points differ: the macOS CLI uses the Darwin platform layer (`src/platform/darwin/`, libevent event loop + `utun` device), while the iOS Network Extension wraps the sans-I/O core directly in Swift — a dedicated tick thread driven by a RunLoop timer, with packets exchanged through `NEPacketTunnelFlow` (no libevent, no `utun` handling of its own).
+On Apple platforms the two entry points differ: the macOS CLI uses the Darwin platform layer (`src/platform/darwin/`, libevent event loop + `utun` device), while the iOS Network Extension wraps the sans-I/O core in Swift: a dedicated tick thread runs the same reactor as Android, waiting with `kqueue`, and reads and writes the `utun` device directly (no libevent, no `NEPacketTunnelFlow`).
 
 ### Why Sans-I/O?
 
-- **Portability** — Each platform provides its own event loop (libevent on Linux, macOS and Windows, a `poll()` reactor on a dedicated engine thread on Android, a dedicated RunLoop thread in the iOS Network Extension). The library doesn't force a threading model.
+- **Portability** — Each platform provides its own event loop (libevent on Linux, macOS and Windows, one shared reactor on a dedicated engine thread on Android and in the iOS Network Extension, waiting with `poll()` on Android and `kqueue` on iOS). The platform chooses the event loop, but all library calls must run on one thread (the tick thread).
 - **Testability** — The `tick()` function drives state transitions synchronously, making unit tests deterministic with no timing issues.
 - **Power efficiency** — The platform controls when to wake the CPU. The library reports idle state via `interest.is_idle`.
 - **Dependency separation** — The library itself does not own an event loop implementation; the platform layer owns libevent and OS-specific dependencies (including pthreads on Linux).
@@ -113,7 +113,7 @@ All callbacks, transport ops included, fire on the same thread that called `tick
 | Server engine | `mqvpn_server.c` | Multi-client handling, address assignment |
 | Config builder | `mqvpn_config.c` | Opaque config with setter functions, ABI-safe |
 | Path state machine | `path_state_machine.c` | Per-path lifecycle: validation, retries, drop and slot reuse |
-| Flow scheduler | `flow_sched.c` | WLB and MinRTT packet scheduling |
+| Flow hashing | `flow_sched.c` | IPv4/IPv6 flow hashes that xquic uses to pin flows to paths |
 | Address pool | `addr_pool.c` | Server-side IP address allocation |
 | Auth | `auth.c` | PSK authentication over TLS 1.3 |
 | Bundled transports | `bind/posix.c`, `bind/winsock.c` | Transport ops for ordinary UDP sockets (POSIX, Winsock) |

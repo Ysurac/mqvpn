@@ -194,9 +194,9 @@ address and only the key changes.
 
 ### 5.2 `remove_user`
 
-Remove a user from the auth table. Active sessions authenticated with that
-username are disconnected immediately, and the user's fixed IP reservation
-(if any) is released.
+Remove a user from the auth table. The user's active sessions end before the
+reply is sent, so `get_status` no longer shows them, and the server closes
+their connections. Removing a user also frees its fixed address (§5.1 `ip`).
 
 Removing the last credential does not turn authentication off: a server that
 started with any key or user keeps requiring one, so with no key and no user

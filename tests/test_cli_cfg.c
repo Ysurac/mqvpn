@@ -91,7 +91,7 @@ static const struct {
 struct field {
     const char *name;
     size_t off, size;
-    int strings; /* 1 = const char * or an array of them */
+    int strings; /* 1 = const char * or an array of them, 2 = the users table */
 };
 #define FIELD(T, kind, x)                             \
     {                                                 \
@@ -177,9 +177,7 @@ static const struct field server_fields[] = {
     SN(fec_enable),
     SN(fec_scheme),
     SS(auth_key),
-    SS(user_names),
-    SS(user_keys),
-    SS(user_fixed_ips),
+    FIELD(mqvpn_server_cfg_t, 2, users),
     SN(n_users),
     SN(max_clients),
     SN(max_sessions_per_user),
@@ -229,7 +227,12 @@ dump(const void *cfg, const struct field *fields, size_t n)
     for (size_t i = 0; i < n; i++) {
         const unsigned char *p = (const unsigned char *)cfg + fields[i].off;
         fprintf(m, "%s=", fields[i].name);
-        if (fields[i].strings) {
+        if (fields[i].strings == 2) {
+            const mqvpn_user_spec_t *u;
+            memcpy(&u, p, sizeof(u));
+            for (int j = 0; j < MQVPN_CONFIG_MAX_USERS; j++)
+                fprintf(m, "%s:%s:%s,", u[j].name, u[j].key, u[j].ip);
+        } else if (fields[i].strings) {
             for (size_t j = 0; j < fields[i].size / sizeof(char *); j++) {
                 const char *s;
                 memcpy(&s, p + j * sizeof(s), sizeof(s));
@@ -362,6 +365,24 @@ test_persistent_without_server(void)
         !strstr(d, "\nserver_port=00000000\n")) {
         fprintf(stderr, "FAIL persistent_without_server: rc=%d cfg=\n%s\n", rc,
                 d ? d : "(not reached)");
+        g_fail++;
+    }
+    free(d);
+}
+
+/* A user of the config file reaches the server cfg whole. */
+static void
+test_file_user_reaches_server(void)
+{
+    mqvpn_file_config_t f;
+    base_config(&f);
+    snprintf(f.users[0].name, sizeof(f.users[0].name), "alice");
+    snprintf(f.users[0].key, sizeof(f.users[0].key), "ka");
+    snprintf(f.users[0].ip, sizeof(f.users[0].ip), "10.0.0.9");
+    f.n_users = 1;
+    char *d = run_mode(&f, "server");
+    if (!strstr(d, "\nusers=alice:ka:10.0.0.9,") || !strstr(d, "\nn_users=01000000\n")) {
+        fprintf(stderr, "FAIL file_user_reaches_server: cfg=\n%s\n", d);
         g_fail++;
     }
     free(d);
@@ -690,6 +711,29 @@ test_from_json_storage_is_owned(void)
     k_cfg_source.release(cfg);
 }
 
+/* 40 Japanese characters, 120 bytes: "イーサネット" six times, then "イーサネ" */
+#define JA6  "\xe3\x82\xa4\xe3\x83\xbc\xe3\x82\xb5\xe3\x83\x8d\xe3\x83\x83\xe3\x83\x88"
+#define JA40 JA6 JA6 JA6 JA6 JA6 JA6 "\xe3\x82\xa4\xe3\x83\xbc\xe3\x82\xb5\xe3\x83\x8d"
+
+/* A path named with 40 Japanese characters is accepted, and the name and a
+ * TUN name of the same length reach the session cfg whole. */
+static void
+test_from_json_long_utf8_names(void)
+{
+    mqvpn_client_cfg_t *cfg;
+    char err[256];
+    if (from_json("{\"server_addr\":\"h:1\",\"tun_name\":\"" JA40 "\",\"paths\":[\"" JA40
+                  "\"]}",
+                  NULL, &cfg, err, sizeof(err)) != 0) {
+        fail("from_json_long_utf8_names", err);
+        return;
+    }
+    if (cfg->n_paths != 1 || strcmp(cfg->path_ifaces[0], JA40) != 0 ||
+        strcmp(cfg->tun_name, JA40) != 0)
+        fail("from_json_long_utf8_names", "a name was cut");
+    k_cfg_source.release(cfg);
+}
+
 static void
 noop_sink(mqvpn_log_level_t level, const char *msg, void *ctx)
 {
@@ -764,6 +808,7 @@ main(void)
     free(base_server);
     test_persistent_requires_enabled();
     test_persistent_without_server();
+    test_file_user_reaches_server();
     test_from_json_minimal();
     test_from_json_non_default_names();
     test_from_json_failures();
@@ -773,6 +818,7 @@ main(void)
     test_from_json_does_not_touch_log_level();
     test_from_json_keeps_process_keys();
     test_from_json_storage_is_owned();
+    test_from_json_long_utf8_names();
     test_from_json_restores_log_sink();
     printf("test_cli_cfg: %zu keys, %d failed\n", n_keys, g_fail);
     return g_fail == 0 ? 0 : 1;

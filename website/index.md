@@ -14,7 +14,7 @@ hero:
       link: /guide/getting-started
     - theme: alt
       text: View on GitHub
-      link: https://github.com/mp0rta/mqvpn
+      link: https://github.com/mqvpn/mqvpn
 
 features:
   - icon: 🔄
@@ -22,7 +22,7 @@ features:
     details: Minimize disruption during path changes while combining multiple paths for better performance and stability.
   - icon: 🖥️
     title: Multi-Platform
-    details: Available on Linux (client and server), with Windows (client), macOS (client), Android/Kotlin and iOS (in development) support.
+    details: Available on Linux (client and server), with Windows (client), macOS (client), Android/Kotlin and iOS (experimental) support.
   - icon: 🏗️
     title: Built on QUIC + MASQUE
     details: A modern VPN architecture built on open Internet standards.

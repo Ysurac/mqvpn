@@ -16,6 +16,7 @@ This is a fork of official mqvpn with path weight support.
   <p><b>All your connections. One stronger connection.</b></p>
 
   <p>
+    <a href="https://mqvpn.org/">Website</a> |
     <a href="https://docs.mqvpn.org/">Documentation</a> |
     <a href="https://discord.gg/5rsqnZfBqu">Discord community</a> |
     <a href="https://x.com/m9vpn">Official X account</a>
@@ -52,9 +53,9 @@ https://github.com/user-attachments/assets/9862b717-a00f-4faf-a098-0e10d912b8a5
 ## Table of Contents
 
 <!--toc:start-->
-- [Supported Platforms](#supported-platforms)
-- [Features](#features)
 - [Key Use Cases](#key-use-cases)
+- [Features](#features)
+- [Supported Platforms](#supported-platforms)
 - [Installation](#installation)
   - [Server](#server)
   - [Client (Debian and Ubuntu)](#client-debian-and-ubuntu)
@@ -69,7 +70,7 @@ https://github.com/user-attachments/assets/9862b717-a00f-4faf-a098-0e10d912b8a5
 - [Schedulers](#schedulers)
 - [Reorder buffer (datagram lane)](#reorder-buffer-datagram-lane)
 - [Reinjection (speculative duplication)](#reinjection-speculative-duplication)
-- [Hybrid mode (TCP lane)](#hybrid-mode-tcp-lane)
+- [TCP boost](#tcp-boost)
 - [systemd](#systemd)
 - [Control API](#control-api)
 - [Benchmarks](#benchmarks)
@@ -87,6 +88,61 @@ https://github.com/user-attachments/assets/9862b717-a00f-4faf-a098-0e10d912b8a5
 - [Acknowledgments](#acknowledgments)
 <!--toc:end-->
 
+## Key Use Cases
+
+mqvpn works with every app on the device, and nothing changes in the apps.
+
+- **When one connection is too slow** — Wi-Fi, cellular, Starlink and lines from several ISPs, in any combination, become one faster connection. Downloads, uploads and browsing use all of them.
+- **When a connection keeps dropping** — on a train, in a car or on congested Wi-Fi, what you are doing carries on over the other connections when one drops.
+- **When you stream live** — a stream that one uplink cannot carry goes out over several. Any streaming protocol works (SRT, RTMP, RTP and others), with the encoder and the streaming service unchanged. A TCP-based protocol such as RTMP needs [TCP boost](#tcp-boost) to use more than one uplink.
+
+Measurements for each: [Benchmarks](#benchmarks).
+
+## Features
+
+mqvpn carries all of a device's traffic over several connections at once. The tunnel is MASQUE CONNECT-IP (RFC 9484) over Multipath QUIC. The reorder and redundant-mode dedup extensions are negotiated in-band and use RFC 9484 Context IDs. TCP boost must be enabled on both client and server.
+
+How traffic is spread over the paths is set by the [scheduler](#schedulers). The default, `wlb`, adds up the speeds of the connections; the others favor latency, keep a backup connection idle, or add FEC.
+
+### Faster
+
+| Feature | What you get | Default |
+|---|---|---|
+| Bandwidth aggregation | Traffic is split to match what each connection can carry, so their speeds add up | on with two or more paths |
+| [TCP boost](#tcp-boost) | Even a single TCP connection uses every path | off ¹ |
+| [Reorder buffer](#reorder-buffer-datagram-lane) | Can speed up bulk QUIC transfers by reducing out-of-order delivery across paths, at the cost of buffering delay | off ¹ |
+
+¹ A server newly set up by the installer already has it on. To use it, turn it on at the client.
+
+### More reliable
+
+| Feature | What you get | Default |
+|---|---|---|
+| Seamless failover | When a connection drops, traffic carries on over the rest | on with two or more paths |
+| Automatic reconnection | The client reconnects after it loses the server | on |
+| [Redundant mode](https://docs.mqvpn.org/guide/multipath#redundant-mode) | Copies of outgoing UDP packets go out on more than one path, so a live stream survives a connection that drops for a few seconds | off |
+| [Reinjection](#reinjection-speculative-duplication) | Can shorten TCP boost stalls caused by packet loss or a failing path | off |
+
+### Private and secure
+
+- **Self-hosted** — traffic goes only to the server you run. The apps contain no analytics or telemetry.
+- **Authentication** — pre-shared key over TLS 1.3, with a pin of the server's public key. A server can give each user their own key.
+- **Kill switch** — blocks traffic outside the tunnel (off by default).
+- **DNS override** — prevents DNS leaks. Uses `resolvectl` on systemd-resolved systems, falls back to resolv.conf.
+- **Dual-stack** — IPv4 + IPv6 inside the tunnel.
+
+### Server
+
+- **Users** — a key for each user, and optionally a fixed VPN address for each.
+- **[Control API](#control-api)** — manage a running server with JSON commands (off by default).
+- **Monitoring** — [mqvpn-prometheus-exporter](https://github.com/mqvpn/mqvpn-prometheus-exporter).
+
+### For builders
+
+- **libmqvpn** — the engine is a sans-I/O C library with no event loop of its own. See [Architecture](#architecture).
+- **[Android SDK](#android-sdk)** — the engine for Kotlin apps.
+- **Client management API** — the desktop app and `mqvpnctl` control a running client through it. See [`docs/client-mgmt-api.md`](docs/client-mgmt-api.md).
+
 ## Supported Platforms
 
 **Server**
@@ -101,32 +157,16 @@ https://github.com/user-attachments/assets/9862b717-a00f-4faf-a098-0e10d912b8a5
 
 | Platform | Minimum version | CLI | GUI/App | Distribution |
 |---|---|---:|---:|---:|
-| [Ubuntu/Debian (amd64/arm64)](#client-debian-and-ubuntu) | Ubuntu 22.04 / Debian 12 | ✅ | 📋 | Release package |
+| [Ubuntu/Debian (amd64/arm64)](#client-debian-and-ubuntu) | Ubuntu 22.04 / Debian 12 | ✅ | [🧪](https://github.com/mqvpn/mqvpn-desktop) | Release package |
 | [Arch Linux (amd64/arm64)](https://aur.archlinux.org/packages/mqvpn) | rolling | ✅ | 📋 | AUR |
-| [Windows (amd64/arm64)](#windows-client) | Windows 10 | ✅ | 📋 | Release archive |
-| [macOS arm64](https://github.com/mp0rta/homebrew-tap#install) | macOS 14 (Sonoma) | ✅ | 📋 | Homebrew / Release archive |
+| [Windows (amd64/arm64)](#windows-client) | Windows 10 | ✅ | [🧪](https://github.com/mqvpn/mqvpn-desktop) | Release archive |
+| [macOS arm64](https://github.com/mqvpn/homebrew-tap#install) | macOS 14 (Sonoma) | ✅ | [🧪](https://github.com/mqvpn/mqvpn-desktop) | Homebrew / Release archive |
 | [iOS](https://apps.apple.com/app/id6792797132) | iOS 16 | — | 🧪 | App Store |
 | [Android](https://f-droid.org/packages/org.mqvpn.app/) | Android 8.0 (API 26) | — | 🧪 | F-Droid / APK / Play Store |
 
 > ✅ Supported · 🧪 Experimental · 🚧 In development · 📋 Planned
-
-## Features
-
-- **Multipath** — Bind multiple interfaces (WiFi + LTE, dual ISP). Seamless failover and bandwidth aggregation via WLB or WRTT scheduler.
-- **Standards-based** — the tunnel is MASQUE CONNECT-IP (RFC 9484) over Multipath QUIC. Optional extensions (hybrid TCP lane, reorder, redundant-mode dedup) are negotiated in-band, and the per-packet ones use RFC 9484 Context IDs.
-- **Dual-stack** — IPv4 + IPv6 inside the tunnel.
-- **Multi-Platform** — Available on Linux (server/client), Windows (client only), macOS (client only) and Android (client only) support.
-- **PSK auth** — Pre-shared key over TLS 1.3.
-- **DNS override** — Prevents DNS leaks. Uses `resolvectl` on systemd-resolved systems, falls back to resolv.conf.
-
-
-## Key Use Cases
-
-**Stream bonding** — live feeds (SRT, RTMP) where a single connection does not provide sufficient bandwidth. The video at the top of this page shows an 8 Mbps SRT stream carried over two 6 Mbit uplinks; details in [Benchmarks](#benchmarks). RTMP, which cannot bond links on its own, bonds transparently through the tunnel — see [RTMP live streaming](#rtmp-live-streaming).
-
-**Boosting general-purpose transfer** — not just video: bonding speeds up everyday traffic too. UDP and any other traffic is aggregated across paths over the datagram lane, and with [hybrid mode](#hybrid-mode-tcp-lane) TCP is aggregated as well — even a single TCP connection can use multiple paths at once. Details in [Benchmarks](#benchmarks).
-
-**Staying connected on unreliable links** — when one connection drops or degrades (moving vehicles, congested Wi-Fi, cellular dead spots), traffic continues over the remaining paths without interrupting sessions.
+>
+> The desktop app is [mqvpn-desktop](https://github.com/mqvpn/mqvpn-desktop) (Debian/Ubuntu amd64, macOS on Apple silicon, Windows 10/11).
 
 ## Installation
 
@@ -134,19 +174,19 @@ https://github.com/user-attachments/assets/9862b717-a00f-4faf-a098-0e10d912b8a5
 
 #### Debian and Ubuntu (deb packages)
 
-The `mqvpn` deb contains the VPN program for both client and server; `mqvpn-server` adds the server service, NAT setup, and first-run configuration. Download the `mqvpn` and `mqvpn-server` debs of the same version from [Releases](https://github.com/mp0rta/mqvpn/releases/latest), then install both:
+The `mqvpn` deb contains the VPN program for both client and server; `mqvpn-server` adds the server service, NAT setup, and first-run configuration. Download the `mqvpn` and `mqvpn-server` debs of the same version from [Releases](https://github.com/mqvpn/mqvpn/releases/latest), then install both:
 
 ```bash
 # Latest release version and the architecture of this machine
-V=$(curl -fsSL https://api.github.com/repos/mp0rta/mqvpn/releases/latest \
+V=$(curl -fsSL https://api.github.com/repos/mqvpn/mqvpn/releases/latest \
   | grep -Po '"tag_name": "v\K[^"]+')
 A=$(dpkg --print-architecture)
-B=https://github.com/mp0rta/mqvpn/releases/download/v$V
+B=https://github.com/mqvpn/mqvpn/releases/download/v$V
 curl -fLO $B/mqvpn_${V}_$A.deb -fLO $B/mqvpn-server_${V}_$A.deb
 sudo apt install ./mqvpn_${V}_$A.deb ./mqvpn-server_${V}_$A.deb
 ```
 
-The install generates a self-signed TLS certificate, an auth key, and the server config at `/etc/mqvpn/server.conf`, then starts the server and registers it for automatic startup on boot. It keeps a certificate or config that already exists. The generated config turns on hybrid mode and the reorder buffer on the server side; each takes effect only for clients that also turn it on. It also sets `AllowClientScheduler = true`, so a client can ask for its own download scheduler.
+The install generates a self-signed TLS certificate, an auth key, and the server config at `/etc/mqvpn/server.conf`, then starts the server and registers it for automatic startup on boot. It keeps a certificate or config that already exists. The generated config turns on TCP boost and the reorder buffer on the server side; each takes effect only for clients that also turn it on. It also sets `AllowClientScheduler = true`, so a client can ask for its own download scheduler.
 
 The install prints the auth key and a connection link with a QR code. To show them again:
 
@@ -175,7 +215,37 @@ More details, including all settings: `/usr/share/doc/mqvpn-server/README.Debian
 #### Other Linux distributions (install script)
 
 ```bash
-git clone --recurse-submodules https://github.com/mp0rta/mqvpn.git
+curl -fsSL https://github.com/mqvpn/mqvpn/releases/latest/download/install.sh | sudo bash
+```
+
+This downloads the latest release, installs the binary to `/usr/local`, and generates the same certificate, auth key, and server config as the deb. It also installs `mqvpn-server-info` and runs it at the end, to print the connection link and QR code. Add `--start` to start the server and register it for automatic startup on boot:
+
+```bash
+curl -fsSL https://github.com/mqvpn/mqvpn/releases/latest/download/install.sh \
+    | sudo bash -s -- --start
+```
+
+Options can be combined:
+
+```bash
+curl -fsSL https://github.com/mqvpn/mqvpn/releases/latest/download/install.sh \
+    | sudo bash -s -- --start --port 10020 --subnet 10.8.0.0/24
+```
+
+Uninstall: re-run the install script with `--uninstall`.
+```bash
+curl -fsSL https://github.com/mqvpn/mqvpn/releases/latest/download/install.sh \
+    | sudo bash -s -- --uninstall
+```
+
+> **Note:** Connecting with the link is safe with the self-signed certificate the install generates, because the link carries the fingerprint of the server's public key (the "pin"). To run the server under a domain name, replace the certificate with one from a certificate authority such as Let's Encrypt; both are supported. You can also pin the key yourself with `--pinned-pubkey`. `--insecure` skips the server check and is for testing only; if a client config still has `Insecure = true`, remove that line when you use a pin or a link. Point `--cert` (or `Cert` / `cert_file` in a config file) at the full chain file (for Let's Encrypt, `fullchain.pem`): clients do not fetch missing intermediates.
+
+> **Security:** `--insecure` verifies nothing: any server that completes the handshake receives the client's auth key, which an on-path attacker can then replay to the real server. To keep a self-signed certificate safely, pin the server's public key instead (see [Pinning the server key](#pinning-the-server-key)).
+
+#### Build from source
+
+```bash
+git clone --recurse-submodules https://github.com/mqvpn/mqvpn.git
 cd mqvpn && ./build.sh
 
 # Server
@@ -202,30 +272,6 @@ sudo ./build/mqvpn --mode client --server 203.0.113.1:443 \
 sudo scripts/start_server.sh --subnet 10.0.0.0/24 --subnet6 fd00:abcd::/112
 ```
 
-This downloads the latest release, installs the binary to `/usr/local`, and generates the same certificate, auth key, and server config as the deb. It also installs `mqvpn-server-info` and runs it at the end, to print the connection link and QR code. Add `--start` to start the server and register it for automatic startup on boot:
-
-```bash
-curl -fsSL https://github.com/mp0rta/mqvpn/releases/latest/download/install.sh \
-    | sudo bash -s -- --start
-```
-
-Options can be combined:
-
-```bash
-curl -fsSL https://github.com/mp0rta/mqvpn/releases/latest/download/install.sh \
-    | sudo bash -s -- --start --port 10020 --subnet 10.8.0.0/24
-```
-
-Uninstall: re-run the install script with `--uninstall`.
-```bash
-curl -fsSL https://github.com/mp0rta/mqvpn/releases/latest/download/install.sh \
-    | sudo bash -s -- --uninstall
-```
-
-> **Note:** Connecting with the link is safe with the self-signed certificate the install generates, because the link carries the fingerprint of the server's public key (the "pin"). To run the server under a domain name, replace the certificate with one from a certificate authority such as Let's Encrypt; both are supported. You can also pin the key yourself with `--pinned-pubkey`. `--insecure` skips the server check and is for testing only; if a client config still has `Insecure = true`, remove that line when you use a pin or a link. Point `--cert` (or `Cert` / `cert_file` in a config file) at the full chain file (for Let's Encrypt, `fullchain.pem`): clients do not fetch missing intermediates.
-
-> **Security:** `--insecure` verifies nothing: any server that completes the handshake receives the client's auth key, which an on-path attacker can then replay to the real server. To keep a self-signed certificate safely, pin the server's public key instead (see [Pinning the server key](#pinning-the-server-key)).
-
 #### Docker
 
 From release 0.21.0 you can run the server in a container. The forwarding and NAT settings that mqvpn makes go inside the container; Docker itself manages the host rules that publishing the port needs.
@@ -237,31 +283,31 @@ docker run -d --name mqvpn --restart unless-stopped \
   --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1 \
   --sysctl net.ipv4.conf.all.accept_local=1 \
   -p 443:443/udp -v mqvpn-data:/etc/mqvpn \
-  ghcr.io/mp0rta/mqvpn
+  ghcr.io/mqvpn/mqvpn
 ```
 
 Show the connection link and QR code with `docker exec -it mqvpn mqvpn-server-info`. Details: [getting started guide](website/guide/getting-started.md#docker).
 
 ### Client (Debian and Ubuntu)
 
-Download the latest `mqvpn` deb from [Releases](https://github.com/mp0rta/mqvpn/releases/latest):
+Download the latest `mqvpn` deb from [Releases](https://github.com/mqvpn/mqvpn/releases/latest):
 
 ```bash
 # Latest release version and the architecture of this machine
-V=$(curl -fsSL https://api.github.com/repos/mp0rta/mqvpn/releases/latest \
+V=$(curl -fsSL https://api.github.com/repos/mqvpn/mqvpn/releases/latest \
   | grep -Po '"tag_name": "v\K[^"]+')
 A=$(dpkg --print-architecture)
-curl -fLO https://github.com/mp0rta/mqvpn/releases/download/v$V/mqvpn_${V}_$A.deb
+curl -fLO https://github.com/mqvpn/mqvpn/releases/download/v$V/mqvpn_${V}_$A.deb
 sudo apt install ./mqvpn_${V}_$A.deb
 ```
 
 ### Windows client
 
-Pre-built binaries are shipped for Windows amd64 and arm64. Download `mqvpn_<VERSION>_windows_<ARCH>.zip` from [Releases](https://github.com/mp0rta/mqvpn/releases/latest), extract, and follow the bundled `README.txt` (admin PowerShell required).
+Pre-built binaries are shipped for Windows amd64 and arm64. Download `mqvpn_<VERSION>_windows_<ARCH>.zip` from [Releases](https://github.com/mqvpn/mqvpn/releases/latest), extract, and follow the bundled `README.txt` (admin PowerShell required).
 
 ### macOS client
 
-Pre-built binaries are shipped for Apple silicon (arm64). Download `mqvpn_<VERSION>_darwin_arm64.tar.gz` from [Releases](https://github.com/mp0rta/mqvpn/releases/latest), extract, and follow the bundled `README.txt` (sudo required).
+Pre-built binaries are shipped for Apple silicon (arm64). Download `mqvpn_<VERSION>_darwin_arm64.tar.gz` from [Releases](https://github.com/mqvpn/mqvpn/releases/latest), extract, and follow the bundled `README.txt` (sudo required).
 
 ### Verifying downloads
 
@@ -270,8 +316,11 @@ signed via Sigstore. To verify a download was built by this repository's
 release workflow:
 
 ```bash
-gh attestation verify mqvpn_<VERSION>_<ARCH>.deb --owner mp0rta
+gh attestation verify mqvpn_<VERSION>_<ARCH>.deb --repo mqvpn/mqvpn
 ```
+
+Releases up to v0.23.0 were built before the repository moved to the `mqvpn`
+organization; verify those with `--owner mp0rta` instead.
 
 A `SHA256SUMS` file is also attached to each release.
 
@@ -466,7 +515,7 @@ Client example:
     "reconnect_interval": 5,
     "kill_switch": false,
     "route_via_server": false,
-    "no_routes": false,
+    "manage_routes": true,
     "scheduler": "wlb",
     "cc": "bbr2",
     "mtu": 1280,
@@ -488,12 +537,12 @@ Notes:
 - `manage_routes` defaults to `true`; set it to `false` (INI `ManageRoutes = false`, CLI `--no-manage-routes`) on router/embedded integrations where an external orchestrator owns the host routing table and mqvpn should only bring up the TUN. It is the same switch as `no_routes = true` / `--no-routes`: routes are installed only when `manage_routes` is true and `no_routes` is false.
 - `kill_switch` blocks traffic outside the tunnel from startup until the process exits, including while disconnected or reconnecting and after giving up with `reconnect` off. It always blocks IPv6 outside the tunnel, even on an IPv4-only tunnel; DHCP and IPv6 neighbor discovery stay allowed.
 - `reconnect_interval` is the wait before the first reconnection attempt; each further failure doubles it, up to 60 seconds.
-- `dns` entries must be IP addresses; other values are ignored with a warning.
+- `dns` entries must be IP addresses; any other value stops the client from starting.
 - INI files accept `#` / `;` comments at the end of a line when preceded by a space, and `true`/`false`, `yes`/`no`, `on`/`off`, `1`/`0` for booleans. The full key reference, including the JSON names, is in the [configuration guide](website/guide/configuration.md).
 - `sync_path_labels` defaults to `true` and is meaningful on **both** client and server configs, each gating its own half of the sync (server: adopt; client: announce); see "Disabling weight/DSCP sync entirely" under [Schedulers](#schedulers) above.
 - `path_policy` is server-only, JSON-only (no INI form): persisted per-(user,iface) `weight`/`dscp_mask` overrides, surviving a server restart or client reconnect. See "Persisting a server-side override" under [Schedulers](#schedulers) above.
 - `push_path_labels` defaults to `false` and, like `sync_path_labels`, is meaningful on **both** client and server configs (server: push a pinned value; client: adopt one received) — but unlike `sync_path_labels`, both sides must opt in. See "Pushing a server-side override down to the client" under [Schedulers](#schedulers) above.
-- **[mqvpn-prometheus-exporter](https://github.com/mp0rta/mqvpn-prometheus-exporter) requires per-user keys.** Using mqvpn-prometheus-exporter, you can correct and visualize mqvpn metrics. If you use it, sharing a single `auth_key` across
+- **[mqvpn-prometheus-exporter](https://github.com/mqvpn/mqvpn-prometheus-exporter) requires per-user keys.** Using mqvpn-prometheus-exporter, you can collect and visualize mqvpn metrics. If you use it, sharing a single `auth_key` across
   multiple clients works for the VPN data plane, but the control API
   surfaces those sessions as `user="(global)"` and the Prometheus exporter
   cannot distinguish them — series labels collide and the scrape is
@@ -690,8 +739,8 @@ back to it, so this cannot loop with `sync_path_labels`.
 A single inner UDP/QUIC flow striped across paths with different RTTs arrives
 reordered, and many inner protocols treat reorder as loss and back off. The
 reorder buffer holds datagrams in a short receive-side window and releases them
-in order, so one inner flow can aggregate both paths — the datagram-lane
-counterpart to what the [hybrid TCP stream lane](#hybrid-mode-tcp-lane) does for
+in order, so one inner flow can aggregate every path — the datagram-lane
+counterpart to what [TCP boost](#tcp-boost) does for
 TCP. Off by default; negotiated end-to-end (both client and server must enable
 it) and a no-op when either side has it off.
 
@@ -736,17 +785,20 @@ ReinjectionHardDeadlineMs = 500
 ReinjectionDeadlineLowerBoundMs = 20
 ```
 
-- `deadline` — insurance for bonded tunnels running the [hybrid TCP lane](#hybrid-mode-tcp-lane). Most of the time it does nothing and costs nothing. When a link suddenly goes bad, data already sent on it must be recovered before in-order delivery lets anything behind it through — even data that already arrived via the healthy link — which in bad cases stalls transfers for up to a second; `deadline` resends the late data on the healthy link right away, shrinking that stall to a barely noticeable blip. Protects stream (TCP-lane) traffic only — with the hybrid lane disabled its effect is limited to control streams and a warning is logged. Protects TCP/stream traffic only — with the hybrid lane disabled its effect is limited to control streams and a warning is logged.
-- `idle` — low-cost smoothing for interactive use (SSH, browsing): whenever the tunnel has nothing else to send, it uses that spare moment to send a copy of recent still-unconfirmed data over another link, shaving off occasional hiccups. No tuning needed.
+- `deadline` — insurance for bonded tunnels running [TCP boost](#tcp-boost). Most of the time it does nothing and costs nothing. When a link suddenly goes bad, data already sent on it must be recovered before in-order delivery lets anything behind it through — even data that already arrived via the healthy link — which in bad cases stalls transfers for up to a second; `deadline` resends the late data on the healthy link right away, shrinking that stall to a barely noticeable blip. Protects stream (TCP-lane) traffic only — with the hybrid lane disabled its effect is limited to control streams and a warning is logged.
+- `idle` — with TCP boost, copies recent unacknowledged stream data onto another path when the tunnel has nothing else to send. This can reduce occasional stalls in SSH or browsing. No tuning needed.
 
 The former `dgram` value was removed. To keep live UDP streams alive across a dropped link, use redundant mode, which covers client uploads (`[Multipath] Redundant = true`; see the [website guide](https://docs.mqvpn.org/guide/multipath#redundant-mode)); every link should be able to carry the stream on its own (recommended).
 
 Per-path duplicated bytes are reported as `reinject_tx_bytes` in the control
 API `get_status` response.
 
-## Hybrid mode (TCP lane)
+<a id="hybrid-mode-tcp-lane"></a>
+## TCP boost
 
-Optionally terminates inner TCP connections locally (embedded lwIP) and relays them over a dedicated HTTP/3 request stream instead of the datagram CONNECT-IP path — trades small per-flow overhead for multipath TCP aggregation (see docs/report/ for measured numbers).
+TCP boost carries TCP over its own lane, so even a single TCP connection uses every path. The apps show it under this name. In config files it is the `[Hybrid]` section, and the design is called hybrid mode: TCP goes over a stream lane and everything else over datagrams.
+
+It optionally terminates inner TCP connections locally (embedded lwIP) and relays them over a dedicated HTTP/3 request stream instead of the datagram CONNECT-IP path — trades small per-flow overhead for multipath TCP aggregation (see docs/report/ for measured numbers).
 
 ```
 TUN packet
@@ -1113,35 +1165,35 @@ ctrl(9090, {"cmd": "set_path_dscp_mask", "user": "alice", "iface": "wlan0", "dsc
 
 ## Benchmarks
 
-Asymmetric dual-path (300M/10ms + 80M/30ms) via network namespaces. Full report: [`docs/benchmarks_netns.md`](docs/benchmarks_netns.md)
+Asymmetric dual-path (300M/10ms + 80M/30ms) via network namespaces, measured on `main` at `f32bf2ae`. Full report: [`docs/benchmarks_netns.md`](docs/benchmarks_netns.md)
 
 | Test | Result |
 |------|--------|
 | Failover | **0 downtime** |
-| Bandwidth aggregation (WLB, 16 streams) | **319 Mbps** (84% of 380 Mbps theoretical) |
-| WLB vs MinRTT | WLB **+21%** |
+| Bandwidth aggregation (WLB, 16 streams) | **325 Mbps** (86% of 380 Mbps theoretical) |
+| WLB vs MinRTT (8 or more streams) | WLB **+20% to +23%** |
 
-### Hybrid TCP-lane (v0.9.0)
+### Hybrid TCP-lane (v0.23.0)
 
-Symmetric 2×100 Mbit / 25 ms, TCP uplink, `iperf3 -P {1,2,4,8,16}`, 3 reps. The hybrid TCP **stream lane** terminates TCP at the client and relays it in-order over a QUIC STREAM, so even a single flow aggregates both paths — where raw multipath (datagram tunneling) makes one flow back off on cross-path reorder. Hybrid ON reaches **~187 Mbps** (≈93 % of the 200 Mbps aggregate) at *every* stream count:
+Symmetric 2×100 Mbit / 25 ms, TCP uplink, `iperf3 -P {1,2,4,8,16,32,64}`, 3 reps, measured on the same build. The hybrid TCP **stream lane** terminates TCP at the client and relays it in-order over a QUIC STREAM, so even a single flow aggregates both paths — where a single flow over raw multipath (datagram tunneling) gets no more than the single-path rate (90 Mbps). Hybrid ON reaches **~183 Mbps** (over 91 % of the 200 Mbps aggregate) at *every* stream count:
 
-| WLB, streams (`-P`) | 1 | 2 | 4 | 8 | 16 |
-|---|---|---|---|---|---|
-| hybrid OFF (raw) | 96 | 177 | 167 | 177 | 178 |
-| hybrid ON (lane) | **187** | 186 | 188 | 188 | 188 |
-| gain | **+95 %** | +5 % | +12 % | +6 % | +6 % |
+| WLB, streams (`-P`) | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
+|---|---|---|---|---|---|---|---|
+| single path | 90 | 90 | 88 | 89 | 88 | 88 | 88 |
+| hybrid OFF (raw) | 90 | 165 | 176 | 175 | 171 | 164 | 167 |
+| hybrid ON (lane) | **183** | 183 | 183 | 183 | 183 | 182 | 183 |
 
-Charts: [MinRTT](bench_results/hybrid_mode/hybrid_mode_minrtt_1783350878.png) · [WLB](bench_results/hybrid_mode/hybrid_mode_wlb_1783350878.png) — bench: [`benchmarks/bench_hybrid_scheduler.sh`](benchmarks/bench_hybrid_scheduler.sh) · data: [`bench_results/hybrid_mode/`](bench_results/hybrid_mode/)
+Bench: [`benchmarks/bench_hybrid_scheduler.sh`](benchmarks/bench_hybrid_scheduler.sh) · data: [`bench_results/hybrid_mode/`](bench_results/hybrid_mode/) · charts: [`docs/benchmarks_netns.md`](docs/benchmarks_netns.md#hybrid-mode)
 
-**Asymmetric paths** — same bench on the asymmetric pair (A = 300 Mbit / 10 ms + B = 80 Mbit / 30 ms, 380 Mbps aggregate). Hybrid ON saturates the aggregate (**350–356 Mbps** ≈ 93 % at `-P ≥ 2`) here too, while raw multipath never fully recovers: the cross-path reorder penalty (20 ms vs 60 ms RTT legs) caps it at 330 Mbps even at 16 streams — so unlike the symmetric case, raw multipath needs many parallel streams to close the gap:
+**Asymmetric paths** — same bench on the asymmetric pair (A = 300 Mbit / 10 ms + B = 80 Mbit / 30 ms, 380 Mbps aggregate). Hybrid ON reaches **347–349 Mbps** (over 91 % of the aggregate) at every stream count, a single flow included. Raw multipath needs many parallel streams to get close: a single flow reaches 61 Mbps, below path A alone (265 Mbps); raw multipath passes the single path from 4 streams (299 Mbps) and levels off near 330 Mbps:
 
-| WLB, streams (`-P`) | 1 | 2 | 4 | 8 | 16 |
-|---|---|---|---|---|---|
-| hybrid OFF (raw) | 261 | 271 | 314 | 317 | 330 |
-| hybrid ON (lane) | **327** | 350 | 354 | 356 | 354 |
-| gain | **+26 %** | +29 % | +13 % | +12 % | +7 % |
+| WLB, streams (`-P`) | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
+|---|---|---|---|---|---|---|---|
+| single path | 265 | 265 | 265 | 265 | 266 | 266 | 265 |
+| hybrid OFF (raw) | 61 | 218 | 299 | 323 | 328 | 330 | 331 |
+| hybrid ON (lane) | **349** | 347 | 347 | 347 | 347 | 347 | 347 |
 
-Charts: [MinRTT](bench_results/hybrid_mode/hybrid_mode_asym_minrtt_1785306660.png) · [WLB](bench_results/hybrid_mode/hybrid_mode_asym_wlb_1785306660.png) — data: [`bench_results/hybrid_mode/`](bench_results/hybrid_mode/)
+Data: [`bench_results/hybrid_mode/`](bench_results/hybrid_mode/) · charts: [`docs/benchmarks_netns.md`](docs/benchmarks_netns.md#hybrid-mode)
 
 ### SRT live streaming
 
@@ -1157,7 +1209,7 @@ Full report: [`bench_results/srt/REPORT.md`](bench_results/srt/REPORT.md) — da
 
 ### RTMP live streaming
 
-RTMP runs over a single TCP connection and cannot bond links by itself (commercial bonding products work around this with proprietary protocols and cloud-side conversion). Through mqvpn's [hybrid TCP lane](#hybrid-mode-tcp-lane) it bonds transparently — the encoder and the streaming service stay unmodified. Below, one of two bonded links is cut for 30 seconds mid-stream: direct (left) stops for ~33 s, mqvpn (right) never stops:
+RTMP runs over a single TCP connection and cannot bond links by itself (commercial bonding products work around this with proprietary protocols and cloud-side conversion). Through mqvpn's [TCP boost](#tcp-boost) it bonds transparently — the encoder and the streaming service stay unmodified. Below, one of two bonded links is cut for 30 seconds mid-stream: direct (left) stops for ~33 s, mqvpn (right) never stops:
 
 https://github.com/user-attachments/assets/04d3b4f9-be82-4a85-857d-474e503bfa94
 
@@ -1172,28 +1224,38 @@ Full report with all numbers: [`docs/report/2026-08-11-rtmp-direct-vs-mqvpn-bond
 ## Architecture
 
 ```
-┌─────────────────┐                          ┌─────────────────┐
-│   Application   │                          │    Internet     │
-├─────────────────┤                          ├─────────────────┤
-│   TUN (mqvpn0)  │                          │   TUN (mqvpn0)  │
-├─────────────────┤                          ├─────────────────┤
-│  MASQUE         │    HTTP Datagrams        │  MASQUE         │
-│  CONNECT-IP     │◄──(Context ID = 0)──────►│  CONNECT-IP     │
-├─────────────────┤                          ├─────────────────┤
-│  Multipath QUIC │◄── Path A ──────────────►│  Multipath QUIC │
-│                 │◄── Path B ──────────────►│                 │
-├─────────────────┤                          ├─────────────────┤
-│  UDP (eth0/wlan)│                          │   UDP (eth0)    │
-└─────────────────┘                          └─────────────────┘
++-----------------+                          +-----------------+
+|   Application   |                          |    Internet     |
++-----------------+                          +-----------------+
+|   TUN (mqvpn0)  |                          |   TUN (mqvpn0)  |
++-----------------+                          +-----------------+
+|  MASQUE         |    HTTP Datagrams        |  MASQUE         |
+|  CONNECT-IP     |<--(Context IDs 0, 2, 4)->|  CONNECT-IP     |
++-----------------+                          +-----------------+
+|  Multipath QUIC |<-- Path A -------------->|  Multipath QUIC |
+|                 |<-- Path B -------------->|                 |
++-----------------+                          +-----------------+
+|  UDP (eth0/wlan)|                          |   UDP (eth0)    |
++-----------------+                          +-----------------+
      Client                                      Server
 ```
+
+Context IDs on the datagrams (RFC 9484):
+
+| ID | Carries | Used when |
+|---|---|---|
+| 0 | An IP packet | Always |
+| 2 | An IP packet with a sequence number in front, for the [reorder buffer](#reorder-buffer-datagram-lane) | Both ends turned the reorder buffer on |
+| 4 | A redundant-mode copy with a sequence number in front, so the server can drop the duplicates | Client to server only, when both ends support redundant-mode dedup |
+
+The TCP that [TCP boost](#tcp-boost) carries does not travel in these datagrams: it goes over HTTP/3 request streams.
 
 ## Building
 
 Requirements: Linux, CMake 3.22+, GCC/Clang (C11), libevent 2.x
 
 ```bash
-git clone --recurse-submodules https://github.com/mp0rta/mqvpn.git
+git clone --recurse-submodules https://github.com/mqvpn/mqvpn.git
 cd mqvpn
 # Debian/Ubuntu: install the build dependencies (packaging/build-deps.control)
 sudo apt-get satisfy "$(sed -n 's/^Build-Depends: *//p' packaging/build-deps.control)"
@@ -1263,7 +1325,7 @@ android/
 ├── sdk-native/    # JNI bridge → libmqvpn_jni.so
 ├── sdk-runtime/   # MqvpnPoller (tick-loop)
 ├── sdk-network/   # NetworkMonitor, PathBinder
-├── sdk-core/      # MqvpnVpnService, MqvpnManager, TunnelBridge
+├── sdk-core/      # MqvpnVpnService, MqvpnManager
 └── app/           # Demo app (Jetpack Compose)
 ```
 </details>
@@ -1271,10 +1333,10 @@ android/
 ## Testing
 
 ```bash
-cd build && ctest --output-on-failure       # C library unit tests
+(cd build && ctest --output-on-failure)     # C library unit tests
 sudo scripts/ci_e2e/run_test.sh             # E2E (netns, requires root)
 sudo scripts/run_multipath_test.sh          # multipath failover
-cd android && ./gradlew test                # Android SDK unit tests
+(cd android && ./gradlew test)              # Android SDK unit tests
 ```
 
 ## Usage
@@ -1326,14 +1388,14 @@ mqvpn [--config PATH] --mode client|server [options]
 - [x] v0.4.0 — Experimental backup_fec scheduler, Windows client, server control API support
 - [x] WRTT scheduler with per-path weight control
 - [x] Performance: GSO/GRO, sendmmsg, TUN offload
-- [ ] Android: read the TUN in native code, as the UDP sockets already are
-- [ ] Site router use (the client as the gateway for a whole LAN): fixes from a production deployment ([#434](https://github.com/mp0rta/mqvpn/issues/434)), LAN prefixes routed behind a client without NAT ([#327](https://github.com/mp0rta/mqvpn/issues/327))
-- [ ] Dropping duplicate packets at the tunnel ([#519](https://github.com/mp0rta/mqvpn/issues/519))
-- [ ] Hole punching for a server behind NAT ([#516](https://github.com/mp0rta/mqvpn/issues/516))
-- [ ] HTTP/2 over TCP fallback where UDP is blocked ([#374](https://github.com/mp0rta/mqvpn/issues/374))
-- [ ] Link-layer and L4S ECN hints to cut latency spikes ([#535](https://github.com/mp0rta/mqvpn/issues/535))
-- [ ] Evaluation: reorder buffer with TCP ([#481](https://github.com/mp0rta/mqvpn/issues/481))
-- [ ] Evaluation: no congestion control on a single path ([#99](https://github.com/mp0rta/mqvpn/issues/99))
+- [x] Android: read the TUN in native code, as the UDP sockets already are
+- [ ] Site router use (the client as the gateway for a whole LAN): fixes from a production deployment ([#434](https://github.com/mqvpn/mqvpn/issues/434)), LAN prefixes routed behind a client without NAT ([#327](https://github.com/mqvpn/mqvpn/issues/327))
+- [x] Dropping duplicate packets at the tunnel ([#519](https://github.com/mqvpn/mqvpn/issues/519))
+- [ ] Hole punching for a server behind NAT ([#516](https://github.com/mqvpn/mqvpn/issues/516))
+- [ ] HTTP/2 over TCP fallback where UDP is blocked ([#374](https://github.com/mqvpn/mqvpn/issues/374))
+- [ ] Link-layer and L4S ECN hints to cut latency spikes ([#535](https://github.com/mqvpn/mqvpn/issues/535))
+- [ ] Evaluation: reorder buffer with TCP ([#481](https://github.com/mqvpn/mqvpn/issues/481))
+- [ ] Evaluation: no congestion control on a single path ([#99](https://github.com/mqvpn/mqvpn/issues/99))
 - [ ] Interop testing: mqvpn against other CONNECT-IP implementations (masque-go, Google QUICHE), and multipath against picoquic and noq
 
 ## Protocol Standards

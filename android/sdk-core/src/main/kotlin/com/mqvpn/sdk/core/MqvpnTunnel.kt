@@ -9,6 +9,8 @@ import com.mqvpn.sdk.core.internal.TunnelCallbacks
 import com.mqvpn.sdk.core.internal.planReorder
 import com.mqvpn.sdk.core.internal.planRedundant
 import com.mqvpn.sdk.core.model.MqvpnConfig
+import com.mqvpn.sdk.core.model.Negotiated
+import com.mqvpn.sdk.core.model.Negotiation
 import com.mqvpn.sdk.core.model.PathInfo
 import com.mqvpn.sdk.core.model.ReorderStats
 import com.mqvpn.sdk.core.model.VpnStats
@@ -19,13 +21,14 @@ import com.mqvpn.sdk.native_.NativeBridge
  *
  * All methods must be called from the engine thread (single-thread guarantee).
  *
- * Paths go through the executor-owned native reactor ([reactorHandle]): it
- * wraps each fd in the bundled POSIX bind, polls and drains it on the engine
- * thread, and runs the release/destroy composites.
+ * Paths and the TUN go through the executor-owned native reactor
+ * ([reactorHandle]): it wraps each path fd in the bundled POSIX bind, polls
+ * and drains the paths and the TUN on the engine thread, and runs the
+ * release/destroy composites.
  *
  * After [destroy] the client handle is 0 and every method returns an error
  * (or an empty result) WITHOUT a JNI call: a task queued behind the cleanup
- * that destroyed the client (a TUN batch, for instance) must never reach a
+ * that destroyed the client (a path event, for instance) must never reach a
  * freed pointer. Engine thread only, so the check is race-free.
  */
 class MqvpnTunnel internal constructor(
@@ -52,9 +55,6 @@ class MqvpnTunnel internal constructor(
 
     fun disconnect(): Int = live(ERR_INVALID_STATE) { NativeBridge.clientDisconnect(it) }
 
-    fun setTunActive(active: Boolean, tunFd: Int): Int =
-        live(ERR_INVALID_STATE) { NativeBridge.clientSetTunActive(it, active, tunFd) }
-
     // --- Path management (through the reactor) ---
 
     /**
@@ -80,13 +80,16 @@ class MqvpnTunnel internal constructor(
     fun pathReleased(pathHandle: Long): Int =
         live(ERR_INVALID_STATE) { NativeBridge.reactorPathReleased(reactorHandle, it, pathHandle) }
 
-    // --- I/O feed (TUN; path receive happens inside the reactor's wait) ---
+    // --- TUN (through the reactor, which reads and writes it natively) ---
 
-    /** [offset, offset + length) must lie inside [data]; otherwise [ERR_INVALID_ARG]. */
-    fun onTunPacket(data: ByteArray, offset: Int, length: Int): Int {
-        if (offset < 0 || length <= 0 || offset > data.size - length) return ERR_INVALID_ARG
-        return live(ERR_INVALID_STATE) { NativeBridge.onTunPacket(it, data, offset, length) }
-    }
+    /**
+     * Makes [tunFd] the tunnel's TUN, in place of the current one if there is
+     * one. 0, or an error with the current TUN kept. The caller keeps owning
+     * the fd: it closes a replaced one after this returns, and the last one
+     * after [destroy].
+     */
+    fun setTun(tunFd: Int): Int =
+        live(ERR_INVALID_STATE) { NativeBridge.reactorSetTun(reactorHandle, it, tunFd) }
 
     // --- Engine tick ---
 
@@ -100,6 +103,11 @@ class MqvpnTunnel internal constructor(
         if (!reorderEnabled) return ReorderStats()
         val a = live(null) { NativeBridge.getReorderStats(it) } ?: return ReorderStats()
         return decodeReorderStats(a)
+    }
+
+    fun getNegotiated(): Negotiated {
+        val a = live(null) { NativeBridge.getNegotiated(it) } ?: return Negotiated()
+        return decodeNegotiated(a)
     }
 
     fun getStats(): VpnStats {
@@ -153,7 +161,7 @@ class MqvpnTunnel internal constructor(
      * Whole-client teardown through the reactor (stop polling, harvest,
      * mqvpn_client_destroy, forget the table). The handle is zeroed FIRST so
      * a later task on the engine thread sees a destroyed tunnel. Idempotent.
-     * The caller closes the path fds after this returns.
+     * The caller closes the path fds and the TUN after this returns.
      */
     fun destroy() {
         val h = clientHandle
@@ -166,9 +174,6 @@ class MqvpnTunnel internal constructor(
     companion object {
         private const val TAG = "MqvpnTunnel"
         internal const val REORDER_STATS_FIELDS = 19
-        /** MQVPN_ERR_INVALID_ARG */
-        const val ERR_INVALID_ARG = -1
-        const val ERR_AGAIN = -9
         /** MQVPN_ERR_INVALID_STATE: also what every call returns after [destroy]. */
         const val ERR_INVALID_STATE = -13
         private const val STATE_CLOSED = 6
@@ -252,4 +257,10 @@ class MqvpnTunnel internal constructor(
 internal fun decodeReorderStats(a: LongArray): ReorderStats {
     if (a.size < MqvpnTunnel.REORDER_STATS_FIELDS) return ReorderStats()
     return ReorderStats(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a.copyOfRange(7, 19).toList())
+}
+
+/** Native layout: [valid, reorder, hybrid]; the last two are mqvpn_neg_t values. */
+internal fun decodeNegotiated(raw: IntArray): Negotiated {
+    if (raw.size < 3 || raw[0] == 0) return Negotiated()
+    return Negotiated(Negotiation.entries.getOrNull(raw[1]), Negotiation.entries.getOrNull(raw[2]))
 }

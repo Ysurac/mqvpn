@@ -16,6 +16,13 @@
 #  include <arpa/inet.h>
 #endif
 
+/* One configured user as the CLI and the config file hold it. */
+typedef struct {
+    char name[64];
+    char key[256];
+    char ip[16]; /* fixed tunnel IPv4, "" = from the pool */
+} mqvpn_user_spec_t;
+
 static inline char *
 mqvpn_user_spec_trim(char *s)
 {

@@ -46,7 +46,6 @@ class MyVpnService : MqvpnVpnService() {
             .setSession("mqvpn")
             .addAddress(info.assignedIp, info.prefix)
             .setMtu(info.mtu)
-            .setBlocking(true)
 
         builder.addRoute("0.0.0.0", 0)
 

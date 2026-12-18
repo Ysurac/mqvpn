@@ -112,7 +112,8 @@ if [ "$PHASE" = "mqvpn" ] || [ "$PHASE" = "all" ]; then
     # is then not producible.
     rm -rf "$MQVPN_BUILD"
     # ANDROID_CROSS_COMPILE=ON is the existing "skip libevent + CLI" switch;
-    # it builds exactly the sans-I/O static core (mqvpn_lib) and nothing else.
+    # the build below takes the sans-I/O static core (mqvpn_lib) and the
+    # extension's reactor (mqvpn_mobile_reactor) and nothing else.
     # BORINGSSL_BUILD_DIR must point at the iOS build — the root CMake default
     # is the host build dir and would resolve wrong/absent SSL libs.
     # Hybrid lane ON with the iOS lwIP profile (NE memory ceiling).
@@ -126,7 +127,7 @@ if [ "$PHASE" = "mqvpn" ] || [ "$PHASE" = "all" ]; then
         -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
         -DXQUIC_BUILD_DIR="$XQUIC_BUILD" \
         -DBORINGSSL_BUILD_DIR="$BSSL_BUILD"
-    cmake --build "$MQVPN_BUILD" --target mqvpn_lib
+    cmake --build "$MQVPN_BUILD" --target mqvpn_lib mqvpn_mobile_reactor
 
     echo "=== Checking iOS-profile propagation ==="
     python3 "$SCRIPT_DIR/tests/check_profile_propagation.py" "$MQVPN_BUILD"
@@ -134,14 +135,15 @@ if [ "$PHASE" = "mqvpn" ] || [ "$PHASE" = "all" ]; then
     echo "=== Staging artifacts to $OUT_DIR ==="
     resolve_bssl_libs
     cp "$MQVPN_BUILD/libmqvpn.a" "$OUT_DIR/"
+    cp "$MQVPN_BUILD/libmqvpn_mobile_reactor.a" "$OUT_DIR/"
     cp "$MQVPN_BUILD/liblwip_core.a" "$OUT_DIR/"
     cp "$XQUIC_BUILD/libxquic-static.a" "$OUT_DIR/"
     cp "$SSL_A" "$CRYPTO_A" "$OUT_DIR/"
     echo "=== Done ==="
-    for a in libmqvpn.a liblwip_core.a libxquic-static.a libssl.a libcrypto.a; do
+    for a in libmqvpn.a libmqvpn_mobile_reactor.a liblwip_core.a libxquic-static.a libssl.a libcrypto.a; do
         [ -f "$OUT_DIR/$a" ] || { echo "missing staged archive: $a" >&2; exit 1; }
     done
-    for a in libmqvpn.a liblwip_core.a libxquic-static.a libssl.a libcrypto.a; do
+    for a in libmqvpn.a libmqvpn_mobile_reactor.a liblwip_core.a libxquic-static.a libssl.a libcrypto.a; do
         lipo -info "$OUT_DIR/$a"
     done
 fi

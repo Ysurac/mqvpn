@@ -70,19 +70,15 @@ const latestAggregate = computed(() => {
 
 </ClientOnly>
 
-## ハイブリッド TCP レーン集約（v0.9.0）
+## ハイブリッド TCP レーン集約（v0.23.0）
 
-<p class="section-desc">対称 2×100 Mbit / 25 ms、TCP 上り、<code>iperf3 -P {1,2,4,8,16}</code>、3 回。</p>
+<p class="section-desc">対称 2×100 Mbit / 25 ms、TCP 上り、<code>iperf3 -P {1,2,4,8,16,32,64}</code>、3 回。<code>main</code> の <code>f32bf2ae</code> で計測。</p>
 
-ハイブリッドの TCP **ストリームレーン**はクライアント側で TCP を終端し、順序保証つきの QUIC STREAM で中継します。そのため単一フローでも両パスを集約でき、全ストリーム数で **~187 Mbps**（200 Mbps 集約上限の約 93 %）に到達します。一方、生のマルチパス（データグラムトンネリング）は単一フローがパス間の並べ替えでバックオフするため、並列ストリームが増えて初めて追いつきます（WLB <code>-P 1</code>：96 → 187 Mbps、**+95 %**）。
-
-![ハイブリッド TCP レーン — MinRTT スケジューラ](/img/bench-hybrid-minrtt.png)
+ハイブリッドの TCP **ストリームレーン**はクライアント側で TCP を終端し、順序保証つきの QUIC STREAM で中継します。そのため単一フローでも両パスを集約でき、全ストリーム数で **~183 Mbps**（200 Mbps 集約上限の 91 % 超）に到達します。一方、生のマルチパス（データグラムトンネリング）は、単一ストリームでは平均 90 Mbps と単一パスと同じ水準です。2 ストリーム以上では平均 164–176 Mbps に達しますが、ハイブリッドの 182–183 Mbps は下回ります。
 
 ![ハイブリッド TCP レーン — WLB スケジューラ](/img/bench-hybrid-wlb.png)
 
-**非対称パス**: 同じベンチを非対称 A = 300 Mbit / 10 ms + B = 80 Mbit / 30 ms（集約 380 Mbps）で実施しました。ハイブリッド ON は非対称パスでも集約を飽和させ、<code>-P ≥ 2</code> で **350–357 Mbps**（380 Mbps の約 93 %）に到達します。一方、生のマルチパスはここでは追いつききれません。WLB はパス間の並べ替えペナルティ（RTT 20 ms と 60 ms の差）により 16 ストリームでも 330 Mbps で頭打ちになり、MinRTT は cwnd が詰まったときしか遅い側へあふれない設計のため、ほぼ高速パス単独（~275 Mbps）に留まります。そのため対称構成と異なり、レーンの利得は全ストリーム数で持続します（MinRTT **+29–35 %**、WLB **+26 %**（<code>-P 1</code>）→ **+7 %**（<code>-P 16</code>））。
-
-![ハイブリッド TCP レーン（非対称パス）— MinRTT スケジューラ](/img/bench-hybrid-asym-minrtt.png)
+**非対称パス**: 同じベンチを非対称 A = 300 Mbit / 10 ms + B = 80 Mbit / 30 ms（集約 380 Mbps）で実施しました。ハイブリッド ON は、単一フローを含む全ストリーム数で **347–349 Mbps**（380 Mbps の 91 % 超）に到達します。一方、生のマルチパスは並列ストリームが多くないと近づけません。単一フローは 61 Mbps で、パス A 単独（265 Mbps）を下回ります。4 ストリーム（299 Mbps）で単一パスを上回り、330 Mbps 付近で頭打ちになります。
 
 ![ハイブリッド TCP レーン（非対称パス）— WLB スケジューラ](/img/bench-hybrid-asym-wlb.png)
 
@@ -102,7 +98,7 @@ const latestAggregate = computed(() => {
 
 <p class="section-desc">VMAF：体感画質スコア（0–100、高いほど良い）。</p>
 
-フルレポートと比較動画: [`bench_results/srt/`](https://github.com/mp0rta/mqvpn/tree/main/bench_results/srt)
+フルレポートと比較動画: [`bench_results/srt/`](https://github.com/mqvpn/mqvpn/tree/main/bench_results/srt)
 
 ## RTMP ライブ配信
 
@@ -118,7 +114,7 @@ RTMP は単一の TCP 接続で送るプロトコルで、それ自体では回�
 | バースト損失（モバイル回線相当） | 切断を繰り返し、ほぼ届かない | **安定、切断なし** |
 | 片方の回線を 30 秒遮断 | 配信も切断、回線復旧まで停止 | **配信は切れない** |
 
-数値の詳細はフルレポート: [RTMP ボンディング測定レポート（英語）](https://github.com/mp0rta/mqvpn/blob/main/docs/report/2026-08-11-rtmp-direct-vs-mqvpn-bonding-en.md)、データと動画: [`bench_results/rtmp/`](https://github.com/mp0rta/mqvpn/tree/main/bench_results/rtmp)
+数値の詳細はフルレポート: [RTMP ボンディング測定レポート（英語）](https://github.com/mqvpn/mqvpn/blob/main/docs/report/2026-08-11-rtmp-direct-vs-mqvpn-bonding-en.md)、データと動画: [`bench_results/rtmp/`](https://github.com/mqvpn/mqvpn/tree/main/bench_results/rtmp)
 
 <style scoped>
 .page-desc {

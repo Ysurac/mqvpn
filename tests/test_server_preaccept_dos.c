@@ -5,10 +5,10 @@
  * test_server_preaccept_dos.c — Regression for an unauthenticated,
  * pre-handshake remote DoS in the server accept path (type confusion).
  *
- * Root cause
- * ----------
+ * Root cause (before the fix)
+ * ---------------------------
  * A server QUIC connection starts life with conn->user_data == the engine
- * handle (mqvpn_server_t *), set at xqc_engine_create(). xquic sets the
+ * handle (mqvpn_server_t *), passed to xqc_engine_packet_process(). xquic sets the
  * SERVER_ACCEPT flag while parsing the *header* of the first Initial packet
  * (xqc_packet.c: xqc_conn_server_accept), i.e. BEFORE the ClientHello CRYPTO
  * is decrypted and TLS runs. From that point on, every server->client send
@@ -42,6 +42,9 @@
  *               cb_write_socket sends the CONNECTION_CLOSE cleanly and the
  *               process survives. We observe that close datagram arriving at
  *               the client socket and assert the server stayed up.
+ *
+ * A second probe (step 5) covers xquic's conn_closing callback, which can fire
+ * for a connection the server never accepted.
  *
  * No root, no TUN, no elevated privileges: two loopback UDP sockets only.
  */
@@ -165,6 +168,34 @@ make_udp_loopback(struct sockaddr_in *out_addr)
     return fd;
 }
 
+/* A QUIC v1 Initial whose token length (16383) runs past the end of the
+ * datagram: xquic creates a connection for its DCID, then fails to parse the
+ * header before it accepts the connection. */
+static void
+bad_initial(uint8_t *b, size_t size)
+{
+    static const uint8_t hdr[] = {
+        0xC3, 0,    0, 0, 1,             /* Initial, version 1 */
+        8,    1,    2, 3, 4, 5, 6, 7, 8, /* DCID */
+        8,    1,    2, 3, 4, 5, 6, 7, 8, /* SCID */
+        0x7F, 0xFF,                      /* token length */
+    };
+    memset(b, 0, size);
+    memcpy(b, hdr, sizeof(hdr));
+}
+
+/* xquic logs this when the short Initial of step 5 closes the connection that
+ * the full-size one left unaccepted; that close raises conn_closing. */
+static int g_short_initial_closed;
+
+static void
+svr_log(mqvpn_log_level_t level, const char *msg, void *user_ctx)
+{
+    (void)level;
+    (void)user_ctx;
+    if (strstr(msg, "initial size too small")) g_short_initial_closed = 1;
+}
+
 int
 main(void)
 {
@@ -190,10 +221,20 @@ main(void)
     mqvpn_config_set_subnet(cfg, "10.0.0.0/24");
     mqvpn_config_set_tls_cert(cfg, TEST_CERT_FILE, TEST_KEY_FILE);
     mqvpn_config_set_log_level(cfg, MQVPN_LOG_ERROR);
+    /* server_host and tls_server_name are client keys and a server ignores
+     * them. Filled, they turn the server handle misread as an svr_conn_t
+     * (whose fields overlay them) into wild pointers that crash, instead of
+     * zeros. */
+    char host[251];
+    memset(host, 'A', sizeof(host) - 1);
+    host[sizeof(host) - 1] = '\0';
+    mqvpn_config_set_server(cfg, host, 443);
+    mqvpn_config_set_tls_server_name(cfg, host);
 
     mqvpn_server_callbacks_t cbs = MQVPN_SERVER_CALLBACKS_INIT;
     cbs.tun_output = svr_tun_output;
     cbs.tunnel_config_ready = svr_tunnel_config_ready;
+    cbs.log = svr_log;
 
     mqvpn_server_t *svr = mqvpn_server_new(cfg, &cbs, NULL);
     mqvpn_config_free(cfg);
@@ -327,10 +368,36 @@ main(void)
     fprintf(stderr, "[loop done] svr_recv=%d svr->cli=%d\n", svr_recv_pkts,
             svr_close_datagrams);
 
-    /* 5. Assert: reaching here at all means the server did NOT crash on the
+    /* 5. A full-size bad_initial leaves a connection unaccepted; a short
+     * datagram to it is then a protocol violation, and xquic reports the
+     * connection closing (conn_closing) before cb_accept ever ran. */
+    int rc = 0;
+    uint8_t raw[1200];
+    const size_t raw_len[] = {sizeof(raw), 100};
+    for (int i = 0; i < 2; i++) {
+        bad_initial(raw, raw_len[i]);
+        struct pollfd pfd = {.fd = svr_fd, .events = POLLIN};
+        if (sendto(cli_fd, raw, raw_len[i], 0, (struct sockaddr *)&svr_addr,
+                   sizeof(svr_addr)) != (ssize_t)raw_len[i] ||
+            poll(&pfd, 1, 1000) != 1) {
+            printf("  probe %d did not reach the server                           FAIL\n",
+                   i);
+            rc = 1;
+            break;
+        }
+        mqvpn_bind_posix_server_drain(svr_tctx, svr, 64);
+        mqvpn_server_tick(svr);
+    }
+    if (g_short_initial_closed) {
+        printf("  server survived conn_closing before accept                  PASS\n");
+    } else {
+        printf("  server did not close the unaccepted connection              FAIL\n");
+        rc = 1;
+    }
+
+    /* 6. Assert: reaching here at all means the server did NOT crash on the
      * hostile pre-accept send. The observed close datagram proves the
      * (formerly type-confused) write path ran with a valid connection. */
-    int rc = 0;
     if (svr_close_datagrams > 0) {
         printf("  server survived hostile no-ALPN probe (close datagrams=%d)   PASS\n",
                svr_close_datagrams);

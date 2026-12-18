@@ -682,11 +682,11 @@ test_config_user_slot_reuse(void)
     ASSERT_EQ(mqvpn_config_add_user(cfg, "bob", "kb"), MQVPN_OK);
     ASSERT_EQ(mqvpn_config_set_user_fixed_ip(cfg, "bob", "10.0.0.7"), MQVPN_OK);
     ASSERT_EQ(mqvpn_config_remove_user(cfg, "bob"), MQVPN_OK);
-    ASSERT_EQ(cfg->user_fixed_ips[1][0], '\0');
-    ASSERT_EQ(cfg->user_keys[1][0], '\0');
+    ASSERT_EQ(cfg->users[1].ip4, 0u);
+    ASSERT_EQ(cfg->users[1].key[0], '\0');
     ASSERT_EQ(mqvpn_config_add_user(cfg, "carol", "kc"), MQVPN_OK);
-    ASSERT_EQ(strcmp(cfg->user_names[1], "carol"), 0);
-    ASSERT_EQ(cfg->user_fixed_ips[1][0], '\0');
+    ASSERT_EQ(strcmp(cfg->users[1].name, "carol"), 0);
+    ASSERT_EQ(cfg->users[1].ip4, 0u);
 
     char longname[80];
     memset(longname, 'n', sizeof(longname) - 1);

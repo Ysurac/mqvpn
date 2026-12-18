@@ -202,14 +202,14 @@ mqvpn_config_add_user_ip(mqvpn_config_t *cfg, const char *username, const char *
                          const char *ip)
 {
     if (!cfg || !username || !key || username[0] == '\0' || key[0] == '\0' ||
-        strlen(username) >= sizeof(cfg->user_names[0])) {
+        strlen(username) >= sizeof(cfg->users[0].name)) {
         return MQVPN_ERR_INVALID_ARG;
     }
 
     /* Reject characters that would break JSON serialization in control API,
      * and names/keys that would only fit shortened. */
-    if (!mqvpn_user_name_ok(username, sizeof(cfg->user_names[0])) ||
-        strlen(key) >= sizeof(cfg->user_keys[0]))
+    if (!mqvpn_user_name_ok(username, sizeof(cfg->users[0].name)) ||
+        strlen(key) >= sizeof(cfg->users[0].key))
         return MQVPN_ERR_INVALID_ARG;
 
     struct in_addr a = {0};
@@ -222,28 +222,23 @@ mqvpn_config_add_user_ip(mqvpn_config_t *cfg, const char *username, const char *
 
     int idx = -1;
     for (int i = 0; i < cfg->n_users; i++) {
-        if (strcmp(cfg->user_names[i], username) == 0) idx = i;
+        if (strcmp(cfg->users[i].name, username) == 0) idx = i;
     }
     if (ip) {
         for (int i = 0; i < cfg->n_users; i++) {
-            struct in_addr b;
-            if (i != idx && cfg->user_fixed_ips[i][0] &&
-                inet_pton(AF_INET, cfg->user_fixed_ips[i], &b) == 1 &&
-                b.s_addr == a.s_addr)
-                return MQVPN_ERR_INVALID_ARG;
+            if (i != idx && cfg->users[i].ip4 == a.s_addr) return MQVPN_ERR_INVALID_ARG;
         }
     }
 
     if (idx < 0) {
         if (cfg->n_users >= MQVPN_MAX_USERS) return MQVPN_ERR_MAX_CLIENTS;
         idx = cfg->n_users++;
-        snprintf(cfg->user_names[idx], sizeof(cfg->user_names[idx]), "%s", username);
+        snprintf(cfg->users[idx].name, sizeof(cfg->users[idx].name), "%s", username);
         /* A new user starts dynamic, whatever a previous occupant of the slot had. */
-        cfg->user_fixed_ips[idx][0] = '\0';
+        cfg->users[idx].ip4 = 0;
     }
-    snprintf(cfg->user_keys[idx], sizeof(cfg->user_keys[idx]), "%s", key);
-    if (ip)
-        snprintf(cfg->user_fixed_ips[idx], sizeof(cfg->user_fixed_ips[idx]), "%s", ip);
+    snprintf(cfg->users[idx].key, sizeof(cfg->users[idx].key), "%s", key);
+    if (ip) cfg->users[idx].ip4 = a.s_addr;
     return MQVPN_OK;
 }
 
@@ -255,21 +250,13 @@ mqvpn_config_remove_user(mqvpn_config_t *cfg, const char *username)
     }
 
     for (int i = 0; i < cfg->n_users; i++) {
-        if (strcmp(cfg->user_names[i], username) == 0) {
-            for (int j = i + 1; j < cfg->n_users; j++) {
-                memcpy(cfg->user_names[j - 1], cfg->user_names[j],
-                       sizeof(cfg->user_names[j - 1]));
-                memcpy(cfg->user_keys[j - 1], cfg->user_keys[j],
-                       sizeof(cfg->user_keys[j - 1]));
-                memcpy(cfg->user_fixed_ips[j - 1], cfg->user_fixed_ips[j],
-                       sizeof(cfg->user_fixed_ips[j - 1]));
-            }
+        if (strcmp(cfg->users[i].name, username) == 0) {
             cfg->n_users--;
+            memmove(&cfg->users[i], &cfg->users[i + 1],
+                    (size_t)(cfg->n_users - i) * sizeof(cfg->users[0]));
             /* Clear the vacated last slot (key included) so nothing of the
              * old occupant survives into the next add. */
-            memset(cfg->user_names[cfg->n_users], 0, sizeof(cfg->user_names[0]));
-            memset(cfg->user_keys[cfg->n_users], 0, sizeof(cfg->user_keys[0]));
-            memset(cfg->user_fixed_ips[cfg->n_users], 0, sizeof(cfg->user_fixed_ips[0]));
+            memset(&cfg->users[cfg->n_users], 0, sizeof(cfg->users[0]));
             return MQVPN_OK;
         }
     }
@@ -282,9 +269,14 @@ mqvpn_config_set_user_fixed_ip(mqvpn_config_t *cfg, const char *username, const 
 {
     if (!cfg || !username || !ip || username[0] == '\0') return MQVPN_ERR_INVALID_ARG;
 
+    /* "" clears the address; anything else must be a usable IPv4 address. */
+    struct in_addr a = {0};
+    if (ip[0] != '\0' && (inet_pton(AF_INET, ip, &a) != 1 || a.s_addr == 0))
+        return MQVPN_ERR_INVALID_ARG;
+
     for (int i = 0; i < cfg->n_users; i++) {
-        if (strcmp(cfg->user_names[i], username) == 0) {
-            snprintf(cfg->user_fixed_ips[i], sizeof(cfg->user_fixed_ips[i]), "%s", ip);
+        if (strcmp(cfg->users[i].name, username) == 0) {
+            cfg->users[i].ip4 = a.s_addr;
             return MQVPN_OK;
         }
     }

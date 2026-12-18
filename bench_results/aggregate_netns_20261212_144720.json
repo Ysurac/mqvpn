@@ -1,0 +1,128 @@
+{
+  "test": "aggregate",
+  "env": "netns",
+  "scheduler": "wlb",
+  "timestamp": "2026-12-12T14:47:20+00:00",
+  "netem": {
+    "path_a": {
+      "one_way_delay_ms": 25,
+      "rtt_ms": 50,
+      "rate_mbit": 100,
+      "netem": "delay 25ms rate 100mbit limit 2000"
+    },
+    "path_b": {
+      "one_way_delay_ms": 25,
+      "rtt_ms": 50,
+      "rate_mbit": 100,
+      "netem": "delay 25ms rate 100mbit limit 2000"
+    }
+  },
+  "theoretical_max_mbps": 200,
+  "results": [
+    {
+      "streams": 1,
+      "single_path_mbps": 83.3,
+      "multipath_mbps": 74.6,
+      "single_path_runs": [
+        83.3,
+        83.4,
+        83.3
+      ],
+      "multipath_runs": [
+        87.6,
+        87.8,
+        48.3
+      ]
+    },
+    {
+      "streams": 2,
+      "single_path_mbps": 86.2,
+      "multipath_mbps": 168.9,
+      "single_path_runs": [
+        86.3,
+        86.8,
+        85.6
+      ],
+      "multipath_runs": [
+        169.7,
+        167.1,
+        169.9
+      ]
+    },
+    {
+      "streams": 4,
+      "single_path_mbps": 86.7,
+      "multipath_mbps": 164.5,
+      "single_path_runs": [
+        86.5,
+        87.0,
+        86.7
+      ],
+      "multipath_runs": [
+        152.3,
+        172.4,
+        168.7
+      ]
+    },
+    {
+      "streams": 8,
+      "single_path_mbps": 86.4,
+      "multipath_mbps": 171.8,
+      "single_path_runs": [
+        86.4,
+        86.0,
+        86.8
+      ],
+      "multipath_runs": [
+        171.6,
+        171.6,
+        172.2
+      ]
+    },
+    {
+      "streams": 16,
+      "single_path_mbps": 85.9,
+      "multipath_mbps": 165.9,
+      "single_path_runs": [
+        86.4,
+        85.8,
+        85.4
+      ],
+      "multipath_runs": [
+        163.1,
+        160.5,
+        174.2
+      ]
+    },
+    {
+      "streams": 32,
+      "single_path_mbps": 85.1,
+      "multipath_mbps": 171.9,
+      "single_path_runs": [
+        85.3,
+        84.8,
+        85.2
+      ],
+      "multipath_runs": [
+        172.1,
+        172.0,
+        171.6
+      ]
+    },
+    {
+      "streams": 64,
+      "single_path_mbps": 83.6,
+      "multipath_mbps": 162.8,
+      "single_path_runs": [
+        83.9,
+        83.7,
+        83.3
+      ],
+      "multipath_runs": [
+        170.6,
+        159.0,
+        158.9
+      ]
+    }
+  ]
+}

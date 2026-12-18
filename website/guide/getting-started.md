@@ -8,19 +8,19 @@ mqvpn is an L3 multipath VPN built on MASQUE CONNECT-IP (RFC 9484) and Multipath
 
 #### Debian and Ubuntu (deb packages)
 
-The `mqvpn` deb contains the VPN program for both client and server; `mqvpn-server` adds the server service, NAT setup, and first-run configuration. Download the `mqvpn` and `mqvpn-server` debs of the same version from [Releases](https://github.com/mp0rta/mqvpn/releases/latest), then install both.
+The `mqvpn` deb contains the VPN program for both client and server; `mqvpn-server` adds the server service, NAT setup, and first-run configuration. Download the `mqvpn` and `mqvpn-server` debs of the same version from [Releases](https://github.com/mqvpn/mqvpn/releases/latest), then install both.
 
 ```bash
 # Latest release version and the architecture of this machine
-V=$(curl -fsSL https://api.github.com/repos/mp0rta/mqvpn/releases/latest \
+V=$(curl -fsSL https://api.github.com/repos/mqvpn/mqvpn/releases/latest \
   | grep -Po '"tag_name": "v\K[^"]+')
 A=$(dpkg --print-architecture)
-B=https://github.com/mp0rta/mqvpn/releases/download/v$V
+B=https://github.com/mqvpn/mqvpn/releases/download/v$V
 curl -fLO $B/mqvpn_${V}_$A.deb -fLO $B/mqvpn-server_${V}_$A.deb
 sudo apt install ./mqvpn_${V}_$A.deb ./mqvpn-server_${V}_$A.deb
 ```
 
-The install generates a certificate, auth key, and server config, then starts the server and registers it for automatic startup on boot. It keeps a certificate or config that already exists. The generated config turns on hybrid mode and the reorder buffer on the server side; each takes effect only for clients that also turn it on. It also sets `AllowClientScheduler = true`, so a client can ask for its own download scheduler.
+The install generates a certificate, auth key, and server config, then starts the server and registers it for automatic startup on boot. It keeps a certificate or config that already exists. The generated config turns on TCP boost (`[Hybrid]`) and the reorder buffer on the server side; each takes effect only for clients that also turn it on. It also sets `AllowClientScheduler = true`, so a client can ask for its own download scheduler.
 
 The install prints the auth key and a connection link with a QR code (see [Quick Start](#quick-start)). Run `sudo mqvpn-server-info` to show them again.
 
@@ -44,20 +44,20 @@ The server files moved from the `mqvpn` deb to the new `mqvpn-server` deb. Insta
 Run the following to install the binary to `/usr/local` and generate the same certificate, auth key, and server config as the deb.
 
 ```bash
-curl -fsSL https://github.com/mp0rta/mqvpn/releases/latest/download/install.sh | sudo bash
+curl -fsSL https://github.com/mqvpn/mqvpn/releases/latest/download/install.sh | sudo bash
 ```
 
 Add `--start` to also start the server and register it for automatic startup on boot.
 
 ```bash
-curl -fsSL https://github.com/mp0rta/mqvpn/releases/latest/download/install.sh \
+curl -fsSL https://github.com/mqvpn/mqvpn/releases/latest/download/install.sh \
     | sudo bash -s -- --start
 ```
 
 Port and subnet can be customized with additional options.
 
 ```bash
-curl -fsSL https://github.com/mp0rta/mqvpn/releases/latest/download/install.sh \
+curl -fsSL https://github.com/mqvpn/mqvpn/releases/latest/download/install.sh \
     | sudo bash -s -- --start --port 10020 --subnet 10.8.0.0/24
 ```
 
@@ -79,7 +79,7 @@ docker run -d --name mqvpn --restart unless-stopped \
   --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1 \
   --sysctl net.ipv4.conf.all.accept_local=1 \
   -p 443:443/udp -v mqvpn-data:/etc/mqvpn \
-  ghcr.io/mp0rta/mqvpn
+  ghcr.io/mqvpn/mqvpn
 ```
 
 | Option | What it does |
@@ -144,7 +144,7 @@ The settings stay in the volume.
 To update, pull the image again and create the container again.
 
 ```bash
-docker pull ghcr.io/mp0rta/mqvpn
+docker pull ghcr.io/mqvpn/mqvpn
 docker rm -f mqvpn
 # run the docker run command above again
 ```
@@ -180,12 +180,12 @@ The file holds the auth key, so it is stored readable by its owner only.
 
 ```bash
 docker run --rm -v mqvpn-data:/etc/mqvpn -v "$PWD/server.conf:/in/server.conf:ro" \
-  ghcr.io/mp0rta/mqvpn install -m 600 /in/server.conf /etc/mqvpn/server.conf
+  ghcr.io/mqvpn/mqvpn install -m 600 /in/server.conf /etc/mqvpn/server.conf
 ```
 
 ##### Compose
 
-A Compose file with the same settings is at [`packaging/docker/compose.yaml`](https://github.com/mp0rta/mqvpn/blob/main/packaging/docker/compose.yaml).
+A Compose file with the same settings is at [`packaging/docker/compose.yaml`](https://github.com/mqvpn/mqvpn/blob/main/packaging/docker/compose.yaml).
 
 ::: warning
 Both install methods generate a self-signed certificate when the server has none. Connecting with the link is safe with that certificate, because the link carries the fingerprint of the server's public key (the "pin"), which lets the client recognise the real server. If you want to run the server under a domain name, replace the certificate with one from a certificate authority such as Let's Encrypt. Both are fully supported ways to run a server. You can also pin the server key yourself with `--pinned-pubkey` (see `PinnedPubkey` in the configuration guide). `--insecure` skips the server check completely and is for testing only. If an existing client config still has `Insecure = true`, remove that line when you use a pin or a link. The deb keeps a certificate that is already in place.
@@ -194,24 +194,24 @@ Point `--cert` (or `Cert` / `cert_file` in a config file) at the full chain file
 
 ### Client (Debian and Ubuntu)
 
-Download the latest `mqvpn` deb from [Releases](https://github.com/mp0rta/mqvpn/releases/latest).
+Download the latest `mqvpn` deb from [Releases](https://github.com/mqvpn/mqvpn/releases/latest).
 
 ```bash
 # Latest release version and the architecture of this machine
-V=$(curl -fsSL https://api.github.com/repos/mp0rta/mqvpn/releases/latest \
+V=$(curl -fsSL https://api.github.com/repos/mqvpn/mqvpn/releases/latest \
   | grep -Po '"tag_name": "v\K[^"]+')
 A=$(dpkg --print-architecture)
-curl -fLO https://github.com/mp0rta/mqvpn/releases/download/v$V/mqvpn_${V}_$A.deb
+curl -fLO https://github.com/mqvpn/mqvpn/releases/download/v$V/mqvpn_${V}_$A.deb
 sudo apt install ./mqvpn_${V}_$A.deb
 ```
 
 ### Windows client
 
-Pre-built binaries are shipped for Windows amd64 and arm64. Download `mqvpn_<VERSION>_windows_<ARCH>.zip` from [Releases](https://github.com/mp0rta/mqvpn/releases/latest), extract, and follow the bundled `README.txt` (admin PowerShell required).
+Pre-built binaries are shipped for Windows amd64 and arm64. Download `mqvpn_<VERSION>_windows_<ARCH>.zip` from [Releases](https://github.com/mqvpn/mqvpn/releases/latest), extract, and follow the bundled `README.txt` (admin PowerShell required).
 
 ### macOS client
 
-Pre-built binaries are shipped for Apple silicon (arm64). Download `mqvpn_<VERSION>_darwin_arm64.tar.gz` from [Releases](https://github.com/mp0rta/mqvpn/releases/latest), extract, and follow the bundled `README.txt` (sudo required).
+Pre-built binaries are shipped for Apple silicon (arm64). Download `mqvpn_<VERSION>_darwin_arm64.tar.gz` from [Releases](https://github.com/mqvpn/mqvpn/releases/latest), extract, and follow the bundled `README.txt` (sudo required).
 
 ### Build from source
 
@@ -273,7 +273,7 @@ sudo mqvpn --mode client --server YOUR_SERVER:443 \
 `--pin` (or `Pin` in the `[Server]` section of a config file) is the pin from the link. Leave it out if the server has a certificate from a certificate authority. `--insecure` (or `Insecure = true`) means "do not check the server at all"; it is for testing only; it cannot be combined with a pin, and mqvpn refuses to start if both are set.
 
 ::: tip
-Without `--path`, the client uses the default interface (single path). Multipath requires two or more `--path` flags. See [Multipath](./multipath) for details.
+On Linux, without `--path` the client uses the default interface (single path). On Windows, `--path` is always required, for example `--path "Ethernet"`. Multipath requires two or more `--path` flags. See [Multipath](./multipath) for details.
 :::
 
 ::: warning

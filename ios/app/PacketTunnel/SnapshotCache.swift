@@ -6,8 +6,8 @@ import Foundation
 /// Tick-thread producer of the app-facing `TunnelSnapshot`.
 ///
 /// THREADING (single-direction hand-off): the ONLY writer of `latest` is
-/// `collect()`, which runs on the tick thread (fired by a Timer added to that
-/// run loop in `start()`, the same pattern GateMetrics uses). The ONLY reader
+/// `collect()`, which runs on the tick thread (a periodic of the engine's loop
+/// registered in `start()`, the same pattern GateMetrics uses). The ONLY reader
 /// is `read()`, called from `handleAppMessage`'s arbitrary NE thread. `lock`
 /// guards just that one hand-off cell; nothing else is shared. The engine's
 /// `state()`/`paths()` accessors are tick-thread-confined, so they are touched
@@ -17,7 +17,6 @@ final class SnapshotCache {
     private let binder: PathBinder
     private let lock = NSLock()
     private var latest: TunnelSnapshot?
-    private var timer: Timer?
     /// Tick-thread-confined: first-ESTABLISHED wall-clock, for uptime display.
     private var connectedSince: Double?
     /// Tick-thread-confined: provider-side monotonic ordering key, one per
@@ -35,15 +34,11 @@ final class SnapshotCache {
     }
 
     /// MUST be called on the tick thread (inside `engine.perform{}`), like
-    /// GateMetrics.start(). Adds a 1 s producer timer to the tick run loop —
+    /// GateMetrics.start(). Registers a 1 s producer periodic on the loop —
     /// the same cadence as PathBinder's reconcile poll.
     func start() {
         collect()   // seed one snapshot immediately so an early poll has data
-        let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
-            self?.collect()
-        }
-        RunLoop.current.add(t, forMode: .default)
-        timer = t
+        engine.every(1.0) { [weak self] in self?.collect() }
     }
 
     /// Reader for `handleAppMessage` (any thread). Returns nil until the first
@@ -61,7 +56,7 @@ final class SnapshotCache {
         return try? ProviderMessage.encode(snap)
     }
 
-    /// Tick thread only (fired by the Timer added in `start()`).
+    /// Tick thread only (the periodic registered in `start()`).
     private func collect() {
         let state = engine.state()
         let now = Date().timeIntervalSince1970
@@ -92,6 +87,7 @@ final class SnapshotCache {
         seq &+= 1
         let stats = engine.stats()
         let reorder = engine.reorderStats()
+        let negotiated = engine.negotiated()
         let sample = TunnelSample(
             seq: seq, wallMs: UInt64(now * 1000),
             monoMs: UInt64(mqvpn_ios_clock_us(nil) / 1000),
@@ -106,7 +102,8 @@ final class SnapshotCache {
                                   connectedSince: connectedSince, paths: paths,
                                   seq: seq, reorderConfigured: engine.reorderConfigured,
                                   reorder: reorder, tunnel: engine.tunnelInfo, stats: stats,
-                                  bootId: bootId)
+                                  bootId: bootId, negotiatedReorder: negotiated.reorder,
+                                  negotiatedHybrid: negotiated.hybrid)
         lock.lock()
         ring.append(sample)
         latest = snap

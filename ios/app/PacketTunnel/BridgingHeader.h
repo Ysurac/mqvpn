@@ -6,6 +6,8 @@
 #include <libmqvpn.h>
 #include <mqvpn_bind_posix.h>
 #include "mqvpn_clock_shim.h"
+#include "platform/mobile/reactor.h"
+#include "platform/mobile/utun_fd.h"
 
 // Global library log sink (src/log.h, an internal symbol of the static
 // archive — like mqvpn_client_get_reorder_stats below): routes every global
@@ -23,6 +25,11 @@ void mqvpn_log_set_sink(mqvpn_log_fn fn, void *user_ctx);
 // opaque via libmqvpn.h.
 #include "reorder.h"
 int mqvpn_client_get_reorder_stats(const mqvpn_client_t *c, mqvpn_reorder_stats_t *out);
+
+// Internal negotiation result, the same way: mqvpn_negotiated.h supplies
+// mqvpn_negotiated_t, the same definition the library is built with.
+#include "mqvpn_negotiated.h"
+int mqvpn_client_get_negotiated(const mqvpn_client_t *c, mqvpn_negotiated_t *out);
 
 // Extension-side layout fingerprint (reorder_layout_shim.c).
 uint64_t mqvpn_ext_reorder_layout_id(void);
