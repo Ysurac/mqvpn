@@ -328,7 +328,7 @@ tun_pending(int fd)
 static int
 real_tun_readable(mqvpn_client_t *c)
 {
-    mqvpn_interest_t in;
+    mqvpn_interest_t in = {.struct_size = sizeof(in)};
     CHECK(mqvpn_client_get_interest(c, &in) == MQVPN_OK);
     return in.tun_readable;
 }

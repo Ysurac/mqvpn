@@ -1847,7 +1847,7 @@ TEST(session_rx_counts_wire_bytes)
     memset(pkt, 0xAB, sizeof(pkt));
     mqvpn_client_on_socket_recv(c, h, pkt, sizeof(pkt), NULL, 0);
 
-    mqvpn_stats_t st;
+    mqvpn_stats_t st = {.struct_size = sizeof(st)};
     ASSERT_EQ(mqvpn_client_get_stats(c, &st), MQVPN_OK);
     ASSERT_EQ(st.bytes_rx, 100);
 
@@ -1873,7 +1873,7 @@ TEST(session_rx_survives_path_readd)
     ASSERT_NE(h2, (mqvpn_path_handle_t)-1);
     mqvpn_client_on_socket_recv(c, h2, pkt, 50, NULL, 0);
 
-    mqvpn_stats_t st;
+    mqvpn_stats_t st = {.struct_size = sizeof(st)};
     ASSERT_EQ(mqvpn_client_get_stats(c, &st), MQVPN_OK);
     ASSERT_EQ(st.bytes_rx, 150);
 
@@ -5177,7 +5177,7 @@ TEST(handshake_timeout_flag)
 {
     fake_transport_t *t;
     mqvpn_client_t *c = make_clocked_connecting_client(&t, FAKE_ACCEPT_ALL);
-    mqvpn_path_info_t info[1];
+    mqvpn_path_info_t info[1] = {{.struct_size = sizeof(info[0])}};
     int n = 0;
     ASSERT_EQ(mqvpn_client_get_paths(c, info, 1, &n), MQVPN_OK);
     ASSERT_EQ(n, 1);
@@ -5223,7 +5223,7 @@ TEST(path_fail_no_answer_on_stalled_primary)
 {
     fake_transport_t *t;
     mqvpn_client_t *c = make_clocked_connecting_client(&t, FAKE_ACCEPT_ALL);
-    mqvpn_path_info_t info[1];
+    mqvpn_path_info_t info[1] = {{.struct_size = sizeof(info[0])}};
     int n = 0;
     ASSERT_EQ(mqvpn_client_get_paths(c, info, 1, &n), MQVPN_OK);
     ASSERT_EQ(n, 1);
@@ -5261,7 +5261,7 @@ TEST(path_fail_send_before_active)
 {
     fake_transport_t *t;
     mqvpn_client_t *c = make_clocked_connecting_client(&t, FAKE_FAILED);
-    mqvpn_path_info_t info[1];
+    mqvpn_path_info_t info[1] = {{.struct_size = sizeof(info[0])}};
     int n = 0;
     ASSERT_EQ(mqvpn_client_get_paths(c, info, 1, &n), MQVPN_OK);
     ASSERT_EQ(n, 1);
@@ -5286,7 +5286,7 @@ TEST(stall_after_reported_failure_is_no_timeout)
 {
     fake_transport_t *t;
     mqvpn_client_t *c = make_clocked_connecting_client(&t, FAKE_ACCEPT_ALL);
-    mqvpn_path_info_t info[1];
+    mqvpn_path_info_t info[1] = {{.struct_size = sizeof(info[0])}};
     int n = 0;
     ASSERT_EQ(mqvpn_client_get_paths(c, info, 1, &n), MQVPN_OK);
     ASSERT_EQ(n, 1);
@@ -5318,7 +5318,7 @@ TEST(send_failure_names_only_its_attempt)
 {
     fake_transport_t *t;
     mqvpn_client_t *c = make_clocked_connecting_client(&t, FAKE_FAILED);
-    mqvpn_path_info_t info[1];
+    mqvpn_path_info_t info[1] = {{.struct_size = sizeof(info[0])}};
     int n = 0;
     ASSERT_EQ(mqvpn_client_get_paths(c, info, 1, &n), MQVPN_OK);
     ASSERT_EQ(n, 1);
@@ -5347,7 +5347,7 @@ TEST(send_failure_on_active_path_sets_nothing)
 {
     fake_transport_t *t;
     mqvpn_client_t *c = make_connecting_client(&t, FAKE_FAILED, 1);
-    mqvpn_path_info_t info[1];
+    mqvpn_path_info_t info[1] = {{.struct_size = sizeof(info[0])}};
     int n = 0;
     ASSERT_EQ(mqvpn_client_get_paths(c, info, 1, &n), MQVPN_OK);
     ASSERT_EQ(n, 1);
@@ -5612,7 +5612,7 @@ static mqvpn_client_t *
 make_failing_path_client(fake_transport_t **t, mqvpn_path_handle_t *h)
 {
     mqvpn_client_t *c = make_clocked_connecting_client(t, FAKE_FAILED);
-    mqvpn_path_info_t info[1];
+    mqvpn_path_info_t info[1] = {{.struct_size = sizeof(info[0])}};
     int n = 0;
     ASSERT_EQ(mqvpn_client_get_paths(c, info, 1, &n), MQVPN_OK);
     *h = info[0].handle;

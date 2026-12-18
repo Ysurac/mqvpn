@@ -80,7 +80,7 @@ mqvpn_mobile_reactor_wake(mqvpn_mobile_reactor_t *r)
 static int
 tun_readable(const mqvpn_client_t *client)
 {
-    mqvpn_interest_t in;
+    mqvpn_interest_t in = {.struct_size = sizeof(in)};
     return mqvpn_client_get_interest(client, &in) == MQVPN_OK && in.tun_readable;
 }
 
