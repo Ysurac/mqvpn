@@ -3832,6 +3832,42 @@ TEST(client_reconnects_when_a_retrying_path_runs_out_of_path_ids)
     status_churn_teardown(&f);
 }
 
+/* Past the cap, with the live path's network gone too (its sends fail), the
+ * CONNECTION_CLOSE the watchdog asks for cannot be sent: the connection ends
+ * at once instead of waiting for its idle timeout, and the client reconnects. */
+TEST(client_reconnects_when_path_ids_run_out_and_its_close_cannot_be_sent)
+{
+    status_churn_t f;
+    status_churn_setup(&f, 128);
+
+    int cycles = 0;
+    for (; cycles < 200; cycles++) {
+        status_churn_remove_path(&f);
+        status_churn_open_path(&f, 1);
+        if (!status_churn_pump_until_active(&f, 2, 2000)) break;
+    }
+    ASSERT_EQ(cycles, 127);
+
+    /* Path 0's socket now fails every send to the IPv4 server (ENETUNREACH). */
+    int dead = socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    ASSERT_NE(dead, -1);
+    int v6only = 1;
+    ASSERT_EQ(setsockopt(dead, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only)), 0);
+    ASSERT_EQ(dup2(dead, f.cli_fd[0]), f.cli_fd[0]);
+    close(dead);
+
+    for (int elapsed = 0; elapsed < 30000 && g_path_ids_left_log == 0; elapsed += 20)
+        status_churn_pump(&f, 20);
+    ASSERT_EQ(g_path_ids_left_log, 1);
+    for (int elapsed = 0;
+         elapsed < 1000 && mqvpn_client_get_state(f.cli) != MQVPN_STATE_RECONNECTING;
+         elapsed += 20)
+        status_churn_pump(&f, 20);
+    ASSERT_EQ(mqvpn_client_get_state(f.cli), MQVPN_STATE_RECONNECTING);
+
+    status_churn_teardown(&f);
+}
+
 /* Past the cap, a refusal 15 s after the first one marks the connection, and
  * the path is removed before the client ticks again: no refused path waits
  * any more, so the watchdog closes nothing. */
@@ -4601,6 +4637,7 @@ main(void)
     run_client_keeps_connection_while_a_grant_is_late();
     run_client_forgets_a_refusal_when_no_path_waits();
     run_client_reconnects_when_a_retrying_path_runs_out_of_path_ids();
+    run_client_reconnects_when_path_ids_run_out_and_its_close_cannot_be_sent();
     run_client_keeps_connection_when_the_refused_path_goes_before_the_watchdog();
     run_client_gives_a_path_added_back_before_the_next_tick_its_own_wait();
     run_client_keeps_connection_when_a_path_id_turns_usable_before_the_watchdog();

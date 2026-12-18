@@ -1246,11 +1246,11 @@ cb_xqc_log_write(xqc_log_level_t lvl, const void *buf, size_t size, void *user_d
  * transient flux. Other platforms' sockets do not fail this way, so this
  * branch rarely fires there.
  *
- * A connection we close to move on (the handshake watchdog, an unusable
- * CONNECT-IP response) has nothing left to keep, so a failed send ends it.
- * Downgraded to EAGAIN, its CONNECTION_CLOSE would wait to go out, and from
- * alibaba/xquic#1307 on xquic keeps such a connection until its idle timeout
- * (120 s), holding the next attempt back that long. Per RFC 9000 §10.2 the
+ * A connection we close to move on (the handshake or path ID watchdog, an
+ * unusable CONNECT-IP response) has nothing left to keep, so a failed send
+ * ends it. Downgraded to EAGAIN, its CONNECTION_CLOSE would wait to go out,
+ * and from alibaba/xquic#1307 on xquic keeps such a connection until its idle
+ * timeout (120 s), holding the next attempt back that long. Per RFC 9000 §10.2 the
  * closing state starts only once the CONNECTION_CLOSE is sent. disconnect()
  * reaches CLOSED at once, so nothing waits on its connection and it keeps
  * the downgrade. */
@@ -4942,6 +4942,7 @@ tick_path_id_watchdog(mqvpn_client_t *c)
              "reconnecting so new paths can join");
     /* As in tick_handshake_watchdog: the main_logic call below drains the
      * close and fires cb_h3_conn_close, which arms the reconnect timer. */
+    conn->close_requested = 1;
     xqc_h3_conn_close(c->engine, &conn->cid);
 }
 
