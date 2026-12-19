@@ -4353,6 +4353,33 @@ TEST(get_interest_includes_handshake_stall_deadline)
     mqvpn_client_destroy(c);
 }
 
+/* A wake xquic asks for in less than 1 ms (xqc_engine_wakeup_once passes
+ * 1 us) is a wake: during CONNECTING it must stay 1 ms and not become the
+ * handshake stall deadline, or the client sleeps through the loss timer of
+ * its first Initial and never sends a lost Initial again. */
+TEST(get_interest_connecting_keeps_sub_ms_wake)
+{
+    mqvpn_client_t *c = make_test_client();
+    ASSERT_EQ(mqvpn_client_test_force_state(c, MQVPN_STATE_CONNECTING), 0);
+
+    mqvpn_interest_t i = {0};
+    i.struct_size = sizeof(i);
+    ASSERT_EQ(mqvpn_client_test_set_next_wake_us(c, 1), 0);
+    ASSERT_EQ(mqvpn_client_get_interest(c, &i), MQVPN_OK);
+    ASSERT_EQ(i.next_timer_ms, 1);
+
+    ASSERT_EQ(mqvpn_client_test_set_next_wake_us(c, 999), 0);
+    ASSERT_EQ(mqvpn_client_get_interest(c, &i), MQVPN_OK);
+    ASSERT_EQ(i.next_timer_ms, 1);
+
+    /* A later wake is still cut to the deadline. */
+    ASSERT_EQ(mqvpn_client_test_set_next_wake_us(c, 30ULL * 1000000), 0);
+    ASSERT_EQ(mqvpn_client_get_interest(c, &i), MQVPN_OK);
+    ASSERT_EQ(i.next_timer_ms > 1 && i.next_timer_ms <= 5000, 1);
+
+    mqvpn_client_destroy(c);
+}
+
 /* ── get_interest Recovery timer: retry-deadline wake (regression pin for
  *    commit 220a2e6) ──
  *
@@ -7478,6 +7505,7 @@ main(void)
 
     run_client_set_state_reconnecting_clears_handshake_start();
     run_get_interest_includes_handshake_stall_deadline();
+    run_get_interest_connecting_keeps_sub_ms_wake();
 
     /* get_interest Recovery timer: CREATE_WAIT retry-deadline wake (220a2e6) */
     run_get_interest_recovery_create_wait_future_clamps_wake();

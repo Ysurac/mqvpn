@@ -6524,7 +6524,7 @@ mqvpn_client_get_interest(const mqvpn_client_t *c, mqvpn_interest_t *out_user)
     int ms = (int)(c->next_wake_us / 1000);
 
     /* RECONNECTING / CONNECTING blocks below legitimately extend `ms`
-     * when xquic hasn't requested a wake (`ms <= 0`): the tunnel is not
+     * when xquic hasn't requested a wake: the tunnel is not
      * live in those states, there is no pacing to protect, and we MUST
      * wake at the reconnect / handshake-stall deadline or the FSM stalls.
      * The Recovery / Stability blocks further down are different — there
@@ -6543,13 +6543,18 @@ mqvpn_client_get_interest(const mqvpn_client_t *c, mqvpn_interest_t *out_user)
 
     /* During CONNECTING, wake up no later than the handshake stall deadline
      * so tick_handshake_watchdog can fire even if no packets arrive (a dead
-     * primary path produces zero recv events). */
+     * primary path produces zero recv events). A wake xquic asks for in
+     * less than 1 ms also leaves `ms` at 0, but it is a wake all the same:
+     * the clamp at the end makes it 1 ms. xquic asks for one when the
+     * previous wake, rounded down to ms, came just before one of its timers;
+     * taking the deadline for it slept through the loss timer that sends a
+     * lost Initial again. */
     if (c->state == MQVPN_STATE_CONNECTING && c->handshake_started_us > 0) {
         uint64_t deadline =
             c->handshake_started_us + (uint64_t)HANDSHAKE_STALL_TIMEOUT_MS * 1000;
         uint64_t now_val = client_now_us(c);
         int hms = (deadline > now_val) ? (int)((deadline - now_val) / 1000) : 1;
-        if (ms <= 0 || hms < ms) ms = hms;
+        if (c->next_wake_us == 0 || hms < ms) ms = hms;
     }
 
     /* During AUTHENTICATING, wake up no later than the tunnel setup deadline
