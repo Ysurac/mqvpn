@@ -77,6 +77,7 @@ static mqvpn_server_t *g_reenter_server;
 static int g_reenter_on_headers; /* fire on the next send_headers */
 static int g_reenter_on_body;    /* fire on the next non-fin send_body */
 static int g_reenter_fired;
+static xqc_h3_request_t *g_last_response_req; /* the request answered last */
 
 static void
 test_reenter_teardown(void)
@@ -93,6 +94,7 @@ test_reenter_teardown(void)
 static ssize_t
 test_hook_send_headers(xqc_h3_request_t *req, xqc_http_headers_t *hdrs, uint8_t fin)
 {
+    g_last_response_req = req;
     if (g_reenter_on_headers && g_reenter_server) {
         g_reenter_on_headers = 0;
         test_reenter_teardown();
@@ -862,6 +864,8 @@ struct harness {
     harness_delayed_t *dq_head, *dq_tail;
     uint64_t probe_wake_count;   /* set_event_timer calls of the probe engine */
     uint64_t probe_last_wake_us; /* wake_after of the latest one */
+    int svr_heap_on;             /* 1: harness_pump adds to svr_heap */
+    long long svr_heap;          /* see harness_svr_heap_enter */
 };
 
 static void
@@ -869,6 +873,31 @@ harness_note_probe_wake(harness_t *h, uint64_t wake_after)
 {
     h->probe_wake_count++;
     h->probe_last_wake_us = wake_after;
+}
+
+/* The server's own heap growth: while svr_heap_on is set, harness_pump adds
+ * to svr_heap the change of test_heap_in_use() across each of its calls
+ * into the server. The two engines share this process's heap, and the
+ * probe's share of it moves for reasons of its own: its xquic connection
+ * keeps every packet it frees on a free list until the connection is
+ * destroyed, so it holds as many packets as it ever needed at once
+ * (unsent, in flight, and lost ones waiting for their retransmission to be
+ * acknowledged), about 2 KiB each, and that peak depends on loss and
+ * timing. The harness is single-threaded and the engines only meet through
+ * their sockets, so the server allocates and frees only inside those calls.
+ * (glibc counts the chunks in its thread cache as in use: a chunk that one
+ * side frees there and the other side takes back moves its size from one
+ * figure to the other.) */
+static long long
+harness_svr_heap_enter(const harness_t *h)
+{
+    return h->svr_heap_on ? test_heap_in_use() : 0;
+}
+
+static void
+harness_svr_heap_leave(harness_t *h, long long entered)
+{
+    if (h->svr_heap_on) h->svr_heap += test_heap_in_use() - entered;
 }
 
 /* mqvpn_server_callbacks_t.egress_fd_register implementation: records/
@@ -1210,7 +1239,9 @@ harness_pump(harness_t *h, const int *done, int budget_ms)
 {
     uint8_t buf[65536];
     for (int elapsed = 0; elapsed < budget_ms && !*done;) {
+        long long entered = harness_svr_heap_enter(h);
         mqvpn_bind_posix_server_drain(h->svr_tctx, h->svr, 64);
+        harness_svr_heap_leave(h, entered);
         if (!h->freeze_probe) harness_deliver_s2c(h, buf, sizeof(buf));
 
         /* Egress fd events (connect-tcp connect()/relay I/O the server
@@ -1234,13 +1265,17 @@ harness_pump(harness_t *h, const int *done, int budget_ms)
                 int readable = (epfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
                 int writable = (epfd.revents & (POLLOUT | POLLERR)) != 0;
                 h->egress_dispatches++;
+                entered = harness_svr_heap_enter(h);
                 mqvpn_server_on_egress_fd_ready(h->svr, h->egress_fds[i].fd,
                                                 h->egress_fds[i].fd_ctx, readable,
                                                 writable);
+                harness_svr_heap_leave(h, entered);
             }
         }
 
+        entered = harness_svr_heap_enter(h);
         mqvpn_server_tick(h->svr);
+        harness_svr_heap_leave(h, entered);
         if (!h->freeze_probe) xqc_engine_main_logic(h->probe.engine);
 
         if (*done) break;
@@ -3917,45 +3952,48 @@ harness_wait_flow(harness_t *h)
  * DATA byte into the request's body_buf and returns the flow-control credit
  * at once, so a peer streaming into the rejected request grew server memory
  * without bound for as long as it kept the stream open. The server now
- * discards it. Observable: heap growth while 4 MiB more is streamed (after
- * a 4 MiB warm-up that settles both engines' packet pools) stays far below
- * 4 MiB. */
+ * discards it. Observable: the server's own heap growth while 4 MiB is
+ * streamed stays far below 4 MiB. The probe's grows by megabytes meanwhile
+ * (its packets) and is left out (harness_svr_heap_enter). */
 TEST(mqvpn_tcp_rejected_request_body_is_discarded)
 {
     harness_t h;
     ASSERT_EQ(harness_start(&h, "mqvpn-tcp", 9, /*auto_open=*/0, NULL), 0);
     harness_pump(&h, &h.probe.handshake_done, 10000);
     ASSERT_EQ(h.probe.handshake_done, 1);
+    g_last_response_req = NULL;
     ASSERT_EQ(probe_open_request_with_body(&h.probe), 0); /* "/probe" -> 400 */
     harness_pump(&h, &h.probe.response_done, 10000);
     ASSERT_EQ(h.probe.response_done, 1);
     ASSERT_STREQ(h.probe.status, "400");
+    xqc_h3_request_t *svr_req = g_last_response_req; /* the server's end */
+    ASSERT_EQ(svr_req != NULL, 1);
 
     static uint8_t junk[1 << 20];
     memset(junk, 0xa5, sizeof(junk));
+    long long heap_start = test_heap_in_use();
+    h.svr_heap_on = heap_start >= 0;
     for (int i = 0; i < 4; i++)
         ASSERT_EQ(probe_send_body_retry(&h, &h.probe, junk, sizeof(junk), 2000), 0);
+    /* Body behind a lost datagram waits in the server's stream until its
+     * retransmission lands. Pump until the server is back near its baseline,
+     * on real time (harness_pump's budget can run ahead of it on a loaded
+     * runner); a server that keeps the body never gets there. */
     int never = 0;
-    harness_pump(&h, &never, 300);
-
-    long long before = test_heap_in_use();
-    for (int i = 0; i < 4; i++)
-        ASSERT_EQ(probe_send_body_retry(&h, &h.probe, junk, sizeof(junk), 2000), 0);
-    /* The heap counts both engines: until the server has read and ACKed the
-     * last bytes, the probe still holds them. Pump until it is back near the
-     * baseline, on real time (harness_pump's budget can run ahead of it on a
-     * loaded runner); a server that keeps the body never gets there. */
-    long long after = test_heap_in_use();
     uint64_t settle_start_us = test_now_us();
-    while (before >= 0 && after - before > (1 << 20) &&
-           test_now_us() - settle_start_us < 5000000ull) {
+    while (h.svr_heap > (1 << 20) && test_now_us() - settle_start_us < 5000000ull)
         harness_pump(&h, &never, 20);
-        after = test_heap_in_use();
-    }
-    if (before >= 0 && after - before > (1 << 20)) {
-        printf("FAIL\n    %s:%d: heap grew by %lld bytes while streaming 4 MiB into "
-               "a rejected request\n",
-               __FILE__, __LINE__, after - before);
+    if (h.svr_heap > (1 << 20)) {
+        printf("FAIL\n    %s:%d: server heap grew by %lld bytes while streaming 4 MiB "
+               "into a rejected request (whole process: %lld)",
+               __FILE__, __LINE__, h.svr_heap, test_heap_in_use() - heap_start);
+        /* The server never closes this request itself, so both ends live as
+         * long as the probe's: how much of the body did the server read? */
+        if (!h.probe.request_closed)
+            printf("; it read %zu of the %zu body bytes sent",
+                   xqc_h3_request_get_stats(svr_req).recv_body_size,
+                   xqc_h3_request_get_stats(h.probe.req).send_body_size);
+        printf("\n");
         exit(1);
     }
     ASSERT_EQ(harness_global_flow_count(&h), 0);
