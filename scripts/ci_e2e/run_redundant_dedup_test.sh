@@ -19,9 +19,10 @@
 #   3. server_off server RedundantDedup = false: the client logs "server did not
 #                 accept mqvpn-dedup", the tunnel works, duplicate > 0.
 #   4. stress     delays 5 ms / 120 ms, 0.5% loss on the fast path only, a high
-#                 packet rate for 10 s; run with dedup off and on, same traffic
-#                 and netem. On: duplicate == 0 and missing no more than 0.1% of
-#                 the count above the off arm.
+#                 packet rate for 10 s after a warm-up of the same traffic that
+#                 is not counted; run with dedup off and on, same traffic and
+#                 netem. On: duplicate == 0 and missing no more than 0.1% of the
+#                 count above the off arm.
 #   5. ipv6_mtu   IPv6 inside the tunnel with PathMTU 1378 (the smallest an IPv6
 #                 tunnel accepts; datagram capacity 1280, below the 1284 dedup
 #                 needs): the tunnel stays up, the client's TUN MTU is 1280,
@@ -39,7 +40,7 @@
 #
 # Scenario 4's load is tunable; the defaults are the target (see S4_* below):
 #   S4_PPS (20000)  S4_SECS (10)  S4_SIZE (100)  S4_DELAY_FAST_MS (5)
-#   S4_DELAY_SLOW_MS (120)  S4_LOSS_PCT (0.5)
+#   S4_DELAY_SLOW_MS (120)  S4_LOSS_PCT (0.5)  S4_WARMUP_SECS (2)
 #   S4_MIN_PCT (50, lowest achieved sender rate, percent of S4_PPS)
 #
 # REQUIRES: root, python3, jq, nc; scenario 6 also iperf3 and mqvpnctl next to
@@ -63,14 +64,19 @@ SUBNET6="fd00:abcd::/112"
 SERVER_TUN6="fd00:abcd::1"
 SANITIZER_FAIL=0
 
-# A shorter S4_SECS narrows the 0.1% slack (the loss in both arms is a roughly
-# fixed amount at start-up), so short runs are expected to fail.
+# The counted packets follow S4_WARMUP_SECS (whole seconds) of the same
+# traffic. While the slow path's congestion window opens, most packets go out
+# on the fast path alone, where S4_LOSS_PCT of them are lost, and the client's
+# datagram queue can overflow: what a tunnel loses in its first second or so
+# varies from one start to the next by more than the 0.1% slack. A shorter
+# S4_SECS still narrows that slack.
 S4_PPS="${S4_PPS:-20000}"
 S4_SECS="${S4_SECS:-10}"
 S4_SIZE="${S4_SIZE:-100}"
 S4_DELAY_FAST_MS="${S4_DELAY_FAST_MS:-5}"
 S4_DELAY_SLOW_MS="${S4_DELAY_SLOW_MS:-120}"
 S4_LOSS_PCT="${S4_LOSS_PCT:-0.5}"
+S4_WARMUP_SECS="${S4_WARMUP_SECS:-2}"
 # Floor for the sender's achieved rate, in percent of S4_PPS. Low on purpose: the scenario
 # is about a delay gap far smaller than the window, which a slower sender keeps, while a
 # tight floor on a shared sanitizer runner would only add flakes.
@@ -248,17 +254,18 @@ teardown_tunnel() {
     _BENCH_SERVER_PID=""
 }
 
-# send_numbered <tag> <dst> <count> <size> <pps>
-# Receiver in the server namespace, sender in the client's. Sets R_RECV,
-# R_MISS, R_DUP and R_ACHIEVED (the sender's own pps).
+# send_numbered <tag> <dst> <count> <size> <pps> [warmup_secs]
+# Receiver in the server namespace, sender in the client's; warmup_secs of
+# uncounted packets go first. Sets R_RECV, R_MISS, R_DUP and R_ACHIEVED (the
+# sender's own pps).
 send_numbered() {
-    local tag="$1" dst="$2" count="$3" size="$4" pps="$5"
+    local tag="$1" dst="$2" count="$3" size="$4" pps="$5" warmup="${6:-0}"
     local out="${LOG_DIR}/${tag}_recv.out" err="${LOG_DIR}/${tag}_recv.err"
     local sent="${LOG_DIR}/${tag}_send.out"
     local v6=()
     if [[ "$dst" == *:* ]]; then v6=(--v6); fi
     # Twice the nominal duration covers a sender at the S4_MIN_PCT floor.
-    local tmo=$(( 2 * count / pps + 60 ))
+    local tmo=$(( 2 * (count / pps + warmup) + 60 ))
 
     ip netns exec "$NS_SERVER" python3 "$SEQGEN" recv --port "$UDP_PORT" \
         --count "$count" --bind "$dst" "${v6[@]}" --idle 3 --timeout "$tmo" >"$out" 2>"$err" &
@@ -270,7 +277,7 @@ send_numbered() {
     fi
     echo "  receiver: $(cat "$err")"
     ip netns exec "$NS_CLIENT" python3 "$SEQGEN" send --dst "$dst" --port "$UDP_PORT" \
-        --count "$count" --size "$size" --pps "$pps" >"$sent" 2>&1
+        --count "$count" --size "$size" --pps "$pps" --warmup "$warmup" >"$sent" 2>&1
     local src=$?
     wait "$rpid"
     local rrc=$?
@@ -424,7 +431,8 @@ s4_arm() {
     setup_tunnel "$tag" "delay ${S4_DELAY_FAST_MS}ms loss ${S4_LOSS_PCT}% ${lim}" \
         "delay ${S4_DELAY_SLOW_MS}ms ${lim}" "$S_INI_DEFAULT" "$cbody" || rc=1
     if (( rc == 0 )); then
-        send_numbered "$tag" "$TUNNEL_SERVER_IP" "$count" "$S4_SIZE" "$S4_PPS" || rc=1
+        send_numbered "$tag" "$TUNNEL_SERVER_IP" "$count" "$S4_SIZE" "$S4_PPS" \
+            "$S4_WARMUP_SECS" || rc=1
     fi
     if (( rc == 0 )); then
         S4_RECV=$R_RECV; S4_MISS=$R_MISS; S4_DUP=$R_DUP; S4_ACH=$R_ACHIEVED
@@ -438,7 +446,8 @@ s4_arm() {
 test_stress() {
     local count=$(( S4_PPS * S4_SECS ))
     local diff_ms=$(( S4_DELAY_SLOW_MS - S4_DELAY_FAST_MS ))
-    echo "  stress: ${S4_PPS} pps x ${S4_SECS} s = ${count} packets of ${S4_SIZE} B;" \
+    echo "  stress: ${S4_PPS} pps x ${S4_SECS} s = ${count} packets of ${S4_SIZE} B" \
+         "after ${S4_WARMUP_SECS} s of warm-up;" \
          "delay ${S4_DELAY_FAST_MS}/${S4_DELAY_SLOW_MS} ms, ${S4_LOSS_PCT}% loss on the fast path;" \
          "the ${diff_ms} ms difference is $(( S4_PPS * diff_ms / 1000 )) packets (window: 262144)"
     s4_arm stress_off "$C_INI_OFF" || return 1
