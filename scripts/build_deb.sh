@@ -27,7 +27,7 @@ if [ $INSTALL_DEPS -eq 1 ]; then
         sudo apt-get install -y --no-install-recommends \
             debhelper-compat devscripts dpkg-dev \
             cmake libevent-dev libssl-dev git \
-            golang-go ninja-build perl
+            ninja-build perl
     fi
 fi
 

@@ -46,7 +46,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y cmake gcc make libevent-dev golang \
+          sudo apt-get install -y cmake gcc make libevent-dev \
             iptables iproute2 openssl
 
       - name: Build BoringSSL

@@ -1,7 +1,7 @@
 name: Performance Tests (on-demand)
 
 # On-demand only, runs on standard GitHub-hosted runner.
-# Runner requires: cmake gcc make git libevent-dev golang iptables
+# Runner requires: cmake gcc make git libevent-dev iptables
 #                  iproute2 iperf3 python3 jq openssl
 
 on:
@@ -27,7 +27,7 @@ jobs:
         run: |
           sudo apt-get update -y
           sudo apt-get install -y cmake gcc make git libevent-dev \
-            iperf3 python3 jq openssl golang iproute2 iptables
+            iperf3 python3 jq openssl iproute2 iptables
 
       - name: Cleanup stale state
         run: |

@@ -42,7 +42,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential debhelper-compat devscripts dpkg-dev \
             cmake libevent-dev libssl-dev \
-            golang-go ninja-build perl
+            ninja-build perl
 
       - name: Build Debian packages
         run: dpkg-buildpackage -us -uc -b -j$(nproc) -Zxz
