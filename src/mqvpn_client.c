@@ -6553,12 +6553,16 @@ mqvpn_client_get_interest(const mqvpn_client_t *c, mqvpn_interest_t *out_user)
     }
 
     /* During AUTHENTICATING, wake up no later than the tunnel setup deadline
-     * (tick_conn_close_pending), for the same reason as above. */
+     * (tick_conn_close_pending), for the same reason as above. Only the
+     * absence of a request (next_wake_us == 0) waits for the deadline: a
+     * wake xquic asks for in less than 1 ms leaves `ms` at 0 too, and the
+     * clamp at the end makes it 1 ms. Taking the deadline for it slept
+     * through the loss timer that sends a lost Extended CONNECT again. */
     if (c->state == MQVPN_STATE_AUTHENTICATING && c->auth_started_us > 0) {
         uint64_t deadline = c->auth_started_us + (uint64_t)TUNNEL_SETUP_TIMEOUT_MS * 1000;
         uint64_t now_val = client_now_us(c);
         int ams = (deadline > now_val) ? (int)((deadline - now_val) / 1000) : 1;
-        if (ms <= 0 || ams < ms) ms = ams;
+        if (c->next_wake_us == 0 || ams < ms) ms = ams;
     }
 
     /* A deferred connection close is due at the next tick. */

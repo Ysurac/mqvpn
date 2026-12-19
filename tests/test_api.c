@@ -4235,6 +4235,38 @@ TEST(tunnel_setup_watchdog_window)
     mqvpn_client_destroy(c);
 }
 
+/* A wake xquic asks for in less than 1 ms (xqc_engine_wakeup_once passes
+ * 1 us) is a wake: during AUTHENTICATING it must stay 1 ms and not become the
+ * tunnel setup deadline, or the client sleeps through the loss timer of a
+ * lost Extended CONNECT and sends it again only at the deadline. */
+TEST(get_interest_authenticating_keeps_sub_ms_wake)
+{
+    mqvpn_client_t *c = make_test_client();
+    ASSERT_EQ(mqvpn_client_test_force_state(c, MQVPN_STATE_CONNECTING), 0);
+    ASSERT_EQ(mqvpn_client_test_force_state(c, MQVPN_STATE_AUTHENTICATING), 0);
+
+    mqvpn_interest_t i = {0};
+    i.struct_size = sizeof(i);
+    ASSERT_EQ(mqvpn_client_test_set_next_wake_us(c, 1), 0);
+    ASSERT_EQ(mqvpn_client_get_interest(c, &i), MQVPN_OK);
+    ASSERT_EQ(i.next_timer_ms, 1);
+
+    ASSERT_EQ(mqvpn_client_test_set_next_wake_us(c, 999), 0);
+    ASSERT_EQ(mqvpn_client_get_interest(c, &i), MQVPN_OK);
+    ASSERT_EQ(i.next_timer_ms, 1);
+
+    /* No wake asked for, or a later one: the deadline. */
+    ASSERT_EQ(mqvpn_client_test_set_next_wake_us(c, 0), 0);
+    ASSERT_EQ(mqvpn_client_get_interest(c, &i), MQVPN_OK);
+    ASSERT_EQ(i.next_timer_ms > 1 && i.next_timer_ms <= 15000, 1);
+
+    ASSERT_EQ(mqvpn_client_test_set_next_wake_us(c, 30ULL * 1000000), 0);
+    ASSERT_EQ(mqvpn_client_get_interest(c, &i), MQVPN_OK);
+    ASSERT_EQ(i.next_timer_ms > 1 && i.next_timer_ms <= 15000, 1);
+
+    mqvpn_client_destroy(c);
+}
+
 #ifdef MQVPN_HYBRID_TCP_LANE_ENABLED
 /* ── Hybrid tcp_max_flows pool-bound warn at client_new (config-load-time
  *    visibility for the lane's silent clamp) ── */
@@ -7467,6 +7499,7 @@ main(void)
     run_request_close_during_local_shutdown_requests_nothing();
     run_headers_any_2xx_accepts_tunnel();
     run_tunnel_setup_watchdog_window();
+    run_get_interest_authenticating_keeps_sub_ms_wake();
     run_out_struct_size_clamps_to_caller_and_library();
     run_get_stats_and_interest_never_write_past_library_size();
     run_server_tunnel_ip_guess_never_own_address();
