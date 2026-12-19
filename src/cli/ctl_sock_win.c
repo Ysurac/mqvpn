@@ -78,6 +78,29 @@ ctl_sock_max_path(void)
     return sizeof(((SOCKADDR_UN *)0)->sun_path) - 1;
 }
 
+/* The rest of a connect() that returned WSAEWOULDBLOCK: 0 or a ctl_sock_err_t.
+ * POLLHUP alone is a connection the endpoint has already ended (a full endpoint
+ * writes its busy line and shuts down at once): it is made, and the line is
+ * there to read. A pending connection that the listener's close reset comes with
+ * POLLERR. */
+static int
+connect_wait(SOCKET fd, const char *path, int timeout_ms)
+{
+    short rev = 0;
+    int err = wait_sock(fd, POLLWRNORM, ctl_sock_now_ms() + timeout_ms, &rev);
+    if (err == 0) {
+        int soerr = 0;
+        int sl = (int)sizeof(soerr);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&soerr, &sl) == SOCKET_ERROR)
+            err = CTL_SOCK_E_IO;
+        else if (soerr != 0)
+            err = map_wsa(soerr, path);
+        else if (rev & POLLERR)
+            err = CTL_SOCK_E_REFUSED; /* failed without an error code */
+    }
+    return err;
+}
+
 int
 ctl_sock_connect(ctl_sock_t *s, const char *path, int timeout_ms)
 {
@@ -109,23 +132,7 @@ ctl_sock_connect(ctl_sock_t *s, const char *path, int timeout_ms)
     int err = 0;
     if (connect(fd, (SOCKADDR *)&sa, sizeof(sa)) == SOCKET_ERROR) {
         int e = WSAGetLastError();
-        if (e == WSAEWOULDBLOCK) {
-            short rev = 0;
-            err = wait_sock(fd, POLLWRNORM, ctl_sock_now_ms() + timeout_ms, &rev);
-            if (err == 0) {
-                int soerr = 0;
-                int sl = (int)sizeof(soerr);
-                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&soerr, &sl) ==
-                    SOCKET_ERROR)
-                    err = CTL_SOCK_E_IO;
-                else if (soerr != 0)
-                    err = map_wsa(soerr, path);
-                else if (rev & (POLLERR | POLLHUP))
-                    err = CTL_SOCK_E_REFUSED; /* failed without an error code */
-            }
-        } else {
-            err = map_wsa(e, path);
-        }
+        err = e == WSAEWOULDBLOCK ? connect_wait(fd, path, timeout_ms) : map_wsa(e, path);
     }
     if (err) {
         closesocket(fd);

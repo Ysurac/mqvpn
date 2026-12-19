@@ -772,6 +772,13 @@ if(BUILD_TESTING)
     endif()
     target_compile_options(test_mgmt_win_afunix PRIVATE /WX /utf-8)
     add_test(NAME test_mgmt_win_afunix COMMAND test_mgmt_win_afunix)
+    # mqvpnctl's connect wait on real AF_UNIX sockets (the test includes
+    # src/cli/ctl_sock_win.c; own checks, not assert()).
+    add_executable(test_ctl_sock_win tests/test_ctl_sock_win.c)
+    target_include_directories(test_ctl_sock_win PRIVATE ${CMAKE_SOURCE_DIR}/src/cli)
+    target_link_libraries(test_ctl_sock_win ws2_32)
+    target_compile_options(test_ctl_sock_win PRIVATE /WX /utf-8)
+    add_test(NAME test_ctl_sock_win COMMAND test_ctl_sock_win)
     # Adapter names between the ANSI code page and UTF-8 (own checks, not
     # assert(), so the Release CI build is fine).
     add_executable(test_mgmt_win_charset tests/test_mgmt_win_charset.c
