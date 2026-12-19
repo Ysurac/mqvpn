@@ -33,20 +33,21 @@ perf-test:
     - pkill -f 'iperf3' || true
 
     # --- Clean previous build ---
-    - rm -rf third_party/xquic/third_party/boringssl third_party/xquic/build build
+    - rm -rf third_party/xquic/third_party/boringssl/build third_party/xquic/build build
 
-    # --- Build BoringSSL ---
-    - git clone https://github.com/google/boringssl.git third_party/xquic/third_party/boringssl
-    - cd third_party/xquic/third_party/boringssl && git checkout 9c95ec797c65fde9e8ddffc3888f0b8c1460fe4c
+    # --- Build BoringSSL (the submodule pinned by xquic) ---
+    - cd third_party/xquic/third_party/boringssl
     - mkdir -p build && cd build
-    - cmake -DBUILD_SHARED_LIBS=0 -DCMAKE_C_FLAGS="-fPIC" -DCMAKE_CXX_FLAGS="-fPIC" ..
+    - cmake -DBUILD_SHARED_LIBS=0 -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_C_FLAGS="-fPIC" -DCMAKE_CXX_FLAGS="-fPIC" ..
     - make -j$(nproc) ssl crypto
+    - cd "$CI_PROJECT_DIR"
+    - bash scripts/ci_check_bssl_optimized.sh third_party/xquic/third_party/boringssl/build
 
     # --- Build xquic ---
     - cd "$CI_PROJECT_DIR/third_party/xquic" && mkdir -p build && cd build
     - cmake -DCMAKE_BUILD_TYPE=Release -DSSL_TYPE=boringssl
-            -DXQC_ENABLE_BBR2=ON
-            -DCMAKE_C_FLAGS="-Wno-dangling-pointer" ..
+            -DXQC_ENABLE_BBR2=ON ..
     - make -j$(nproc)
 
     # --- Build mqvpn (Release) ---
