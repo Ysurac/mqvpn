@@ -1,3 +1,18 @@
+mqvpn (0.24.0+20261222-1) UNRELEASED; urgency=medium
+
+  * feat(server): routed mode. "user_routes" (JSON) routes a router's
+    LAN prefixes to that user's tunnel; the control command
+    set_user_routes replaces a user's prefixes at runtime. Prefixes that
+    overlap the tunnel pool or are shorter than /8 (/16 in IPv6) are
+    refused.
+  * feat(client): routed_lan (JSON) / RoutedLan (INI) lets packets from
+    the LAN behind the client through the tunnel, not only those from
+    its tunnel address.
+  * libmqvpn4: new symbols mqvpn_config_add_user_route,
+    mqvpn_config_set_routed_lan and mqvpn_server_set_user_routes.
+
+ -- mqvpn maintainers <maintainers@example.com>  Tue, 22 Dec 2026 12:00:00 +0100
+
 mqvpn (0.24.0+20261218-1) UNRELEASED; urgency=medium
 
   * Merge of upstream 0.23.0 and 0.24.0 (up to 42ddc270).
