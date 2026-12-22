@@ -97,6 +97,7 @@ test_all_fields_forwarded(void)
     cfg.push_path_labels = 1;
     cfg.path_mtu = 1492;
     cfg.pmtud = 1;
+    cfg.routed_lan = 1;
     cfg.reorder.max_wait_ms = 33; /* spot-check: apply_reorder ran */
     cfg.hybrid.enabled = 1;       /* spot-check: apply_hybrid ran */
     cfg.hybrid.tcp_max_flows = 77;
@@ -143,6 +144,7 @@ test_all_fields_forwarded(void)
     ASSERT_EQ_INT(lc->push_path_labels, 1, "push_path_labels");
     ASSERT_EQ_INT(lc->path_mtu, 1492, "path_mtu");
     ASSERT_EQ_INT(lc->pmtud, 1, "pmtud");
+    ASSERT_EQ_INT(lc->routed_lan, 1, "routed_lan");
     ASSERT_EQ_INT(lc->reorder.mode, cfg.reorder.mode, "reorder.mode bridged");
     ASSERT_EQ_INT(lc->reorder.max_wait_ms, 33, "reorder.max_wait_ms bridged");
     ASSERT_EQ_INT(lc->hybrid.enabled, 1, "hybrid.enabled bridged");

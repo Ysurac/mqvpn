@@ -1183,6 +1183,9 @@ ipv4_set_csum(uint8_t *p)
  * before mqvpn_client_new; NULL keeps the historical insecure=1 setup. Resets
  * the server and client mock counters. ASSERT_* exits the process, so there
  * is no partial-setup cleanup path. */
+static void loopback_client_setup(loopback_t *lb, void (*tweak)(mqvpn_config_t *cfg),
+                                  const mqvpn_client_callbacks_t *cbs);
+
 static void
 loopback_setup(loopback_t *lb, void (*tweak)(mqvpn_config_t *cfg))
 {
@@ -1200,8 +1203,6 @@ loopback_setup(loopback_t *lb, void (*tweak)(mqvpn_config_t *cfg))
 
     lb->svr_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
     ASSERT_NE(lb->svr_fd, -1);
-    lb->cli_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
-    ASSERT_NE(lb->cli_fd, -1);
 
     memset(&lb->svr_addr, 0, sizeof(lb->svr_addr));
     lb->svr_addr.sin_family = AF_INET;
@@ -1211,17 +1212,8 @@ loopback_setup(loopback_t *lb, void (*tweak)(mqvpn_config_t *cfg))
     ASSERT_EQ(bind(lb->svr_fd, (struct sockaddr *)&lb->svr_addr, sizeof(lb->svr_addr)),
               0);
 
-    memset(&lb->cli_addr, 0, sizeof(lb->cli_addr));
-    lb->cli_addr.sin_family = AF_INET;
-    lb->cli_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    lb->cli_addr.sin_port = htons(0);
-    ASSERT_EQ(bind(lb->cli_fd, (struct sockaddr *)&lb->cli_addr, sizeof(lb->cli_addr)),
-              0);
-
     socklen_t alen = sizeof(lb->svr_addr);
     getsockname(lb->svr_fd, (struct sockaddr *)&lb->svr_addr, &alen);
-    alen = sizeof(lb->cli_addr);
-    getsockname(lb->cli_fd, (struct sockaddr *)&lb->cli_addr, &alen);
 
     /* Server */
     mqvpn_config_t *svr_cfg = make_server_config();
@@ -1261,6 +1253,31 @@ loopback_setup(loopback_t *lb, void (*tweak)(mqvpn_config_t *cfg))
               MQVPN_OK);
     ASSERT_EQ(mqvpn_server_start(lb->svr), MQVPN_OK);
 
+    mqvpn_client_callbacks_t cli_cbs = MQVPN_CLIENT_CALLBACKS_INIT;
+    cli_cbs.tun_output = mock_cli_tun_output;
+    cli_cbs.tunnel_config_ready = mock_cli_tunnel_ready;
+    cli_cbs.tunnel_closed = mock_cli_tunnel_closed;
+    cli_cbs.log = mock_cli_log;
+    loopback_client_setup(lb, tweak, &cli_cbs);
+}
+
+/* The client half of loopback_setup: a socket, a client with `cbs` on
+ * lb->svr (already set up), one path, connect. */
+static void
+loopback_client_setup(loopback_t *lb, void (*tweak)(mqvpn_config_t *cfg),
+                      const mqvpn_client_callbacks_t *cbs)
+{
+    lb->cli_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    ASSERT_NE(lb->cli_fd, -1);
+    memset(&lb->cli_addr, 0, sizeof(lb->cli_addr));
+    lb->cli_addr.sin_family = AF_INET;
+    lb->cli_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    lb->cli_addr.sin_port = htons(0);
+    ASSERT_EQ(bind(lb->cli_fd, (struct sockaddr *)&lb->cli_addr, sizeof(lb->cli_addr)),
+              0);
+    socklen_t alen = sizeof(lb->cli_addr);
+    getsockname(lb->cli_fd, (struct sockaddr *)&lb->cli_addr, &alen);
+
     /* Client */
     mqvpn_config_t *cli_cfg = mqvpn_config_new();
     mqvpn_config_set_server(cli_cfg, "127.0.0.1", ntohs(lb->svr_addr.sin_port));
@@ -1268,12 +1285,7 @@ loopback_setup(loopback_t *lb, void (*tweak)(mqvpn_config_t *cfg))
     mqvpn_config_set_log_level(cli_cfg, MQVPN_LOG_ERROR);
     if (tweak) tweak(cli_cfg);
 
-    mqvpn_client_callbacks_t cli_cbs = MQVPN_CLIENT_CALLBACKS_INIT;
-    cli_cbs.tun_output = mock_cli_tun_output;
-    cli_cbs.tunnel_config_ready = mock_cli_tunnel_ready;
-    cli_cbs.tunnel_closed = mock_cli_tunnel_closed;
-    cli_cbs.log = mock_cli_log;
-    lb->cli = mqvpn_client_new(cli_cfg, &cli_cbs, NULL);
+    lb->cli = mqvpn_client_new(cli_cfg, cbs, NULL);
     ASSERT_NOT_NULL(lb->cli);
     mqvpn_config_free(cli_cfg);
 
@@ -1952,6 +1964,277 @@ done_v6_packet(loopback_t *lb)
 {
     (void)lb;
     return g_cli_tun_output_called > 0 && g_tun_output_called > 0;
+}
+
+/* ── Routed mode: prefixes routed to a user's tunnel ── */
+
+static int done_never(loopback_t *lb);
+
+static void
+tweak_svr_routed_alice(mqvpn_config_t *cfg)
+{
+    ASSERT_EQ(mqvpn_config_add_user(cfg, "alice", "alice-key"), MQVPN_OK);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "192.168.50.0/24"), MQVPN_OK);
+    /* overlaps the tunnel subnet: left out, the server still starts */
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "10.0.0.0/16"), MQVPN_OK);
+}
+
+static void
+tweak_cli_alice(mqvpn_config_t *cfg)
+{
+    ASSERT_EQ(mqvpn_config_set_reconnect(cfg, 0, 0), MQVPN_OK);
+    ASSERT_EQ(mqvpn_config_set_auth_key(cfg, "alice-key"), MQVPN_OK);
+    ASSERT_EQ(mqvpn_config_set_auth_username(cfg, "alice"), MQVPN_OK);
+    ASSERT_EQ(mqvpn_config_set_routed_lan(cfg, 1), MQVPN_OK);
+}
+
+/* A 40-byte IPv4 packet (protocol 253, experimental) from src to dst. */
+static void
+routed_pkt(uint8_t *pkt, const char *src, const char *dst)
+{
+    memset(pkt, 0, 40);
+    pkt[0] = 0x45;
+    pkt[3] = 40;
+    pkt[8] = 64;
+    pkt[9] = 253;
+    ASSERT_EQ(inet_pton(AF_INET, src, pkt + 12), 1);
+    ASSERT_EQ(inet_pton(AF_INET, dst, pkt + 16), 1);
+    ipv4_set_csum(pkt);
+}
+
+static int
+done_cli_tun_output(loopback_t *lb)
+{
+    (void)lb;
+    return g_cli_tun_output_called > 0;
+}
+
+static int
+done_svr_tun_output(loopback_t *lb)
+{
+    (void)lb;
+    return g_tun_output_called > 0;
+}
+
+/* A user's LAN prefix: the server takes that source from the user's session
+ * and sends packets for the LAN to it; a source outside it stays refused. */
+TEST(server_routed_prefix_loopback)
+{
+    loopback_t lb;
+    uint8_t pkt[40];
+    g_lb_server_tweak = tweak_svr_routed_alice;
+    loopback_setup(&lb, tweak_cli_alice);
+    loopback_pump_until(&lb, done_established, 10000);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 1);
+    ASSERT_EQ(mqvpn_client_set_tun_active(lb.cli, 1, -1), MQVPN_OK);
+
+    /* Nobody sent from the LAN yet: the user's live session gets it. */
+    routed_pkt(pkt, "8.8.8.8", "192.168.50.7");
+    ASSERT_EQ(mqvpn_server_on_tun_packet(lb.svr, pkt, sizeof(pkt)), MQVPN_OK);
+    loopback_pump_until(&lb, done_cli_tun_output, 5000);
+    ASSERT_EQ(g_cli_tun_output_called, 1);
+
+    /* The client's LAN is accepted as a source... */
+    routed_pkt(pkt, "192.168.50.7", "8.8.8.8");
+    ASSERT_EQ(mqvpn_client_on_tun_packet(lb.cli, pkt, sizeof(pkt)), MQVPN_OK);
+    loopback_pump_until(&lb, done_svr_tun_output, 5000);
+    ASSERT_EQ(g_tun_output_called, 1);
+
+    /* ...an address outside it is not, and the server has no route back. */
+    routed_pkt(pkt, "192.168.51.7", "8.8.8.8");
+    ASSERT_EQ(mqvpn_client_on_tun_packet(lb.cli, pkt, sizeof(pkt)), MQVPN_OK);
+    routed_pkt(pkt, "8.8.8.8", "192.168.51.7");
+    ASSERT_EQ(mqvpn_server_on_tun_packet(lb.svr, pkt, sizeof(pkt)), MQVPN_OK);
+    routed_pkt(pkt, "8.8.8.8", "10.0.1.7"); /* the refused 10.0.0.0/16 */
+    ASSERT_EQ(mqvpn_server_on_tun_packet(lb.svr, pkt, sizeof(pkt)), MQVPN_OK);
+    loopback_pump_until(&lb, done_never, 300);
+    ASSERT_EQ(g_tun_output_called, 1);
+    ASSERT_EQ(g_cli_tun_output_called, 1);
+
+    /* Routes removed at runtime: the LAN is a spoofed source again. */
+    ASSERT_EQ(mqvpn_server_set_user_routes(lb.svr, "alice", NULL, 0), MQVPN_OK);
+    routed_pkt(pkt, "192.168.50.7", "8.8.8.8");
+    ASSERT_EQ(mqvpn_client_on_tun_packet(lb.cli, pkt, sizeof(pkt)), MQVPN_OK);
+    routed_pkt(pkt, "8.8.8.8", "192.168.50.7");
+    ASSERT_EQ(mqvpn_server_on_tun_packet(lb.svr, pkt, sizeof(pkt)), MQVPN_OK);
+    loopback_pump_until(&lb, done_never, 300);
+    ASSERT_EQ(g_tun_output_called, 1);
+    ASSERT_EQ(g_cli_tun_output_called, 1);
+
+    loopback_teardown(&lb);
+    g_lb_server_tweak = NULL;
+}
+
+/* Two routers of an HA pair: alice and bob route the same LAN. */
+static void
+tweak_svr_routed_pair(mqvpn_config_t *cfg)
+{
+    ASSERT_EQ(mqvpn_config_add_user(cfg, "alice", "alice-key"), MQVPN_OK);
+    ASSERT_EQ(mqvpn_config_add_user(cfg, "bob", "bob-key"), MQVPN_OK);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "192.168.50.0/24"), MQVPN_OK);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "bob", "192.168.50.0/24"), MQVPN_OK);
+}
+
+static void
+tweak_cli_bob(mqvpn_config_t *cfg)
+{
+    ASSERT_EQ(mqvpn_config_set_reconnect(cfg, 0, 0), MQVPN_OK);
+    ASSERT_EQ(mqvpn_config_set_auth_key(cfg, "bob-key"), MQVPN_OK);
+    ASSERT_EQ(mqvpn_config_set_auth_username(cfg, "bob"), MQVPN_OK);
+    ASSERT_EQ(mqvpn_config_set_routed_lan(cfg, 1), MQVPN_OK);
+}
+
+static int g_bob_ready, g_bob_tun_output;
+
+static void
+bob_tun_output(const uint8_t *pkt, size_t len, void *user_ctx)
+{
+    (void)pkt;
+    (void)len;
+    (void)user_ctx;
+    g_bob_tun_output++;
+}
+
+static void
+bob_tunnel_ready(const mqvpn_tunnel_info_t *info, void *user_ctx)
+{
+    (void)info;
+    (void)user_ctx;
+    g_bob_ready++;
+}
+
+/* Pumps the server and both clients until done() or max_ms. */
+static void
+pump_pair(loopback_t *a, loopback_t *b, int (*done)(void), int max_ms)
+{
+    for (int elapsed = 0; elapsed < max_ms && !done(); elapsed += 5) {
+        mqvpn_bind_posix_server_drain(a->svr_tctx, a->svr, 64);
+        mqvpn_bind_posix_path_drain(a->cli_tctx, a->cli, a->path_h, 64);
+        mqvpn_bind_posix_path_drain(b->cli_tctx, b->cli, b->path_h, 64);
+        mqvpn_server_tick(a->svr);
+        mqvpn_client_tick(a->cli);
+        mqvpn_client_tick(b->cli);
+        struct pollfd pfds[3] = {
+            {.fd = a->svr_fd, .events = POLLIN},
+            {.fd = a->cli_fd, .events = POLLIN},
+            {.fd = b->cli_fd, .events = POLLIN},
+        };
+        poll(pfds, 3, 5);
+    }
+}
+
+static int
+pair_up(void)
+{
+    return g_cli_tunnel_ready_called > 0 && g_bob_ready > 0;
+}
+static int g_pair_want_alice, g_pair_want_bob, g_pair_want_svr;
+static int
+pair_counts(void)
+{
+    return g_cli_tun_output_called >= g_pair_want_alice &&
+           g_bob_tun_output >= g_pair_want_bob && g_tun_output_called >= g_pair_want_svr;
+}
+static int
+pair_never(void)
+{
+    return 0;
+}
+
+/* The LAN follows the router that sent from it last, and goes back to the
+ * other one when that router's user is gone. */
+TEST(server_routed_prefix_follows_last_sender)
+{
+    loopback_t a, b;
+    uint8_t pkt[40];
+    g_bob_ready = g_bob_tun_output = 0;
+    g_lb_server_tweak = tweak_svr_routed_pair;
+    loopback_setup(&a, tweak_cli_alice);
+    b = a;
+    mqvpn_client_callbacks_t cbs = MQVPN_CLIENT_CALLBACKS_INIT;
+    cbs.tun_output = bob_tun_output;
+    cbs.tunnel_config_ready = bob_tunnel_ready;
+    loopback_client_setup(&b, tweak_cli_bob, &cbs);
+    pump_pair(&a, &b, pair_up, 10000);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 1);
+    ASSERT_EQ(g_bob_ready, 1);
+    ASSERT_EQ(mqvpn_client_set_tun_active(a.cli, 1, -1), MQVPN_OK);
+    ASSERT_EQ(mqvpn_client_set_tun_active(b.cli, 1, -1), MQVPN_OK);
+
+    /* alice's router sends from the LAN: the LAN is hers. */
+    routed_pkt(pkt, "192.168.50.7", "8.8.8.8");
+    ASSERT_EQ(mqvpn_client_on_tun_packet(a.cli, pkt, sizeof(pkt)), MQVPN_OK);
+    g_pair_want_svr = 1;
+    g_pair_want_alice = g_pair_want_bob = 0;
+    pump_pair(&a, &b, pair_counts, 5000);
+    routed_pkt(pkt, "8.8.8.8", "192.168.50.7");
+    ASSERT_EQ(mqvpn_server_on_tun_packet(a.svr, pkt, sizeof(pkt)), MQVPN_OK);
+    g_pair_want_alice = 1;
+    pump_pair(&a, &b, pair_counts, 5000);
+    ASSERT_EQ(g_cli_tun_output_called, 1);
+    ASSERT_EQ(g_bob_tun_output, 0);
+
+    /* Failover: bob's router sends from it, the LAN moves to bob. */
+    routed_pkt(pkt, "192.168.50.8", "8.8.8.8");
+    ASSERT_EQ(mqvpn_client_on_tun_packet(b.cli, pkt, sizeof(pkt)), MQVPN_OK);
+    g_pair_want_svr = 2;
+    pump_pair(&a, &b, pair_counts, 5000);
+    ASSERT_EQ(g_tun_output_called, 2);
+    routed_pkt(pkt, "8.8.8.8", "192.168.50.7");
+    ASSERT_EQ(mqvpn_server_on_tun_packet(a.svr, pkt, sizeof(pkt)), MQVPN_OK);
+    g_pair_want_bob = 1;
+    pump_pair(&a, &b, pair_counts, 5000);
+    ASSERT_EQ(g_bob_tun_output, 1);
+    ASSERT_EQ(g_cli_tun_output_called, 1);
+
+    /* bob's user is gone: back to alice's session, which sent from it before. */
+    ASSERT_EQ(mqvpn_server_remove_user(a.svr, "bob"), MQVPN_OK);
+    pump_pair(&a, &b, pair_never, 200);
+    routed_pkt(pkt, "8.8.8.8", "192.168.50.7");
+    ASSERT_EQ(mqvpn_server_on_tun_packet(a.svr, pkt, sizeof(pkt)), MQVPN_OK);
+    g_pair_want_alice = 2;
+    pump_pair(&a, &b, pair_counts, 5000);
+    ASSERT_EQ(g_cli_tun_output_called, 2);
+    ASSERT_EQ(g_bob_tun_output, 1);
+
+    mqvpn_client_destroy(b.cli);
+    close(b.cli_fd);
+    loopback_teardown(&a);
+    g_lb_server_tweak = NULL;
+}
+
+TEST(server_set_user_routes_checks)
+{
+    mqvpn_config_t *cfg = make_server_config();
+    ASSERT_EQ(mqvpn_config_add_user(cfg, "alice", "alice-key"), MQVPN_OK);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "0.0.0.0/0"), MQVPN_ERR_INVALID_ARG);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "10.1.0.0/7"), MQVPN_ERR_INVALID_ARG);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "::/8"), MQVPN_ERR_INVALID_ARG);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "192.168.1.0/33"), MQVPN_ERR_INVALID_ARG);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "192.168.1.0/"), MQVPN_ERR_INVALID_ARG);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "lan"), MQVPN_ERR_INVALID_ARG);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "", "192.168.1.0/24"), MQVPN_ERR_INVALID_ARG);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "fd00:1::/64"), MQVPN_OK);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "fd00:1::/64"), MQVPN_OK);
+    mqvpn_server_callbacks_t cbs = MQVPN_SERVER_CALLBACKS_INIT;
+    cbs.tun_output = mock_tun_output;
+    cbs.tunnel_config_ready = mock_tunnel_config_ready;
+    mqvpn_server_t *s = mqvpn_server_new(cfg, &cbs, NULL);
+    mqvpn_config_free(cfg);
+    ASSERT_NOT_NULL(s);
+
+    const char *ok[] = {"192.168.1.0/24", "192.168.1.9/24", "fd00:2::/64"};
+    ASSERT_EQ(mqvpn_server_set_user_routes(s, "alice", ok, 3), MQVPN_OK);
+    ASSERT_EQ(mqvpn_server_set_user_routes(s, "bob", ok, 1), MQVPN_ERR_INVALID_ARG);
+    const char *pool[] = {"192.168.2.0/24", "10.0.0.128/25"};
+    ASSERT_EQ(mqvpn_server_set_user_routes(s, "alice", pool, 2), MQVPN_ERR_INVALID_ARG);
+    const char *bad[] = {"192.168.2.0/24", NULL};
+    ASSERT_EQ(mqvpn_server_set_user_routes(s, "alice", bad, 2), MQVPN_ERR_INVALID_ARG);
+    ASSERT_EQ(mqvpn_server_set_user_routes(s, "alice", NULL, 1), MQVPN_ERR_INVALID_ARG);
+    ASSERT_EQ(mqvpn_server_set_user_routes(s, "alice", NULL, 0), MQVPN_OK);
+    ASSERT_EQ(mqvpn_server_remove_user(s, "alice"), MQVPN_OK);
+    ASSERT_EQ(mqvpn_server_set_user_routes(s, "alice", ok, 1), MQVPN_ERR_INVALID_ARG);
+    mqvpn_server_destroy(s);
 }
 
 TEST(client_path_mtu_v6_minimum)
@@ -5755,6 +6038,9 @@ main(void)
     run_server_client_info_bytes_tx_is_sent_bytes();
     run_server_path_mtu_negotiated();
     run_client_path_mtu_v6_minimum();
+    run_server_routed_prefix_loopback();
+    run_server_set_user_routes_checks();
+    run_server_routed_prefix_follows_last_sender();
     run_server_reorder_mtu_only_when_negotiated();
     run_server_runtime_added_path_not_stuck_pending();
     run_client_backup_path_validates_into_standby();

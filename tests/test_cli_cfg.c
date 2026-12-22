@@ -51,6 +51,7 @@ static const char *const client_only[] = {
     "client_mgmt_endpoint",
     "client_mgmt_socket_mode",
     "client_mgmt_socket_group",
+    "routed_lan",
 };
 static const char *const server_only[] = {
     "listen",
@@ -143,6 +144,7 @@ static const struct field client_fields[] = {
     CN(tun_mtu),
     CN(path_mtu),
     CN(pmtud),
+    CN(routed_lan),
     CN(cc),
     CN(reinjection),
     CN(reinj_srtt_factor_pct),

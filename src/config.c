@@ -672,6 +672,7 @@ static const cfg_key_desc_t cfg_keys[] = {
     CFG_INT(SEC_INTERFACE, "MTU", "mtu", tun_mtu, mqvpn_mtu_ok),
     CFG_INT(SEC_INTERFACE, "PathMTU", "path_mtu", path_mtu, mqvpn_mtu_ok),
     CFG_BOOL(SEC_INTERFACE, "PMTUD", "pmtud", pmtud),
+    CFG_BOOL(SEC_INTERFACE, "RoutedLan", "routed_lan", routed_lan),
     /* [Server] */
     CFG_STR(SEC_SERVER, "Address", "server_addr", server_addr),
     CFG_STR(SEC_SERVER, "ServerName", "tls_server_name", tls_server_name),
@@ -1160,6 +1161,42 @@ json_read_reorder_rules(mqvpn_file_config_t *cfg, yyjson_val *arr)
     return 0;
 }
 
+/* "user_routes" JSON array: [{"user","prefix"}, ...] — prefixes routed to a
+ * user's tunnel (see mqvpn_user_route_t in config.h). No INI equivalent, as
+ * path_policy below. An entry that is not an object fails the load; one
+ * without a user or prefix that fits is skipped with a warning, as
+ * path_policy's; the prefix itself is checked when the server is set up. */
+static int
+json_read_user_routes(mqvpn_file_config_t *cfg, yyjson_val *arr)
+{
+    if (!cfg || !yyjson_is_arr(arr)) return -1;
+
+    yyjson_arr_iter it = yyjson_arr_iter_with(arr);
+    yyjson_val *obj;
+    while ((obj = yyjson_arr_iter_next(&it)) != NULL) {
+        if (!yyjson_is_obj(obj)) return -1;
+        mqvpn_user_route_t entry;
+        memset(&entry, 0, sizeof(entry));
+        yyjson_val *user_v = yyjson_obj_get(obj, "user");
+        yyjson_val *prefix_v = yyjson_obj_get(obj, "prefix");
+        int have_user = json_copy_str(user_v, entry.user, sizeof(entry.user)) == 0 &&
+                        yyjson_get_len(user_v) < sizeof(entry.user) &&
+                        entry.user[0] != '\0';
+        int have_prefix =
+            json_copy_str(prefix_v, entry.prefix, sizeof(entry.prefix)) == 0 &&
+            yyjson_get_len(prefix_v) < sizeof(entry.prefix) && entry.prefix[0] != '\0';
+        if (!have_user || !have_prefix) {
+            LOG_WRN("JSON: user_routes entry missing user/prefix; skipping");
+        } else if (cfg->n_user_routes >= MQVPN_CONFIG_MAX_USER_ROUTES) {
+            LOG_WRN("JSON: user_routes capped at %d entries; dropping extra",
+                    MQVPN_CONFIG_MAX_USER_ROUTES);
+        } else {
+            cfg->user_routes[cfg->n_user_routes++] = entry;
+        }
+    }
+    return 0;
+}
+
 /* "path_policy" JSON array: [{"user","iface","weight"?,"dscp_mask"?}, ...] —
  * persisted per-(user,iface) downlink weight/dscp_mask overrides (see
  * mqvpn_path_policy_t in config.h). No INI equivalent, same as
@@ -1528,6 +1565,9 @@ mqvpn_config_load_json_filecfg(mqvpn_file_config_t *cfg, const char *json_text)
 
     v = yyjson_obj_get(root, "path_policy");
     if (v && json_read_path_policy(cfg, v) < 0) goto out;
+
+    v = yyjson_obj_get(root, "user_routes");
+    if (v && json_read_user_routes(cfg, v) < 0) goto out;
 
     rc = 0;
 out:

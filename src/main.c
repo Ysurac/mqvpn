@@ -49,6 +49,10 @@ _Static_assert(
             sizeof(((mqvpn_server_cfg_t *)0)->path_policy[0]) ==
         MQVPN_CONFIG_MAX_PATH_POLICY,
     "vpn_server.h path_policy must match MQVPN_CONFIG_MAX_PATH_POLICY (config.h)");
+_Static_assert(sizeof(((mqvpn_server_cfg_t *)0)->user_routes) /
+                       sizeof(((mqvpn_server_cfg_t *)0)->user_routes[0]) ==
+                   MQVPN_CONFIG_MAX_USER_ROUTES,
+               "vpn_server.h user_routes must match MQVPN_CONFIG_MAX_USER_ROUTES");
 
 #ifndef MQVPN_GIT_COMMIT
 #  define MQVPN_GIT_COMMIT "unknown"
@@ -1069,6 +1073,7 @@ build_client_cfg(const mqvpn_file_config_t *f, const struct eff_settings *eff,
         .tun_mtu = eff->tun_mtu,
         .path_mtu = eff->path_mtu,
         .pmtud = eff->pmtud,
+        .routed_lan = f->routed_lan,
         .cc = eff->cc,
         .reinjection = eff->reinjection,
         .reinj_srtt_factor_pct = f->reinjection_srtt_factor_pct,
@@ -1457,6 +1462,8 @@ build_server_cfg(const mqvpn_file_config_t *f, const struct eff_settings *eff,
         .push_path_labels = eff->push_path_labels,
         /* [Multipath] path_policy; JSON-only, no CLI equivalent. */
         .n_path_policy = f->n_path_policy,
+        /* user_routes; JSON-only, no CLI equivalent. */
+        .n_user_routes = f->n_user_routes,
         /* [Advanced] TunOffload / TunGro; default 1. Linux only. */
         .tun_offload = f->tun_offload,
         .tun_gro = f->tun_gro,
@@ -1470,6 +1477,12 @@ build_server_cfg(const mqvpn_file_config_t *f, const struct eff_settings *eff,
         cfg->path_policy[i].weight = f->path_policy[i].weight;
         cfg->path_policy[i].has_dscp_mask = f->path_policy[i].has_dscp_mask;
         cfg->path_policy[i].dscp_mask = f->path_policy[i].dscp_mask;
+    }
+    for (int i = 0; i < f->n_user_routes; i++) {
+        snprintf(cfg->user_routes[i].user, sizeof(cfg->user_routes[i].user), "%s",
+                 f->user_routes[i].user);
+        snprintf(cfg->user_routes[i].prefix, sizeof(cfg->user_routes[i].prefix), "%s",
+                 f->user_routes[i].prefix);
     }
 }
 

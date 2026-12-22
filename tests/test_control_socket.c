@@ -112,6 +112,21 @@ mqvpn_server_set_user_fixed_ip(mqvpn_server_t *s, const char *n, const char *ip)
     return g_set_fixed_ip_rc;
 }
 
+static int g_set_routes_rc = MQVPN_OK;
+static int g_set_routes_n = -1;
+static char g_set_routes_last[64];
+int
+mqvpn_server_set_user_routes(mqvpn_server_t *s, const char *n, const char *const *prefixes,
+                             int count)
+{
+    (void)s;
+    (void)n;
+    g_set_routes_n = count;
+    snprintf(g_set_routes_last, sizeof(g_set_routes_last), "%s",
+             count > 0 ? prefixes[count - 1] : "");
+    return g_set_routes_rc;
+}
+
 static int g_fixed_ip_avail_rc = MQVPN_OK;
 static int g_fixed_ip_avail_calls = 0;
 int
@@ -795,6 +810,55 @@ TEST(set_user_fixed_ip_failure)
     ASSERT_CONTAINS(resp, "\"ok\":false");
     ASSERT_CONTAINS(resp, "set_user_fixed_ip failed");
     g_set_fixed_ip_rc = MQVPN_OK;
+}
+
+/* ── set_user_routes ─────────────────────────────────────────────────────── */
+
+TEST(set_user_routes_success)
+{
+    char resp[256];
+    call_dispatch("{\"cmd\":\"set_user_routes\",\"name\":\"alice\","
+                  "\"routes\":[\"192.168.1.0/24\",\"fd00:1::/64\"]}",
+                  resp, sizeof(resp));
+    ASSERT_STR_EQ(resp, "{\"ok\":true}");
+    ASSERT_TRUE(g_set_routes_n == 2);
+    ASSERT_STR_EQ(g_set_routes_last, "fd00:1::/64");
+}
+
+TEST(set_user_routes_empty_clears)
+{
+    char resp[256];
+    call_dispatch("{\"cmd\":\"set_user_routes\",\"name\":\"alice\",\"routes\":[]}",
+                  resp, sizeof(resp));
+    ASSERT_STR_EQ(resp, "{\"ok\":true}");
+    ASSERT_TRUE(g_set_routes_n == 0);
+}
+
+TEST(set_user_routes_bad_input)
+{
+    char resp[256];
+    g_set_routes_n = -1;
+    call_dispatch("{\"cmd\":\"set_user_routes\",\"name\":\"alice\","
+                  "\"routes\":\"192.168.1.0/24\"}",
+                  resp, sizeof(resp));
+    ASSERT_CONTAINS(resp, "routes must be an array");
+    call_dispatch("{\"cmd\":\"set_user_routes\",\"name\":\"alice\",\"routes\":[24]}",
+                  resp, sizeof(resp));
+    ASSERT_CONTAINS(resp, "routes must be an array");
+    call_dispatch("{\"cmd\":\"set_user_routes\",\"routes\":[]}", resp, sizeof(resp));
+    ASSERT_CONTAINS(resp, "name required");
+    ASSERT_TRUE(g_set_routes_n == -1);
+}
+
+TEST(set_user_routes_failure)
+{
+    g_set_routes_rc = MQVPN_ERR_INVALID_ARG;
+    char resp[256];
+    call_dispatch("{\"cmd\":\"set_user_routes\",\"name\":\"alice\","
+                  "\"routes\":[\"10.0.0.0/24\"]}",
+                  resp, sizeof(resp));
+    ASSERT_CONTAINS(resp, "set_user_routes failed");
+    g_set_routes_rc = MQVPN_OK;
 }
 
 /* ── remove_user ─────────────────────────────────────────────────────────── */
@@ -2473,6 +2537,12 @@ main(void)
     run_set_user_fixed_ip_success();
     run_set_user_fixed_ip_missing_name();
     run_set_user_fixed_ip_failure();
+
+    /* set_user_routes */
+    run_set_user_routes_success();
+    run_set_user_routes_empty_clears();
+    run_set_user_routes_bad_input();
+    run_set_user_routes_failure();
 
     /* remove_user */
     run_remove_user_success();

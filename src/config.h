@@ -48,6 +48,18 @@ typedef struct {
     uint64_t dscp_mask;
 } mqvpn_path_policy_t;
 
+/* Server-only: a prefix routed to a user's tunnel (routed mode), JSON
+ * "user_routes" array only, no INI equivalent (as path_policy). The prefix is
+ * checked by mqvpn_config_add_user_route() when the server is set up. */
+#define MQVPN_CONFIG_MAX_USER_ROUTES 64
+_Static_assert(MQVPN_CONFIG_MAX_USER_ROUTES == MQVPN_MAX_USER_ROUTES,
+               "Config user_routes cap must equal library cap (libmqvpn.h)");
+
+typedef struct {
+    char user[64];   /* matches users[].name[64] */
+    char prefix[64]; /* "192.168.100.0/24", "fd00:1::/64" */
+} mqvpn_user_route_t;
+
 typedef struct mqvpn_file_config_s {
     /* [Interface] — common */
     char tun_name[MQVPN_CONFIG_IFNAME_MAX];
@@ -128,6 +140,10 @@ typedef struct mqvpn_file_config_s {
     mqvpn_path_policy_t path_policy[MQVPN_CONFIG_MAX_PATH_POLICY];
     int n_path_policy;
 
+    /* Server-only: routed prefixes — see mqvpn_user_route_t above. */
+    mqvpn_user_route_t user_routes[MQVPN_CONFIG_MAX_USER_ROUTES];
+    int n_user_routes;
+
     char reinjection[16];                    /* "off" | "deadline" | "idle" */
     int reinjection_srtt_factor_pct;         /* deadline mode only; [100,1000] */
     int reinjection_hard_deadline_ms;        /* deadline mode only; [1,60000] */
@@ -167,6 +183,8 @@ typedef struct mqvpn_file_config_s {
     int tun_mtu;  /* [Interface] MTU — 0=auto, >0=cap (floor 1280) */
     int path_mtu; /* [Interface] PathMTU — 0=default packet size */
     int pmtud;    /* [Interface] PMTUD — discover the path MTU, PathMTU is the cap */
+    int routed_lan; /* [Interface] RoutedLan — client sends from addresses other
+                       than its tunnel one (a router's LAN, routed mode) */
 
     /* [Reorder] / repeated [ReorderRule] — flow-aware reorder shim (§16.1).
      * Seeded with mqvpn_reorder_config_default() in mqvpn_config_defaults(). */

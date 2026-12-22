@@ -54,6 +54,7 @@ typedef struct mqvpn_client_cfg_s {
     int tun_mtu;                  /* 0=auto (MSS-derived), >0=cap (floor 1280) */
     int path_mtu;                 /* 0=default packet size, >0=underlay MTU */
     int pmtud;                    /* 1=discover the path MTU, path_mtu is the cap */
+    int routed_lan;               /* 1=send sources other than the tunnel address */
     int cc;                       /* mqvpn_cc_t: congestion control algorithm */
     int reinjection;              /* mqvpn_reinjection_t; 0=off (default) */
     int reinj_srtt_factor_pct;    /* deadline mode; percent, e.g. 110 = 1.10x srtt */

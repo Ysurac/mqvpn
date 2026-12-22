@@ -1839,6 +1839,12 @@ linux_platform_run_server(const mqvpn_server_cfg_t *cfg)
             LOG_WRN("path policy for user '%s' on '%s' ignored (invalid or table full)",
                     cfg->path_policy[i].user, cfg->path_policy[i].iface);
     }
+    for (int i = 0; i < cfg->n_user_routes; i++) {
+        if (mqvpn_config_add_user_route(lib_cfg, cfg->user_routes[i].user,
+                                        cfg->user_routes[i].prefix) != MQVPN_OK)
+            LOG_WRN("route %s for user '%s' ignored (invalid prefix or table full)",
+                    cfg->user_routes[i].prefix, cfg->user_routes[i].user);
+    }
     mqvpn_config_set_max_clients(lib_cfg, cfg->max_clients);
     mqvpn_config_set_max_sessions_per_user(lib_cfg, cfg->max_sessions_per_user);
     /* main.c fills scheduler from the name table; the setter rejects others. */

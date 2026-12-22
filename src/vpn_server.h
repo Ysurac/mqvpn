@@ -85,6 +85,13 @@ typedef struct mqvpn_server_cfg_s {
      * this header does not include config.h (main.c asserts it). */
     mqvpn_path_policy_entry_t path_policy[128];
     int n_path_policy;
+    /* Routed prefixes; JSON "user_routes" array only (config.h). 64 matches
+     * MQVPN_CONFIG_MAX_USER_ROUTES, as path_policy's 128 above. */
+    struct {
+        char user[64];
+        char prefix[64];
+    } user_routes[64];
+    int n_user_routes;
     int tun_offload; /* [Advanced] TunOffload; default 1 */
     int tun_gro;     /* [Advanced] TunGro; default 1 */
 } mqvpn_server_cfg_t;

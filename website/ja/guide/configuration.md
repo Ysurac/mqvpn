@@ -143,7 +143,7 @@ JSON は構造化された設定管理や自動化ツールとの連携に便利
 }
 ```
 
-上の例にない `[Interface]` と `[Multipath]` のキーも、JSON では最上位に書きます。JSON での名前は `mtu` (`MTU`)、`path_mtu` (`PathMTU`)、`pmtud` (`PMTUD`)、`manage_routes` (`ManageRoutes`)、`init_max_path_id` (`InitMaxPathId`)、`bbr2_fast_convergence` (`Bbr2FastConvergence`)、`bbr2_rttvar_compensation` (`Bbr2RttvarCompensation`)、`reinjection` (`Reinjection`)、`reinjection_srtt_factor_pct` (`ReinjectionSrttFactorPct`)、`reinjection_hard_deadline_ms` (`ReinjectionHardDeadlineMs`)、`reinjection_deadline_lower_bound_ms` (`ReinjectionDeadlineLowerBoundMs`)、`redundant` (`Redundant`)、`redundant_ports` (`RedundantPorts`)、`redundant_dedup` (`RedundantDedup`) です。
+上の例にない `[Interface]` と `[Multipath]` のキーも、JSON では最上位に書きます。JSON での名前は `mtu` (`MTU`)、`path_mtu` (`PathMTU`)、`pmtud` (`PMTUD`)、`routed_lan` (`RoutedLan`)、`manage_routes` (`ManageRoutes`)、`init_max_path_id` (`InitMaxPathId`)、`bbr2_fast_convergence` (`Bbr2FastConvergence`)、`bbr2_rttvar_compensation` (`Bbr2RttvarCompensation`)、`reinjection` (`Reinjection`)、`reinjection_srtt_factor_pct` (`ReinjectionSrttFactorPct`)、`reinjection_hard_deadline_ms` (`ReinjectionHardDeadlineMs`)、`reinjection_deadline_lower_bound_ms` (`ReinjectionDeadlineLowerBoundMs`)、`redundant` (`Redundant`)、`redundant_ports` (`RedundantPorts`)、`redundant_dedup` (`RedundantDedup`) です。
 
 ## マルチユーザー認証
 
@@ -203,6 +203,7 @@ sudo mqvpn --config /etc/mqvpn/server.json
 | `MTU` | TUN MTU（1280–9000）。クライアント: 上限指定。ネゴシエーション値のほうが小さい場合はそちらが使われる。サーバー: TUN MTU を直接設定。 | auto（クライアント ~1382 ネゴシエーション、サーバー 1382） |
 | `PathMTU` | クライアントとサーバー間のネットワークがフラグメントなしで運べる最大の IP パケットサイズ（1280–9000）。mqvpn はこれに収まるように QUIC パケットのサイズを決める。IPv6 ヘッダを前提に計算するので IPv4 でも安全。1500 未満の値は相手にも伝わるため、クライアントの小さい値はサーバーから届くパケットのサイズも制限する。[より大きなトンネル MTU を使う](#using-a-larger-tunnel-mtu) を参照 | `0`（1400 バイトのパケット） |
 | `PMTUD` | 固定サイズに頼らず経路 MTU を探索する。パケットは小さいサイズから始まり、より大きなプローブが届く間は大きくしていく。`PathMTU` を設定した場合はそれが上限になる。両端で有効にする必要がある。[経路 MTU の探索](#discovering-the-path-mtu) を参照 | `false` |
+| `RoutedLan` | クライアントのみ。送信元がトンネルアドレスでないパケットも送る（NAT なしで LAN をトンネルに流すルーターの LAN など）。サーバーが受け入れるのは、そのユーザーにルーティングしているプレフィックス（`user_routes`）だけ | `false` |
 
 `Subnet` と `Subnet6` にはネットワークアドレスを指定してください（`10.0.0.0/24`、`2001:db8:1::/112`）。ネットワークの先頭でないアドレスは切り捨てられずにそのまま使われ、サーバーはその次のアドレス、クライアントはさらにその後のアドレスを使うため、プール全体がずれます。IPv6 では、ずれたプールがプレフィックスに収まらない場合は起動時に拒否されます。IPv4 ではプールがプレフィックスの最後のホストアドレスで打ち切られ（警告が出ます）、使えるクライアントアドレスが少なくなります。
 
@@ -488,7 +489,9 @@ JSON の設定は（上記の `reorder`、`hybrid`、`advanced` オブジェク�
 | `[Multipath]` `InitMaxPathId`, `Reinjection`, `ReinjectionSrttFactorPct`, `ReinjectionHardDeadlineMs`, `ReinjectionDeadlineLowerBoundMs` | `init_max_path_id`, `reinjection`, `reinjection_srtt_factor_pct`, `reinjection_hard_deadline_ms`, `reinjection_deadline_lower_bound_ms` |
 | `[Multipath]` `Fec` / `FecEnable`, `FecScheme`, `SyncPathLabels`, `PushPathLabels` | `fec` / `fec_enable`, `fec_scheme`, `sync_path_labels`, `push_path_labels` |
 
-`mode`（`"client"` または `"server"`）は JSON のみのキーです。指定がなければ `listen` があるとサーバーモードになりますが、`mode` を明示した場合は常にそちらが優先されます。`path_policy`（サーバー側で永続化するパスごとの weight）と `reorder_rules` は JSON のみの配列です。
+`mode`（`"client"` または `"server"`）は JSON のみのキーです。指定がなければ `listen` があるとサーバーモードになりますが、`mode` を明示した場合は常にそちらが優先されます。`path_policy`（サーバー側で永続化するパスごとの weight）、`user_routes`、`reorder_rules` は JSON のみの配列です。
+
+`user_routes`（サーバーのみ）は、プレフィックスをユーザーのトンネルにルーティングします。NAT なしで LAN をトンネルに流すルーター向けです（そのクライアントでは `RoutedLan` を有効にします）: `"user_routes": [{"user": "alice", "prefix": "192.168.1.0/24"}]`。サーバーはそのユーザーのセッションからの送信元として受け入れ、プレフィックス宛てのパケットは最後にそこから送信したセッションへ送ります。LAN を共有する 2 台のルーターのように、2 人のユーザーが同じプレフィックスを持つこともでき、最後に送信した方に従います。/8（IPv4）や /16（IPv6）より短いプレフィックスや、トンネルのサブネットと重なるものは警告を出して無視します。実行中は制御 API の `set_user_routes` で変更できます。
 
 ## MTU ガイドライン
 

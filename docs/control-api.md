@@ -732,6 +732,41 @@ Additional errors: `"user required"`, `"iface or path_id required"`,
 
 ---
 
+### 5.12 `set_user_routes`
+
+Replace the prefixes routed to an existing user's tunnel (routed mode, see
+`user_routes` in the configuration guide). The server takes those sources
+from the user's sessions and sends packets for a prefix to the session that
+last sent from it. A prefix the user keeps keeps the session it follows.
+
+**Request**
+
+```json
+{"cmd":"set_user_routes","name":"carol","routes":["192.168.1.0/24","fd00:1::/64"]}
+{"cmd":"set_user_routes","name":"carol","routes":[]}
+```
+
+| Field    | Type             | Required | Description                                   |
+|----------|------------------|----------|-----------------------------------------------|
+| `name`   | string           | yes      | Existing username                             |
+| `routes` | array of strings | yes      | IPv4 or IPv6 prefixes; `[]` removes them all  |
+
+**Response**
+
+```json
+{"ok":true}
+{"ok":false,"error":"name required"}
+{"ok":false,"error":"routes must be an array of prefixes"}
+{"ok":false,"error":"set_user_routes failed (-N)"}
+```
+
+All or nothing: `"set_user_routes failed (-N)"` covers an unknown user, a
+malformed prefix, one shorter than /8 (IPv4) or /16 (IPv6), one that overlaps
+the tunnel subnet, and more than 64 routed prefixes on the server; nothing is
+changed then. Routes set here are not written back to the configuration file.
+
+---
+
 ## 6. Error Reference
 
 | Error string             | Returned by                                    |

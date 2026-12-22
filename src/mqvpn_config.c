@@ -14,6 +14,7 @@
 #include "redundant_tx.h"
 #include "json_util.h"
 #include "mqvpn_pin.h"
+#include "user_route.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -323,6 +324,34 @@ mqvpn_config_add_path_policy(mqvpn_config_t *cfg, const char *username, const ch
     return MQVPN_OK;
 }
 
+/* A prefix routed to a user's tunnel — see struct mqvpn_config_s's
+ * user_route_* fields (mqvpn_internal.h) and config.h's "user_routes" (its
+ * JSON-file counterpart). The prefix is checked here; the overlap with the
+ * tunnel subnet, which needs the pool, by the server. A repeated
+ * (username, prefix) is kept once. */
+int
+mqvpn_config_add_user_route(mqvpn_config_t *cfg, const char *username, const char *prefix)
+{
+    mqvpn_prefix_t p;
+    if (!cfg || !username || !prefix ||
+        !mqvpn_user_name_ok(username, sizeof(cfg->user_route_user[0])) ||
+        strlen(prefix) >= sizeof(cfg->user_route_prefix[0]) ||
+        mqvpn_prefix_parse(prefix, &p) < 0)
+        return MQVPN_ERR_INVALID_ARG;
+
+    for (int i = 0; i < cfg->n_user_routes; i++) {
+        if (strcmp(cfg->user_route_user[i], username) == 0 &&
+            strcmp(cfg->user_route_prefix[i], prefix) == 0)
+            return MQVPN_OK;
+    }
+    if (cfg->n_user_routes >= MQVPN_MAX_USER_ROUTES) return MQVPN_ERR_INVALID_ARG;
+
+    int i = cfg->n_user_routes++;
+    snprintf(cfg->user_route_user[i], sizeof(cfg->user_route_user[i]), "%s", username);
+    snprintf(cfg->user_route_prefix[i], sizeof(cfg->user_route_prefix[i]), "%s", prefix);
+    return MQVPN_OK;
+}
+
 int
 mqvpn_config_load_json(mqvpn_config_t *cfg, const char *json_text)
 {
@@ -595,6 +624,12 @@ mqvpn_config_load_json(mqvpn_config_t *cfg, const char *json_text)
     if (v) {
         if (!yyjson_is_bool(v)) goto out;
         mqvpn_config_set_pmtud(cfg, yyjson_get_bool(v));
+    }
+
+    v = yyjson_obj_get(root, "routed_lan");
+    if (v) {
+        if (!yyjson_is_bool(v)) goto out;
+        mqvpn_config_set_routed_lan(cfg, yyjson_get_bool(v));
     }
 
     /* "paths" auto-enables multipath only if it wasn't explicitly set.
@@ -918,6 +953,14 @@ mqvpn_config_set_pmtud(mqvpn_config_t *cfg, int enable)
 {
     if (!cfg) return MQVPN_ERR_INVALID_ARG;
     cfg->pmtud = enable ? 1 : 0;
+    return MQVPN_OK;
+}
+
+int
+mqvpn_config_set_routed_lan(mqvpn_config_t *cfg, int enable)
+{
+    if (!cfg) return MQVPN_ERR_INVALID_ARG;
+    cfg->routed_lan = enable ? 1 : 0;
     return MQVPN_OK;
 }
 

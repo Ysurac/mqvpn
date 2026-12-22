@@ -199,6 +199,7 @@ struct mqvpn_config_s {
                      TUN MTU */
     int path_mtu; /* 0 = default packet size, >0 = underlay MTU to size packets for */
     int pmtud;    /* 1 = discover the path MTU, path_mtu is the upper bound */
+    int routed_lan; /* client: 1 = a source other than the tunnel address is sent */
 
     /* Flow-aware reorder shim config (§16). Seeded with
      * mqvpn_reorder_config_default() in mqvpn_config_new(); the library
@@ -265,6 +266,12 @@ struct mqvpn_config_s {
     int path_policy_has_dscp_mask[MQVPN_MAX_PATH_POLICY];
     uint64_t path_policy_dscp_mask[MQVPN_MAX_PATH_POLICY];
     int n_path_policy;
+
+    /* Server-only: prefixes routed to a user's tunnel (routed mode) — see
+     * mqvpn_config_add_user_route(). Parallel arrays, as path_policy_*. */
+    char user_route_user[MQVPN_MAX_USER_ROUTES][64];
+    char user_route_prefix[MQVPN_MAX_USER_ROUTES][64];
+    int n_user_routes;
 };
 
 /* ─── State transition validation (M0-5) ─── */

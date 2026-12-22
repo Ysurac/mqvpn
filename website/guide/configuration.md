@@ -150,7 +150,7 @@ The file must be strict JSON (RFC 8259): no comments, no trailing commas, and ke
 
 The `[Interface]` and `[Multipath]` keys these examples leave out are also
 top-level keys in JSON: `mtu` (`MTU`), `path_mtu` (`PathMTU`), `pmtud`
-(`PMTUD`), `manage_routes` (`ManageRoutes`), `init_max_path_id`
+(`PMTUD`), `routed_lan` (`RoutedLan`), `manage_routes` (`ManageRoutes`), `init_max_path_id`
 (`InitMaxPathId`), `bbr2_fast_convergence` (`Bbr2FastConvergence`),
 `bbr2_rttvar_compensation` (`Bbr2RttvarCompensation`), `reinjection`
 (`Reinjection`), `reinjection_srtt_factor_pct` (`ReinjectionSrttFactorPct`),
@@ -217,6 +217,7 @@ sudo mqvpn --config /etc/mqvpn/server.json
 | `MTU` | TUN MTU (1280–9000). Client: cap — if the negotiated MTU is lower, the negotiated value is used. Server: sets the TUN MTU directly. | auto (client ~1382 negotiated, server 1382) |
 | `PathMTU` | Largest IP packet the network between client and server carries without fragmenting (1280–9000). mqvpn sizes its QUIC packets to fit, assuming an IPv6 header so the value is safe for IPv4 too. Each end tells the other a value below 1500, so a client's smaller value also limits what the server sends it. See [Using a larger tunnel MTU](#using-a-larger-tunnel-mtu). | `0` (1400-byte packets) |
 | `PMTUD` | Discover the path MTU instead of trusting a fixed size. Packets start small and grow while larger probes get through; `PathMTU`, when set, is the upper limit. Both ends must enable it. See [Discovering the path MTU](#discovering-the-path-mtu). | `false` |
+| `RoutedLan` | Client only. Also send packets whose source is not the tunnel address, such as the LAN of a router that routes it through the tunnel without NAT. The server accepts only the prefixes it routes to the user (`user_routes`). | `false` |
 
 Give `Subnet` and `Subnet6` as network addresses (`10.0.0.0/24`, `2001:db8:1::/112`). An address that is not the start of its network is used as given, not rounded down: the server takes the next address and clients the ones after it, so the whole pool is shifted. For IPv6, a shifted pool that no longer fits in the prefix is refused at startup; for IPv4 the pool is cut short at the prefix's last host (with a warning), so fewer client addresses are available.
 
@@ -509,7 +510,9 @@ JSON configs are flat (except the `reorder`, `hybrid` and `advanced` objects abo
 | `[Multipath]` `InitMaxPathId`, `Reinjection`, `ReinjectionSrttFactorPct`, `ReinjectionHardDeadlineMs`, `ReinjectionDeadlineLowerBoundMs` | `init_max_path_id`, `reinjection`, `reinjection_srtt_factor_pct`, `reinjection_hard_deadline_ms`, `reinjection_deadline_lower_bound_ms` |
 | `[Multipath]` `Fec` / `FecEnable`, `FecScheme`, `SyncPathLabels`, `PushPathLabels` | `fec` / `fec_enable`, `fec_scheme`, `sync_path_labels`, `push_path_labels` |
 
-`mode` (`"client"` or `"server"`) exists only in JSON. Without it, `listen` implies server mode; an explicit `mode` always wins. `path_policy` (server-side persisted per-path weights) and `reorder_rules` are JSON-only arrays.
+`mode` (`"client"` or `"server"`) exists only in JSON. Without it, `listen` implies server mode; an explicit `mode` always wins. `path_policy` (server-side persisted per-path weights), `user_routes` and `reorder_rules` are JSON-only arrays.
+
+`user_routes` (server only) routes a prefix to a user's tunnel, for a router whose LAN goes through the tunnel without NAT (with `RoutedLan` on that client): `"user_routes": [{"user": "alice", "prefix": "192.168.1.0/24"}]`. The server takes that source from the user's sessions and sends packets for the prefix to the session that last sent from it. Two users may route the same prefix, for two routers that share a LAN: it follows the one that sent from it last. A prefix shorter than /8 (IPv4) or /16 (IPv6), or one that overlaps the tunnel subnet, is ignored with a warning. The control API's `set_user_routes` changes them at runtime.
 
 ## MTU Guidelines
 

@@ -3631,6 +3631,7 @@ test_ini_json_scalar_parity(void)
                       "MTU = 1420\n"
                       "PathMTU = 1492\n"
                       "PMTUD = true\n"
+                      "RoutedLan = true\n"
                       "[Server]\n"
                       "Address = vpn.parity.test:4433\n"
                       "ServerName = sni.parity.test\n"
@@ -3710,6 +3711,7 @@ test_ini_json_scalar_parity(void)
                        "\"mtu\":1420,"
                        "\"path_mtu\":1492,"
                        "\"pmtud\":true,"
+                       "\"routed_lan\":true,"
                        "\"server_addr\":\"vpn.parity.test:4433\","
                        "\"tls_server_name\":\"sni.parity.test\","
                        "\"insecure\":true,"
@@ -3796,6 +3798,7 @@ test_ini_json_scalar_parity(void)
     ASSERT_EQ_INT(a.tun_mtu, b.tun_mtu, "parity mtu");
     ASSERT_EQ_INT(a.path_mtu, b.path_mtu, "parity path_mtu");
     ASSERT_EQ_INT(a.pmtud, b.pmtud, "parity pmtud");
+    ASSERT_EQ_INT(a.routed_lan, b.routed_lan, "parity routed_lan");
     ASSERT_EQ_INT(a.max_clients, b.max_clients, "parity max_clients");
     ASSERT_EQ_INT(a.max_sessions_per_user, 3, "parity max_sessions_per_user ini");
     ASSERT_EQ_INT(a.max_sessions_per_user, b.max_sessions_per_user,
@@ -3877,6 +3880,7 @@ test_ini_json_scalar_parity(void)
     ASSERT_EQ_INT(a.tun_mtu, 1420, "parity mtu is non-default");
     ASSERT_EQ_INT(a.path_mtu, 1492, "parity path_mtu is non-default");
     ASSERT_EQ_INT(a.pmtud, 1, "parity pmtud is non-default");
+    ASSERT_EQ_INT(a.routed_lan, 1, "parity routed_lan is non-default");
     ASSERT_EQ_STR(a.reinjection, "deadline", "parity reinjection is non-default");
     ASSERT_EQ_INT(a.reinjection_srtt_factor_pct, 150,
                   "parity reinjection_srtt_factor_pct is non-default");

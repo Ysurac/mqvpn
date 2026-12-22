@@ -48,6 +48,7 @@
 #include <xquic/xqc_http3.h>
 
 #include "addr_pool.h"
+#include "user_route.h"
 
 /* get_status sizes its client arrays by MQVPN_MAX_USERS: it must cover every
  * session the pool can hold (offsets 2..MQVPN_ADDR_POOL_MAX). */
@@ -300,6 +301,15 @@ struct svr_stream_s {
 
 /* ─── Server handle (opaque mqvpn_server_t) ─── */
 
+/* A prefix routed to a user's tunnel. conn is the session that last sent
+ * from it, NULL once that session ended. */
+typedef struct {
+    char username[64];
+    mqvpn_prefix_t pfx;
+    svr_conn_t *conn;
+    uint64_t learned; /* route_clock when conn was learned */
+} svr_route_t;
+
 struct mqvpn_server_s {
     /* Config (deep copy) */
     mqvpn_config_t config;
@@ -356,6 +366,11 @@ struct mqvpn_server_s {
         struct in_addr ip;
     } pinned_ips[MQVPN_MAX_USERS];
     int n_pinned_ips;
+
+    /* Routed mode: prefixes routed to users' tunnels (svr_route_*). */
+    svr_route_t routes[MQVPN_MAX_USER_ROUTES];
+    int n_routes;
+    uint64_t route_clock;
 
     /* Backpressure. A session whose datagram send returned EAGAIN is marked
      * dgram_blocked (per conn) until its own dgram_write notify; packets for
@@ -1032,6 +1047,114 @@ cb_h3_conn_create(xqc_h3_conn_t *h3_conn, const xqc_cid_t *cid, void *conn_user_
     return 0;
 }
 
+/* ================================================================
+ *  Routed mode: prefixes routed to users' tunnels
+ * ================================================================ */
+
+static void
+svr_prefix_str(const mqvpn_prefix_t *p, char *buf, size_t len)
+{
+    char a[INET6_ADDRSTRLEN] = "?";
+    inet_ntop(p->af, p->addr, a, sizeof(a));
+    snprintf(buf, len, "%s/%d", a, p->plen);
+}
+
+/* 1 when p shares an address with the tunnel subnet of its family: routing
+ * it to a user would take other clients' tunnel addresses. */
+static int
+svr_route_hits_pool(const mqvpn_server_t *s, const mqvpn_prefix_t *p)
+{
+    mqvpn_prefix_t pool;
+    memset(&pool, 0, sizeof(pool));
+    pool.af = p->af;
+    if (p->af == AF_INET) {
+        memcpy(pool.addr, &s->pool.base.s_addr, 4);
+        pool.plen = s->pool.prefix_len;
+    } else {
+        if (!s->pool.has_v6) return 0;
+        memcpy(pool.addr, &s->pool.base6, 16);
+        pool.plen = s->pool.prefix6;
+    }
+    return mqvpn_prefix_overlaps(p, &pool);
+}
+
+/* conn's session ended: no prefix follows it any more. */
+static void
+svr_routes_forget_conn(mqvpn_server_t *s, const svr_conn_t *conn)
+{
+    for (int i = 0; i < s->n_routes; i++)
+        if (s->routes[i].conn == conn) s->routes[i].conn = NULL;
+}
+
+static void
+svr_routes_drop_user(mqvpn_server_t *s, const char *username)
+{
+    int n = 0;
+    for (int i = 0; i < s->n_routes; i++)
+        if (strcmp(s->routes[i].username, username) != 0) s->routes[n++] = s->routes[i];
+    s->n_routes = n;
+}
+
+/* conn sent from src (af, 4 or 16 bytes), which is not its tunnel address:
+ * 1 when a prefix of its user holds src, and the longest such prefix now
+ * follows conn; 0 when none does (a spoofed source). */
+static int
+svr_route_learn(mqvpn_server_t *s, svr_conn_t *conn, int af, const uint8_t *src)
+{
+    int best = -1;
+    for (int i = 0; i < s->n_routes; i++) {
+        if (strcmp(s->routes[i].username, conn->username) != 0 ||
+            !mqvpn_prefix_contains(&s->routes[i].pfx, af, src))
+            continue;
+        if (best < 0 || s->routes[i].pfx.plen > s->routes[best].pfx.plen) best = i;
+    }
+    if (best < 0) return 0;
+    if (s->routes[best].conn != conn) {
+        s->routes[best].conn = conn;
+        s->routes[best].learned = ++s->route_clock;
+        char pfx[INET6_ADDRSTRLEN + 8];
+        svr_prefix_str(&s->routes[best].pfx, pfx, sizeof(pfx));
+        LOG_I(s, "route %s now via user %s", pfx, conn->username);
+    }
+    return 1;
+}
+
+/* The session a packet for dst goes to, NULL when no prefix holds dst. The
+ * longest prefix wins; among the users routing it, the session that sent
+ * from it last, else (none did since) any live session of one of them. */
+static svr_conn_t *
+svr_route_lookup(mqvpn_server_t *s, int af, const uint8_t *dst)
+{
+    int plen = -1;
+    svr_conn_t *target = NULL;
+    uint64_t learned = 0;
+    for (int i = 0; i < s->n_routes; i++) {
+        const mqvpn_prefix_t *p = &s->routes[i].pfx;
+        if (p->plen < plen || !mqvpn_prefix_contains(p, af, dst)) continue;
+        if (p->plen > plen) {
+            plen = p->plen;
+            target = NULL;
+            learned = 0;
+        }
+        if (s->routes[i].conn && s->routes[i].learned > learned) {
+            target = s->routes[i].conn;
+            learned = s->routes[i].learned;
+        }
+    }
+    if (target || plen < 0) return target;
+    for (int i = 0; i < s->n_routes; i++) {
+        const mqvpn_prefix_t *p = &s->routes[i].pfx;
+        if (p->plen != plen || !mqvpn_prefix_contains(p, af, dst)) continue;
+        for (int o = 1; o <= MQVPN_ADDR_POOL_MAX; o++) {
+            svr_conn_t *c = s->sessions[o];
+            if (c && c->tunnel_established &&
+                strcmp(c->username, s->routes[i].username) == 0)
+                return c;
+        }
+    }
+    return NULL;
+}
+
 /* Full per-conn teardown: free the reorder shim engines (allocated in
  * cb_h3_conn_create) and the svr_conn_t itself. Shared by cb_h3_conn_close and
  * the mqvpn_server_destroy defensive sweep so the two sites cannot drift and
@@ -1042,6 +1165,7 @@ static void
 svr_conn_free(svr_conn_t *conn)
 {
     if (!conn) return;
+    if (conn->server) svr_routes_forget_conn(conn->server, conn);
     mqvpn_dgram_fq_free(conn->dgram_fq);
     conn->dgram_fq = NULL;
     if (conn->reorder_tx) {
@@ -1175,6 +1299,7 @@ svr_session_release(mqvpn_server_t *s, svr_conn_t *conn)
     conn->dedup_rx = NULL;
     conn->dedup_dropped_cnt = 0;
     conn->dedup_too_old_cnt = 0;
+    svr_routes_forget_conn(s, conn);
 
     if (!conn->assigned_ip.s_addr) return;
 
@@ -3122,7 +3247,8 @@ forward_inner_ip(svr_conn_t *conn, const uint8_t *pkt, size_t len)
 
     if (ip_ver == 4) {
         if (len < 20) return;
-        if (memcmp(pkt + 12, &conn->assigned_ip.s_addr, 4) != 0) {
+        if (memcmp(pkt + 12, &conn->assigned_ip.s_addr, 4) != 0 &&
+            !svr_route_learn(s, conn, AF_INET, pkt + 12)) {
             conn->src_mismatch_cnt++;
             if (svr_log_rl_allow(s, &conn->rl_spoof, 10, MQVPN_LOG_WARN,
                                  "src IP mismatch"))
@@ -3137,7 +3263,8 @@ forward_inner_ip(svr_conn_t *conn, const uint8_t *pkt, size_t len)
         }
     } else if (ip_ver == 6) {
         if (len < 40) return;
-        if (!conn->has_v6 || memcmp(pkt + 8, &conn->assigned_ip6, 16) != 0) {
+        if ((!conn->has_v6 || memcmp(pkt + 8, &conn->assigned_ip6, 16) != 0) &&
+            !svr_route_learn(s, conn, AF_INET6, pkt + 8)) {
             conn->src_mismatch_cnt++;
             if (svr_log_rl_allow(s, &conn->rl_spoof, 10, MQVPN_LOG_WARN,
                                  "src IP mismatch"))
@@ -3502,6 +3629,23 @@ mqvpn_server_new(const mqvpn_config_t *cfg, const mqvpn_server_callbacks_t *cbs,
         char ip_str[INET_ADDRSTRLEN];
         inet_ntop(AF_INET, &alloc_out, ip_str, sizeof(ip_str));
         LOG_I(s, "pinned IP %s reserved for user '%s'", ip_str, s->config.users[i].name);
+    }
+    /* A routed prefix that would take tunnel addresses is left out: the
+     * other users' sessions must not depend on one user's route. */
+    for (int i = 0; i < s->config.n_user_routes; i++) {
+        mqvpn_prefix_t p;
+        if (mqvpn_prefix_parse(s->config.user_route_prefix[i], &p) < 0 ||
+            svr_route_hits_pool(s, &p)) {
+            LOG_W(s, "user %s: route %s ignored (invalid or overlaps the tunnel subnet)",
+                  s->config.user_route_user[i], s->config.user_route_prefix[i]);
+            continue;
+        }
+        snprintf(s->routes[s->n_routes].username, sizeof(s->routes[0].username), "%s",
+                 s->config.user_route_user[i]);
+        s->routes[s->n_routes].pfx = p;
+        s->n_routes++;
+        LOG_I(s, "route %s for user '%s'", s->config.user_route_prefix[i],
+              s->config.user_route_user[i]);
     }
     svr_warn_shared_keys(s);
 
@@ -3990,14 +4134,24 @@ mqvpn_server_on_tun_packet(mqvpn_server_t *s, const uint8_t *pkt, size_t len)
         struct in_addr dst_ip;
         memcpy(&dst_ip.s_addr, pkt + 16, 4);
         uint32_t offset = ntohl(dst_ip.s_addr) - ntohl(s->pool.base.s_addr);
-        if (offset == 0 || offset > MQVPN_ADDR_POOL_MAX) return MQVPN_OK;
-        target = s->sessions[offset];
-    } else if (ip_ver == 6 && len >= 40 && s->pool.has_v6) {
+        if (offset == 0 || offset > MQVPN_ADDR_POOL_MAX) {
+            /* outside the pool: a routed prefix, else dropped as before */
+            target = s->n_routes ? svr_route_lookup(s, AF_INET, pkt + 16) : NULL;
+            if (!target) return MQVPN_OK;
+        } else {
+            target = s->sessions[offset];
+        }
+    } else if (ip_ver == 6 && len >= 40) {
         struct in6_addr dst_ip6;
         memcpy(&dst_ip6, pkt + 24, 16);
-        uint32_t offset = mqvpn_addr_pool_offset6(&s->pool, &dst_ip6);
-        if (offset == 0 || offset > MQVPN_ADDR_POOL_MAX) return MQVPN_OK;
-        target = s->sessions[offset];
+        uint32_t offset =
+            s->pool.has_v6 ? mqvpn_addr_pool_offset6(&s->pool, &dst_ip6) : 0;
+        if (offset == 0 || offset > MQVPN_ADDR_POOL_MAX) {
+            target = s->n_routes ? svr_route_lookup(s, AF_INET6, pkt + 24) : NULL;
+            if (!target) return MQVPN_OK;
+        } else {
+            target = s->sessions[offset];
+        }
     } else {
         return MQVPN_OK;
     }
@@ -4570,6 +4724,8 @@ mqvpn_server_remove_user(mqvpn_server_t *s, const char *username)
         LOG_W(s, "last credential removed: new connections will be rejected until a "
                  "user is added");
 
+    svr_routes_drop_user(s, username);
+
     /* Release pinned IP for the removed user if not currently connected */
     for (int i = 0; i < s->n_pinned_ips; i++) {
         if (strcmp(s->pinned_ips[i].username, username) != 0) continue;
@@ -4737,6 +4893,56 @@ mqvpn_server_set_path_dscp_mask_by_iface(mqvpn_server_t *s, const char *user,
         return (xret == XQC_OK) ? MQVPN_OK : MQVPN_ERR_ENGINE;
     }
     return MQVPN_ERR_INVALID_ARG; /* user not found / not connected */
+}
+
+int
+mqvpn_server_set_user_routes(mqvpn_server_t *s, const char *username,
+                             const char *const *prefixes, int n)
+{
+    if (!s || !username || n < 0 || n > MQVPN_MAX_USER_ROUTES || (n > 0 && !prefixes))
+        return MQVPN_ERR_INVALID_ARG;
+    int known = 0;
+    for (int i = 0; i < s->config.n_users && !known; i++)
+        known = strcmp(s->config.users[i].name, username) == 0;
+    if (!known) return MQVPN_ERR_INVALID_ARG;
+
+    /* Every check before any change: a refused call changes nothing. */
+    mqvpn_prefix_t want[MQVPN_MAX_USER_ROUTES];
+    int n_want = 0;
+    for (int i = 0; i < n; i++) {
+        mqvpn_prefix_t p;
+        if (!prefixes[i] || mqvpn_prefix_parse(prefixes[i], &p) < 0 ||
+            svr_route_hits_pool(s, &p))
+            return MQVPN_ERR_INVALID_ARG;
+        int dup = 0;
+        for (int j = 0; j < n_want && !dup; j++)
+            dup = mqvpn_prefix_equal(&want[j], &p);
+        if (!dup) want[n_want++] = p;
+    }
+    int others = 0;
+    for (int i = 0; i < s->n_routes; i++)
+        others += strcmp(s->routes[i].username, username) != 0;
+    if (others + n_want > MQVPN_MAX_USER_ROUTES) return MQVPN_ERR_INVALID_ARG;
+
+    /* A prefix the user keeps keeps the session it follows. */
+    svr_route_t kept[MQVPN_MAX_USER_ROUTES];
+    for (int j = 0; j < n_want; j++) {
+        memset(&kept[j], 0, sizeof(kept[j]));
+        snprintf(kept[j].username, sizeof(kept[j].username), "%s", username);
+        kept[j].pfx = want[j];
+        for (int i = 0; i < s->n_routes; i++) {
+            if (strcmp(s->routes[i].username, username) == 0 &&
+                mqvpn_prefix_equal(&s->routes[i].pfx, &want[j])) {
+                kept[j].conn = s->routes[i].conn;
+                kept[j].learned = s->routes[i].learned;
+            }
+        }
+    }
+    svr_routes_drop_user(s, username);
+    for (int j = 0; j < n_want; j++)
+        s->routes[s->n_routes++] = kept[j];
+    LOG_I(s, "user '%s' now has %d routed prefix(es)", username, n_want);
+    return MQVPN_OK;
 }
 
 int

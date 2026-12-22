@@ -5025,7 +5025,8 @@ tun_validate_src(mqvpn_client_t *c, cli_conn_t *conn, const uint8_t *pkt, size_t
                  uint8_t ip_ver)
 {
     if (ip_ver == 4) {
-        if (conn->addr_assigned && memcmp(pkt + 12, conn->assigned_ip, 4) != 0) {
+        if (conn->addr_assigned && !c->config.routed_lan &&
+            memcmp(pkt + 12, conn->assigned_ip, 4) != 0) {
             LOG_D(c, "tun drop: IPv4 src mismatch (len=%zu)", len);
             return TUN_INGRESS_DROP; /* silently drop: src mismatch */
         }
@@ -5034,7 +5035,7 @@ tun_validate_src(mqvpn_client_t *c, cli_conn_t *conn, const uint8_t *pkt, size_t
             LOG_D(c, "tun drop: IPv6 too short or no addr6 (len=%zu)", len);
             return TUN_INGRESS_DROP;
         }
-        if (memcmp(pkt + 8, conn->assigned_ip6, 16) != 0) {
+        if (!c->config.routed_lan && memcmp(pkt + 8, conn->assigned_ip6, 16) != 0) {
             LOG_D(c, "tun drop: IPv6 src mismatch (len=%zu)", len);
             return TUN_INGRESS_DROP;
         }
