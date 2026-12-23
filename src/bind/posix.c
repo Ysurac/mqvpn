@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 
 #ifdef MQVPN_OFFLOAD_TEST_SEAM
@@ -35,6 +36,13 @@ void *mqvpn_seam_calloc(size_t n, size_t sz);
 #define BIND_POSIX_RX_BUF 65536
 /* accepted-prefix cap; the core re-offers the rest */
 #define BIND_POSIX_MAX_BATCH 32
+
+#if !defined(__linux__)
+/* No pktinfo outside Linux: the family stays 0, the kernel picks sources. */
+typedef struct {
+    int family;
+} mqvpn_udp_local_t;
+#endif
 
 /* ── shared ctx state ── */
 
@@ -68,6 +76,24 @@ typedef struct {
     int gso_disabled;
 } bind_scope_entry_t;
 
+/* Where a peer last sent to (src_learn / src_find). */
+typedef struct {
+    uint16_t family, port;
+    uint8_t addr[16];
+} bind_src_key_t;
+
+typedef struct {
+    bind_src_key_t key; /* family 0 = empty */
+    mqvpn_udp_local_t local;
+    uint64_t used; /* src_clock at the last packet from the peer */
+} bind_src_entry_t;
+
+/* 4096 peers (a 4-way set-associative cache, ~200 KiB once the first packet
+ * comes): bounded, so spoofed sources cannot grow it. A peer missing from it
+ * gets the kernel's source, as before sources were set. */
+#define BIND_SRC_WAYS 4
+#define BIND_SRC_SETS 1024
+
 typedef struct {
     bind_common_t c;
     bind_scope_entry_t *tab;
@@ -76,6 +102,14 @@ typedef struct {
     /* OOM fallback: sticky for EVERY scope (never retries a known-bad path) */
     int gso_disabled_all;
     int scope0_warned; /* scope 0 never goes sticky, so its WARN needs its own one-shot */
+    /* Bound to a wildcard address with pktinfo on: replies leave from the
+     * address each peer sent to. Otherwise the kernel picks the source by
+     * route, which on a multi-homed host can be another of its addresses,
+     * and a client drops packets from an address it did not send to (RFC
+     * 9000 §9: the server's address does not change). */
+    int pktinfo;
+    bind_src_entry_t *src; /* BIND_SRC_SETS * BIND_SRC_WAYS, NULL until used */
+    uint64_t src_clock;
 } bind_server_ctx_t;
 
 #if defined(__linux__)
@@ -206,7 +240,8 @@ bind_opts_valid(int fd, const mqvpn_bind_posix_opts_t *opts, void **out_ctx)
  * (server scope 0): NULL = the sticky flag itself makes the log one-shot. */
 static int
 bind_send(bind_common_t *c, int *gso_disabled, int *warned, const mqvpn_datagram_t *bufs,
-          unsigned n, const struct sockaddr *peer, socklen_t peer_len)
+          unsigned n, const struct sockaddr *peer, socklen_t peer_len,
+          const mqvpn_udp_local_t *src)
 {
     if (n == 0) return MQVPN_TX_FAILED; /* precondition violated */
     if (n > BIND_POSIX_MAX_BATCH) n = BIND_POSIX_MAX_BATCH;
@@ -219,9 +254,15 @@ bind_send(bind_common_t *c, int *gso_disabled, int *warned, const mqvpn_datagram
          * behaviourally identical to send_batch for n == 1 on every arm and
          * keeps the syscall mix (and CPU/packet) exactly as before. */
         ssize_t r;
-        do {
-            r = sendto(c->fd, bufs[0].data, bufs[0].len, MSG_DONTWAIT, peer, peer_len);
-        } while (r < 0 && errno == EINTR);
+        if (src && src->family) {
+            r = mqvpn_udp_send_one_from(c->fd, bufs[0].data, bufs[0].len, peer, peer_len,
+                                        src);
+        } else {
+            do {
+                r = sendto(c->fd, bufs[0].data, bufs[0].len, MSG_DONTWAIT, peer,
+                           peer_len);
+            } while (r < 0 && errno == EINTR);
+        }
         if (r >= 0) {
             c->tx.tx_sends++;
             c->tx.tx_datagrams++;
@@ -253,8 +294,8 @@ bind_send(bind_common_t *c, int *gso_disabled, int *warned, const mqvpn_datagram
     }
     mqvpn_tx_counters_t tx = {0};
     int was_gso = use_gso && !*gso_disabled;
-    ssize_t r =
-        mqvpn_udp_send_batch(c->fd, iov, n, peer, peer_len, use_gso, gso_disabled, &tx);
+    ssize_t r = mqvpn_udp_send_batch_from(c->fd, iov, n, peer, peer_len, use_gso,
+                                          gso_disabled, &tx, src);
     /* Captured before any LOG_* call: the log write path can clobber errno,
      * and the hard-error branch below is the only diagnostic that reports
      * it. Meaningful only when r == MQVPN_SEND_ERR. */
@@ -290,6 +331,7 @@ bind_send(bind_common_t *c, int *gso_disabled, int *warned, const mqvpn_datagram
 #else
     (void)gso_disabled;
     (void)warned;
+    (void)src;
     unsigned sent = 0;
     for (; sent < n; sent++) {
         ssize_t r;
@@ -321,9 +363,11 @@ typedef void (*bind_deliver_fn)(void *arg, const uint8_t *pkt, size_t len,
  * as the platform loop did. The caller owns buf so that a drain loop reserves
  * the 64 KiB once, not once per receive (with -fstack-clash-protection each
  * reservation writes to all 16 of its pages). */
+/* @local (nullable) gets the address the datagram arrived at before it is
+ * delivered, so that replies sent during the delivery can leave from it. */
 static int
 bind_recv_one(bind_common_t *c, uint8_t *buf, bind_deliver_fn deliver, void *arg,
-              unsigned *delivered)
+              unsigned *delivered, mqvpn_udp_local_t *local)
 {
     struct sockaddr_storage peer;
     socklen_t peer_len = sizeof(peer);
@@ -333,8 +377,9 @@ bind_recv_one(bind_common_t *c, uint8_t *buf, bind_deliver_fn deliver, void *arg
 #if defined(__linux__)
     uint32_t drops = c->rx_queue_last;
     // codeql[cpp/uncontrolled-allocation-size] caller buffer of BIND_POSIX_RX_BUF bytes
-    n = mqvpn_udp_recv_segmented(c->fd, buf, BIND_POSIX_RX_BUF, (struct sockaddr *)&peer,
-                                 &peer_len, &seg, &drops);
+    n = mqvpn_udp_recv_segmented_to(c->fd, buf, BIND_POSIX_RX_BUF,
+                                    (struct sockaddr *)&peer, &peer_len, &seg, &drops,
+                                    local);
     /* The kernel reports a wrapping 32-bit total; sum its forward steps. Since
      * Linux 6.18 an older total can arrive after a newer one (each NUMA node
      * reads it before taking the queue lock), so a backward step is skipped.
@@ -353,6 +398,7 @@ bind_recv_one(bind_common_t *c, uint8_t *buf, bind_deliver_fn deliver, void *arg
         return 1;
     }
 #else
+    if (local) local->family = 0;
     do {
         n = recvfrom(c->fd, buf, BIND_POSIX_RX_BUF, MSG_DONTWAIT,
                      (struct sockaddr *)&peer, &peer_len);
@@ -374,13 +420,14 @@ bind_recv_one(bind_common_t *c, uint8_t *buf, bind_deliver_fn deliver, void *arg
 }
 
 static int
-bind_drain(bind_common_t *c, bind_deliver_fn deliver, void *arg, int budget)
+bind_drain(bind_common_t *c, bind_deliver_fn deliver, void *arg, int budget,
+           mqvpn_udp_local_t *local)
 {
     uint8_t buf[BIND_POSIX_RX_BUF];
     int receives = 0;
     while (budget > 0) {
         unsigned delivered = 0;
-        int r = bind_recv_one(c, buf, deliver, arg, &delivered);
+        int r = bind_recv_one(c, buf, deliver, arg, &delivered, local);
         if (r < 0) return -1;
         if (r == 0) break;
         receives++;
@@ -410,7 +457,7 @@ path_ops_send(void *vctx, const mqvpn_datagram_t *bufs, unsigned n,
 {
     bind_path_ctx_t *ctx = (bind_path_ctx_t *)vctx;
     if (!ctx) return MQVPN_TX_FAILED;
-    return bind_send(&ctx->c, &ctx->gso_disabled, NULL, bufs, n, peer, peer_len);
+    return bind_send(&ctx->c, &ctx->gso_disabled, NULL, bufs, n, peer, peer_len, NULL);
 }
 
 static int
@@ -510,7 +557,8 @@ mqvpn_bind_posix_path_recv_one(void *vctx, mqvpn_client_t *client,
     path_deliver_arg_t a = {client, handle};
     uint8_t buf[BIND_POSIX_RX_BUF];
     unsigned delivered;
-    return bind_recv_one(&ctx->c, buf, handle >= 0 ? path_deliver : NULL, &a, &delivered);
+    return bind_recv_one(&ctx->c, buf, handle >= 0 ? path_deliver : NULL, &a, &delivered,
+                         NULL);
 }
 
 int
@@ -520,7 +568,7 @@ mqvpn_bind_posix_path_drain(void *vctx, mqvpn_client_t *client,
     bind_path_ctx_t *ctx = (bind_path_ctx_t *)vctx;
     if (!ctx || !client) return -1;
     path_deliver_arg_t a = {client, handle};
-    return bind_drain(&ctx->c, handle >= 0 ? path_deliver : NULL, &a, budget);
+    return bind_drain(&ctx->c, handle >= 0 ? path_deliver : NULL, &a, budget, NULL);
 }
 
 /* ── server transport ops ── */
@@ -614,6 +662,78 @@ scope_remove(bind_server_ctx_t *s, mqvpn_server_tx_scope_t scope)
     s->n--;
 }
 
+/* 0 with @k set for an IPv4 or IPv6 peer, else -1. */
+static int
+src_key(const struct sockaddr *peer, bind_src_key_t *k)
+{
+    memset(k, 0, sizeof(*k));
+    if (peer->sa_family == AF_INET) {
+        const struct sockaddr_in *a = (const struct sockaddr_in *)peer;
+        k->port = a->sin_port;
+        memcpy(k->addr, &a->sin_addr, 4);
+    } else if (peer->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)peer;
+        k->port = a->sin6_port;
+        memcpy(k->addr, &a->sin6_addr, 16);
+    } else {
+        return -1;
+    }
+    k->family = peer->sa_family;
+    return 0;
+}
+
+static bind_src_entry_t *
+src_set(bind_server_ctx_t *s, const bind_src_key_t *k)
+{
+    uint64_t h = 0xcbf29ce484222325ULL; /* FNV-1a */
+    const uint8_t *p = (const uint8_t *)k;
+    for (size_t i = 0; i < sizeof(*k); i++)
+        h = (h ^ p[i]) * 0x100000001b3ULL;
+    return &s->src[(h & (BIND_SRC_SETS - 1)) * BIND_SRC_WAYS];
+}
+
+/* @peer sent to @local: replies to it leave from there. Replaces the entry
+ * of the set's peer heard from longest ago. */
+static void
+src_learn(bind_server_ctx_t *s, const struct sockaddr *peer,
+          const mqvpn_udp_local_t *local)
+{
+    bind_src_key_t k;
+    if (!local->family || src_key(peer, &k) < 0) return;
+    if (!s->src) {
+        s->src = BIND_CALLOC(BIND_SRC_SETS * BIND_SRC_WAYS, sizeof(*s->src));
+        if (!s->src) {
+            s->pktinfo = 0; /* the kernel's sources, as before */
+            LOG_WRN(
+                "bind-posix: source table allocation failed, replies use routed sources");
+            return;
+        }
+    }
+    bind_src_entry_t *set = src_set(s, &k), *e = &set[0];
+    for (int i = 0; i < BIND_SRC_WAYS; i++) {
+        if (memcmp(&set[i].key, &k, sizeof(k)) == 0) {
+            e = &set[i];
+            break;
+        }
+        if (set[i].used < e->used) e = &set[i];
+    }
+    e->key = k;
+    e->local = *local;
+    e->used = ++s->src_clock;
+}
+
+/* The address @peer last sent to, NULL when not known. */
+static const mqvpn_udp_local_t *
+src_find(bind_server_ctx_t *s, const struct sockaddr *peer)
+{
+    bind_src_key_t k;
+    if (!s->pktinfo || !s->src || src_key(peer, &k) < 0) return NULL;
+    bind_src_entry_t *set = src_set(s, &k);
+    for (int i = 0; i < BIND_SRC_WAYS; i++)
+        if (memcmp(&set[i].key, &k, sizeof(k)) == 0) return &set[i].local;
+    return NULL;
+}
+
 static int
 server_ops_send(void *vctx, mqvpn_server_tx_scope_t scope, const mqvpn_datagram_t *bufs,
                 unsigned n, const struct sockaddr *peer, socklen_t peer_len)
@@ -623,7 +743,7 @@ server_ops_send(void *vctx, mqvpn_server_tx_scope_t scope, const mqvpn_datagram_
     bind_scope_entry_t *e = scope != 0 ? scope_find(s, scope) : NULL;
     int disabled = s->gso_disabled_all ? s->gso_disabled_all : (e ? e->gso_disabled : 0);
     int r = bind_send(&s->c, &disabled, scope == 0 ? &s->scope0_warned : NULL, bufs, n,
-                      peer, peer_len);
+                      peer, peer_len, src_find(s, peer));
     /* Persist a new sticky failure ONLY for a real scope; scope 0 gets the
      * per-call fallback and no entry (release_scope(0) is never called). */
     if (disabled && !e && scope != 0 && !s->gso_disabled_all)
@@ -654,6 +774,7 @@ server_ops_release(void *vctx)
     bind_server_ctx_t *s = (bind_server_ctx_t *)vctx;
     if (!s) return;
     free(s->tab);
+    free(s->src);
     free(s);
 }
 
@@ -669,6 +790,22 @@ mqvpn_bind_posix_server_new(int fd, const mqvpn_bind_posix_opts_t *opts, void **
         return MQVPN_ERR_INVALID_STATE;
     }
     bind_common_init(&s->c, fd, opts);
+#if defined(__linux__)
+    /* Bound to one address, the kernel already sends from it. */
+    struct sockaddr_storage ss;
+    socklen_t ss_len = sizeof(ss);
+    if (getsockname(fd, (struct sockaddr *)&ss, &ss_len) == 0) {
+        int wild = (ss.ss_family == AF_INET &&
+                    ((struct sockaddr_in *)&ss)->sin_addr.s_addr == htonl(INADDR_ANY)) ||
+                   (ss.ss_family == AF_INET6 &&
+                    IN6_IS_ADDR_UNSPECIFIED(&((struct sockaddr_in6 *)&ss)->sin6_addr));
+        if (wild && mqvpn_udp_pktinfo_enable(fd, ss.ss_family) == 0)
+            s->pktinfo = 1;
+        else if (wild)
+            LOG_WRN("bind-posix: no pktinfo (%s): replies use routed sources",
+                    strerror(errno));
+    }
+#endif
     *out_ctx = s;
     return MQVPN_OK;
 }
@@ -710,11 +847,20 @@ mqvpn_bind_posix_server_get_stats(const void *ctx, mqvpn_bind_posix_stats_t *out
     bind_fill_stats(ctx ? &((const bind_server_ctx_t *)ctx)->c : NULL, out);
 }
 
+typedef struct {
+    bind_server_ctx_t *s;
+    mqvpn_server_t *server;
+    mqvpn_udp_local_t local; /* where the datagram being delivered arrived */
+} server_deliver_arg_t;
+
 static void
 server_deliver(void *arg, const uint8_t *pkt, size_t len, const struct sockaddr *peer,
                socklen_t peer_len)
 {
-    mqvpn_server_on_socket_recv((mqvpn_server_t *)arg, pkt, len, peer, peer_len);
+    server_deliver_arg_t *a = (server_deliver_arg_t *)arg;
+    /* Before the delivery, whose replies may be sent at once. */
+    if (a->local.family) src_learn(a->s, peer, &a->local);
+    mqvpn_server_on_socket_recv(a->server, pkt, len, peer, peer_len);
 }
 
 int
@@ -724,7 +870,9 @@ mqvpn_bind_posix_server_recv_one(void *vctx, mqvpn_server_t *server)
     if (!s || !server) return -1;
     uint8_t buf[BIND_POSIX_RX_BUF];
     unsigned delivered;
-    return bind_recv_one(&s->c, buf, server_deliver, server, &delivered);
+    server_deliver_arg_t a = {s, server, {0}};
+    return bind_recv_one(&s->c, buf, server_deliver, &a, &delivered,
+                         s->pktinfo ? &a.local : NULL);
 }
 
 int
@@ -732,5 +880,6 @@ mqvpn_bind_posix_server_drain(void *vctx, mqvpn_server_t *server, int budget)
 {
     bind_server_ctx_t *s = (bind_server_ctx_t *)vctx;
     if (!s || !server) return -1;
-    return bind_drain(&s->c, server_deliver, server, budget);
+    server_deliver_arg_t a = {s, server, {0}};
+    return bind_drain(&s->c, server_deliver, &a, budget, s->pktinfo ? &a.local : NULL);
 }

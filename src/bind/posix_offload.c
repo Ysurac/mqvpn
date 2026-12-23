@@ -92,35 +92,90 @@ mqvpn_gro_seg_len(size_t len, size_t seg, size_t off)
     return seg;
 }
 
+int
+mqvpn_udp_pktinfo_enable(int fd, int family)
+{
+    int one = 1;
+    if (family == AF_INET6)
+        return setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof(one));
+    return setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &one, sizeof(one));
+}
+
+/* Room for a UDP_SEGMENT cmsg and a source address cmsg (in6_pktinfo is the
+ * larger of the two pktinfo structs). union: a bare char[] has alignment 1
+ * and CMSG_FIRSTHDR's cast to struct cmsghdr* is UB on it (the exact class
+ * G11's UBSan catches). */
+typedef union {
+    char buf[CMSG_SPACE(sizeof(uint16_t)) + CMSG_SPACE(sizeof(struct in6_pktinfo))];
+    struct cmsghdr align;
+} tx_ctrl_t;
+
+/* Fills @cm with the source address @src; returns the space it takes. */
+static size_t
+put_src_cmsg(struct cmsghdr *cm, const mqvpn_udp_local_t *src)
+{
+    if (src->family == AF_INET) {
+        struct in_pktinfo pi;
+        memset(&pi, 0, sizeof(pi));
+        pi.ipi_spec_dst = src->addr.v4; /* the source; ifindex 0: routed as usual */
+        cm->cmsg_level = IPPROTO_IP;
+        cm->cmsg_type = IP_PKTINFO;
+        cm->cmsg_len = CMSG_LEN(sizeof(pi));
+        memcpy(CMSG_DATA(cm), &pi, sizeof(pi));
+        return CMSG_SPACE(sizeof(pi));
+    }
+    struct in6_pktinfo pi6;
+    memset(&pi6, 0, sizeof(pi6));
+    pi6.ipi6_addr = src->addr.v6;
+    /* A link-local source only exists on its interface. */
+    if (IN6_IS_ADDR_LINKLOCAL(&src->addr.v6)) pi6.ipi6_ifindex = (unsigned)src->ifindex;
+    cm->cmsg_level = IPPROTO_IPV6;
+    cm->cmsg_type = IPV6_PKTINFO;
+    cm->cmsg_len = CMSG_LEN(sizeof(pi6));
+    memcpy(CMSG_DATA(cm), &pi6, sizeof(pi6));
+    return CMSG_SPACE(sizeof(pi6));
+}
+
+/* Sets msg's control data: UDP_SEGMENT when seg != 0, the source when @src
+ * names one; none at all otherwise, as before sources were set. */
+static void
+set_tx_ctrl(struct msghdr *msg, tx_ctrl_t *ctrl, uint16_t seg,
+            const mqvpn_udp_local_t *src)
+{
+    int has_src = src && src->family;
+    if (!seg && !has_src) return;
+    memset(ctrl->buf, 0, sizeof(ctrl->buf));
+    msg->msg_control = ctrl->buf;
+    msg->msg_controllen = sizeof(ctrl->buf);
+    struct cmsghdr *cm = CMSG_FIRSTHDR(msg);
+    size_t used = 0;
+    if (seg) {
+        cm->cmsg_level = SOL_UDP;
+        cm->cmsg_type = UDP_SEGMENT;
+        cm->cmsg_len = CMSG_LEN(sizeof(uint16_t)); /* kernel validates exactly */
+        memcpy(CMSG_DATA(cm), &seg, sizeof(seg));
+        used += CMSG_SPACE(sizeof(uint16_t));
+        cm = CMSG_NXTHDR(msg, cm);
+    }
+    if (has_src) used += put_src_cmsg(cm, src);
+    msg->msg_controllen = used;
+}
+
 /* Sends one GSO run (run == 1 or run > 1 equal-size datagrams, optionally
  * with a final short one) as a single sendmsg(). */
 static ssize_t
 send_one_run(int fd, const struct iovec *iov, size_t run, uint16_t seg,
-             const struct sockaddr *peer, socklen_t peerlen)
+             const struct sockaddr *peer, socklen_t peerlen, const mqvpn_udp_local_t *src)
 {
     struct msghdr msg;
-    /* union: a bare char[] has alignment 1 and CMSG_FIRSTHDR's cast to
-     * struct cmsghdr* is UB on it (the exact class G11's UBSan catches) */
-    union {
-        char buf[CMSG_SPACE(sizeof(uint16_t))];
-        struct cmsghdr align;
-    } ctrl;
+    tx_ctrl_t ctrl;
     memset(&msg, 0, sizeof(msg));
     msg.msg_name = (void *)peer;
     msg.msg_namelen = peerlen;
     msg.msg_iov = (struct iovec *)iov;
     msg.msg_iovlen = run;
-    if (run > 1) { /* single-datagram runs need no cmsg */
-        memset(ctrl.buf, 0, sizeof(ctrl.buf));
-        msg.msg_control = ctrl.buf;
-        msg.msg_controllen = sizeof(ctrl.buf);
-        struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
-        cm->cmsg_level = SOL_UDP;
-        cm->cmsg_type = UDP_SEGMENT;
-        cm->cmsg_len = CMSG_LEN(sizeof(uint16_t)); /* kernel validates exactly */
-        memcpy(CMSG_DATA(cm), &seg, sizeof(seg));
-        msg.msg_controllen = CMSG_SPACE(sizeof(uint16_t));
-    }
+    /* single-datagram runs need no UDP_SEGMENT cmsg */
+    set_tx_ctrl(&msg, &ctrl, run > 1 ? seg : 0, src);
     ssize_t r;
     do {
         r = OFFLOAD_SENDMSG(fd, &msg, MSG_DONTWAIT);
@@ -134,9 +189,11 @@ send_one_run(int fd, const struct iovec *iov, size_t run, uint16_t seg,
  * mqvpn_udp_send_batch() in posix_offload.h. */
 static ssize_t
 send_batch_mmsg(int fd, const struct iovec *iov, unsigned int cnt,
-                const struct sockaddr *peer, socklen_t peerlen, mqvpn_tx_counters_t *tx)
+                const struct sockaddr *peer, socklen_t peerlen, mqvpn_tx_counters_t *tx,
+                const mqvpn_udp_local_t *src)
 {
     struct mmsghdr mv[MQVPN_OFFLOAD_MAX_BATCH];
+    tx_ctrl_t ctrl; /* one source for the whole batch: the kernel only reads it */
     if (cnt > MQVPN_OFFLOAD_MAX_BATCH) cnt = MQVPN_OFFLOAD_MAX_BATCH;
     memset(mv, 0, sizeof(mv[0]) * cnt);
     for (unsigned int i = 0; i < cnt; i++) {
@@ -144,6 +201,12 @@ send_batch_mmsg(int fd, const struct iovec *iov, unsigned int cnt,
         mv[i].msg_hdr.msg_namelen = peerlen;
         mv[i].msg_hdr.msg_iov = (struct iovec *)&iov[i];
         mv[i].msg_hdr.msg_iovlen = 1;
+        if (i == 0) {
+            set_tx_ctrl(&mv[0].msg_hdr, &ctrl, 0, src);
+        } else {
+            mv[i].msg_hdr.msg_control = mv[0].msg_hdr.msg_control;
+            mv[i].msg_hdr.msg_controllen = mv[0].msg_hdr.msg_controllen;
+        }
     }
     int r;
     do {
@@ -195,10 +258,28 @@ mqvpn_udp_send_batch(int fd, const struct iovec *iov, unsigned int cnt,
                      const struct sockaddr *peer, socklen_t peerlen, int use_gso,
                      int *gso_disabled, mqvpn_tx_counters_t *tx)
 {
+    return mqvpn_udp_send_batch_from(fd, iov, cnt, peer, peerlen, use_gso, gso_disabled,
+                                     tx, NULL);
+}
+
+ssize_t
+mqvpn_udp_send_one_from(int fd, const void *buf, size_t len, const struct sockaddr *peer,
+                        socklen_t peerlen, const mqvpn_udp_local_t *src)
+{
+    struct iovec iov = {(void *)buf, len};
+    return send_one_run(fd, &iov, 1, 0, peer, peerlen, src);
+}
+
+ssize_t
+mqvpn_udp_send_batch_from(int fd, const struct iovec *iov, unsigned int cnt,
+                          const struct sockaddr *peer, socklen_t peerlen, int use_gso,
+                          int *gso_disabled, mqvpn_tx_counters_t *tx,
+                          const mqvpn_udp_local_t *src)
+{
     if (cnt == 0) return 0; /* nothing to do; avoids classifying stale errno */
 
     if (!use_gso || *gso_disabled) {
-        ssize_t r = send_batch_mmsg(fd, iov, cnt, peer, peerlen, tx);
+        ssize_t r = send_batch_mmsg(fd, iov, cnt, peer, peerlen, tx, src);
         if (r > 0) return r;
         /* The first datagram is larger than the interface allows and DF is
          * set (PMTUD): drop it, QUIC sees a lost packet. */
@@ -210,8 +291,8 @@ mqvpn_udp_send_batch(int fd, const struct iovec *iov, unsigned int cnt,
     unsigned int sent = 0;
     while (sent < cnt) {
         size_t run = mqvpn_gso_run_len(&iov[sent], cnt - sent);
-        ssize_t r =
-            send_one_run(fd, &iov[sent], run, (uint16_t)iov[sent].iov_len, peer, peerlen);
+        ssize_t r = send_one_run(fd, &iov[sent], run, (uint16_t)iov[sent].iov_len, peer,
+                                 peerlen, src);
         if (r < 0 && errno == EMSGSIZE && run == 1) {
             /* too large for the interface with DF set (PMTUD): drop it */
             sent++;
@@ -227,8 +308,9 @@ mqvpn_udp_send_batch(int fd, const struct iovec *iov, unsigned int cnt,
             size_t k;
 
             for (k = 0; k < run; k++) {
-                ssize_t r1 = send_one_run(fd, &iov[sent + k], 1,
-                                          (uint16_t)iov[sent + k].iov_len, peer, peerlen);
+                ssize_t r1 =
+                    send_one_run(fd, &iov[sent + k], 1, (uint16_t)iov[sent + k].iov_len,
+                                 peer, peerlen, src);
                 if (r1 < 0) {
                     if (errno != EMSGSIZE) break;
                     dropped = 1;
@@ -261,8 +343,8 @@ mqvpn_udp_send_batch(int fd, const struct iovec *iov, unsigned int cnt,
                  * it). Truthiness is all the gating logic ever reads. */
                 *gso_disabled = errno;
                 if (sent == 0) /* in-call retry only at 0 sent */
-                    return mqvpn_udp_send_batch(fd, iov, cnt, peer, peerlen, 0,
-                                                gso_disabled, tx);
+                    return mqvpn_udp_send_batch_from(fd, iov, cnt, peer, peerlen, 0,
+                                                     gso_disabled, tx, src);
             }
             if (sent > 0) return sent; /* contiguous prefix */
             return (errno == EAGAIN || errno == EWOULDBLOCK) ? MQVPN_SEND_EAGAIN
@@ -282,18 +364,30 @@ ssize_t
 mqvpn_udp_recv_segmented(int fd, void *buf, size_t buflen, struct sockaddr *peer,
                          socklen_t *peerlen, size_t *seg_size, uint32_t *rxq_drops)
 {
+    return mqvpn_udp_recv_segmented_to(fd, buf, buflen, peer, peerlen, seg_size,
+                                       rxq_drops, NULL);
+}
+
+ssize_t
+mqvpn_udp_recv_segmented_to(int fd, void *buf, size_t buflen, struct sockaddr *peer,
+                            socklen_t *peerlen, size_t *seg_size, uint32_t *rxq_drops,
+                            mqvpn_udp_local_t *local)
+{
     struct msghdr msg;
     struct iovec iov;
     /* union, not a bare char[]: CMSG_FIRSTHDR casts this to struct cmsghdr*,
      * which is UB on an alignment-1 array (same fix as the TX path). Room
-     * for both cmsgs the socket may carry: UDP_GRO and SO_RXQ_OVFL. */
+     * for every cmsg the socket may carry: UDP_GRO, SO_RXQ_OVFL and a
+     * pktinfo (in6_pktinfo is the larger). */
     union {
-        char buf[CMSG_SPACE(sizeof(int)) + CMSG_SPACE(sizeof(uint32_t))];
+        char buf[CMSG_SPACE(sizeof(int)) + CMSG_SPACE(sizeof(uint32_t)) +
+                 CMSG_SPACE(sizeof(struct in6_pktinfo))];
         struct cmsghdr align;
     } ctrl;
     const socklen_t peerlen_in = *peerlen;
 
     *seg_size = 0;
+    if (local) local->family = 0;
 
     ssize_t n;
     do {
@@ -328,6 +422,24 @@ mqvpn_udp_recv_segmented(int fd, void *buf, size_t buflen, struct sockaddr *peer
         if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SO_RXQ_OVFL) {
             if (rxq_drops && cm->cmsg_len == CMSG_LEN(sizeof(uint32_t)))
                 memcpy(rxq_drops, CMSG_DATA(cm), sizeof(*rxq_drops));
+            continue;
+        }
+        if (local && cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_PKTINFO &&
+            cm->cmsg_len == CMSG_LEN(sizeof(struct in_pktinfo))) {
+            struct in_pktinfo pi;
+            memcpy(&pi, CMSG_DATA(cm), sizeof(pi));
+            local->family = AF_INET;
+            local->ifindex = pi.ipi_ifindex;
+            local->addr.v4 = pi.ipi_addr; /* the header's destination */
+            continue;
+        }
+        if (local && cm->cmsg_level == IPPROTO_IPV6 && cm->cmsg_type == IPV6_PKTINFO &&
+            cm->cmsg_len == CMSG_LEN(sizeof(struct in6_pktinfo))) {
+            struct in6_pktinfo pi6;
+            memcpy(&pi6, CMSG_DATA(cm), sizeof(pi6));
+            local->family = AF_INET6;
+            local->ifindex = (int)pi6.ipi6_ifindex;
+            local->addr.v6 = pi6.ipi6_addr;
             continue;
         }
         if (cm->cmsg_level != SOL_UDP || cm->cmsg_type != UDP_GRO) continue;

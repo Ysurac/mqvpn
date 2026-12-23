@@ -10,6 +10,7 @@
 
 #if defined(__linux__)
 
+#  include <netinet/in.h>
 #  include <stddef.h>
 #  include <stdint.h>
 #  include <sys/socket.h>
@@ -115,6 +116,34 @@ ssize_t mqvpn_udp_send_batch(int fd, const struct iovec *iov, unsigned int cnt,
                              const struct sockaddr *peer, socklen_t peerlen, int use_gso,
                              int *gso_disabled, mqvpn_tx_counters_t *tx);
 
+/* A local address: the one a datagram arrived at (IP_PKTINFO / IPV6_PKTINFO
+ * on receive), and the source to send from. family 0 = none: the kernel picks
+ * the source by route, which on a multi-homed host bound to a wildcard
+ * address can differ from the address the peer sent to. */
+typedef struct {
+    sa_family_t family; /* 0, AF_INET or AF_INET6 */
+    int ifindex;        /* arrival interface; used to send only for IPv6 link-local */
+    union {
+        struct in_addr v4;
+        struct in6_addr v6;
+    } addr;
+} mqvpn_udp_local_t;
+
+/* Has @fd (of @family) report the local address of each datagram received.
+ * 0, or -1 with errno set. */
+int mqvpn_udp_pktinfo_enable(int fd, int family);
+
+/* mqvpn_udp_send_batch() from @src (NULL or family 0: the kernel's choice). */
+ssize_t mqvpn_udp_send_batch_from(int fd, const struct iovec *iov, unsigned int cnt,
+                                  const struct sockaddr *peer, socklen_t peerlen,
+                                  int use_gso, int *gso_disabled, mqvpn_tx_counters_t *tx,
+                                  const mqvpn_udp_local_t *src);
+
+/* One datagram from @src, as sendto() returns. */
+ssize_t mqvpn_udp_send_one_from(int fd, const void *buf, size_t len,
+                                const struct sockaddr *peer, socklen_t peerlen,
+                                const mqvpn_udp_local_t *src);
+
 /* ── RX ─────────────────────────────────────────────────────────────── */
 
 /* mqvpn_udp_recv_segmented(): the datagram was truncated and discarded — the
@@ -160,6 +189,14 @@ int mqvpn_udp_rxq_ovfl_enable(int fd);
 ssize_t mqvpn_udp_recv_segmented(int fd, void *buf, size_t buflen, struct sockaddr *peer,
                                  socklen_t *peerlen, size_t *seg_size,
                                  uint32_t *rxq_drops);
+
+/* mqvpn_udp_recv_segmented() that also reports, in @local (nullable), the
+ * address the datagram arrived at; family 0 when the socket gave none
+ * (mqvpn_udp_pktinfo_enable() not called). */
+ssize_t mqvpn_udp_recv_segmented_to(int fd, void *buf, size_t buflen,
+                                    struct sockaddr *peer, socklen_t *peerlen,
+                                    size_t *seg_size, uint32_t *rxq_drops,
+                                    mqvpn_udp_local_t *local);
 
 #endif /* __linux__ */
 #endif /* MQVPN_BIND_POSIX_OFFLOAD_H */
