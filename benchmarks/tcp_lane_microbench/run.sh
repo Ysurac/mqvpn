@@ -1,24 +1,15 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 mp0rta and mqvpn contributors
-# benchmarks/tcp_lane_microbench/run.sh — H2a gate: TUN(MTU 8500) →
-# classifier → lwIP termination → /dev/null sink, single bulk TCP flow.
-# Gate: >= 10 Gbit/s receiver-side (spec H2a).
+# benchmarks/tcp_lane_microbench/run.sh — TUN (MTU 8500) → classifier → lwIP
+# termination → sink, one bulk TCP flow. Gate: >= 10 Gbit/s at the receiver.
 #
-# Traffic generator: a plain python bulk sender, NOT iperf3. Verified
-# empirically (2026-07-03 dry run): the lwIP wildcard listener intercepts
-# the SYN to 10.99.0.2:5201 before any real server could see it, so
-# `iperf3 -s` never receives traffic, and `iperf3 -c` stalls forever in its
-# control-channel handshake against a pure sink (it sends its control
-# opener — 38 bytes: the 37-byte cookie plus one control byte — then blocks
-# waiting for the server's PARAM_EXCHANGE byte that a byte sink can never
-# produce). The gate metric is unchanged: sustained
-# bytes/sec through classifier + lwIP termination at MTU 8500, measured on
-# the receiver (harness) side between first and last payload byte.
+# The sender is plain python, not iperf3: lwIP's wildcard listener takes the
+# SYN, so no iperf3 server ever sees it, and `iperf3 -c` blocks forever
+# waiting for the server's PARAM_EXCHANGE byte, which a sink never sends.
 #
-# Entry modes (all end up running the same measurement core in an isolated
-# network namespace; the harness self-configures the TUN via ioctl, so no
-# iproute2 is needed inside the namespace):
+# Entry modes (all run the measurement in an isolated netns; the harness
+# configures the TUN by ioctl, so no iproute2 is needed inside it):
 #   1. root:           creates a named netns (ip netns) and re-execs inside.
 #   2. non-root:       re-execs under `unshare -r -n` (user+net namespace).
 #      Blocked on hosts with kernel.apparmor_restrict_unprivileged_userns=1
@@ -30,9 +21,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-# NOTE: the default Debug build clears the 10 Gbit/s gate with only ~5%
-# headroom on the reference box (Ryzen 9 5950X) — point HARNESS at a
-# Release build (-O3) for margin if re-running on a slower machine.
+# The Debug build clears the gate by only ~5% on a Ryzen 9 5950X; point HARNESS
+# at a Release build on slower machines.
 HARNESS="${HARNESS:-${SCRIPT_DIR}/../../build-debug/tcp_lane_microbench}"
 TUN=tunbench0
 DUR="${DUR:-10}"
@@ -69,8 +59,7 @@ ERR="$(mktemp)"
 HARNESS_PID=$!
 trap 'kill "$HARNESS_PID" 2>/dev/null || true; rm -f "$OUT" "$ERR"' EXIT
 sleep 0.5
-# Surface harness startup failures (TUNSETIFF EPERM, missing /dev/net/tun)
-# with the harness's own perror instead of an opaque sender traceback.
+# Show harness startup errors (TUNSETIFF EPERM, no /dev/net/tun) before the sender runs.
 kill -0 "$HARNESS_PID" 2>/dev/null || {
     echo "harness died:" >&2
     cat "$ERR" >&2

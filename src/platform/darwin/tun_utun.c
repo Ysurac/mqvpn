@@ -90,10 +90,7 @@ mqvpn_tun_create(mqvpn_tun_t *tun, const char *dev_name)
         return -1;
     }
 
-    /* Discover the kernel-assigned utunX name. Every downstream addr/MTU/
-     * up/route/DNS call keys off tun->name, and auto-allocation (sc_unit=0)
-     * means the name cannot be predicted in advance — it must come from
-     * the kernel. */
+    /* The name comes from the kernel: with sc_unit 0 it is auto-allocated. */
     char ifname[IFNAMSIZ] = "";
     socklen_t ifname_len = sizeof(ifname);
     if (getsockopt(fd, SYSPROTO_CONTROL, UTUN_OPT_IFNAME, ifname, &ifname_len) < 0) {
@@ -130,10 +127,7 @@ mqvpn_tun_set_addr(mqvpn_tun_t *tun, const char *addr, const char *peer_addr,
         return -1;
     }
 
-    /* utun addressing is a single ioctl on BSD: SIOCAIFADDR takes local
-     * addr + point-to-point dest + mask together (struct in_aliasreq),
-     * unlike Linux's three separate SIOCSIFADDR/SIOCSIFDSTADDR/
-     * SIOCSIFNETMASK ioctls. */
+    /* One SIOCAIFADDR sets local, peer and mask together. */
     struct in_aliasreq ifra;
     memset(&ifra, 0, sizeof(ifra));
     strncpy(ifra.ifra_name, tun->name, IFNAMSIZ - 1);
@@ -238,13 +232,8 @@ mqvpn_tun_set_addr6(mqvpn_tun_t *tun, const char *addr6_str, int prefix_len)
         return -1;
     }
 
-    /* Deliberate omission: ifra_dstaddr stays zeroed — the mqvpn_tun
-     * interface carries no IPv6 peer address (unlike the v4 twin, whose
-     * signature has peer_addr), and BSD/utun conventions for v6
-     * point-to-point destination addresses vary. Address + prefix alone
-     * is expected to suffice for the tunnel subnet; unverified on
-     * hardware — this is the most likely adjustment point during macOS
-     * bring-up. */
+    /* No IPv6 peer address (ifra_dstaddr zeroed); address + prefix is
+     * expected to suffice. Unverified on hardware. */
     struct in6_aliasreq ifra6;
     memset(&ifra6, 0, sizeof(ifra6));
     strncpy(ifra6.ifra_name, tun->name, IFNAMSIZ - 1);
@@ -277,10 +266,8 @@ mqvpn_tun_set_addr6(mqvpn_tun_t *tun, const char *addr6_str, int prefix_len)
 int
 mqvpn_tun_read(mqvpn_tun_t *tun, uint8_t *buf, size_t buf_len)
 {
-    /* utun frames are prefixed with a 4-byte network-order address-family
-     * header (htonl(AF_INET)/htonl(AF_INET6)); the mqvpn packet path expects
-     * bare IP packets. Scatter the header into a throwaway local so the
-     * payload lands directly in the caller's buffer with no extra copy. */
+    /* utun frames start with a 4-byte network-order address family; read
+     * it aside so the bare IP packet lands in `buf`. */
     uint32_t af_hdr;
     struct iovec iov[2] = {
         {.iov_base = &af_hdr, .iov_len = sizeof(af_hdr)},

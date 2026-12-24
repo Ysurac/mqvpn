@@ -155,7 +155,7 @@ probe_ipv6() {
     return 0
 }
 
-# purge deletes only the paths in this list (postrm, D7).
+# purge (postrm) deletes only the paths in this list.
 record_generated() {
     mkdir -p "$STATE_DIR"
     touch "$GENERATED_LIST"

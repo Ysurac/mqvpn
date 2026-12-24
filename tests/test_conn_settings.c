@@ -65,19 +65,19 @@ test_asymmetry_server_vs_client(void)
     c_off.enable_multipath = false;
     mqvpn_build_conn_settings(&c_off, &cli_mp_off);
 
-    /* Server side: MP always on, grant capped at 64, ping_on absent. */
+    /* Server side: MP always on, ping_on absent. */
     ASSERT_EQ(srv.enable_multipath, 1);
     ASSERT_EQ(srv.mp_ping_on, 1);
-    ASSERT_EQ(srv.max_path_id_grant_max_value, 128);
+    ASSERT_EQ(srv.max_path_id_grant_max_value, MQVPN_MAX_PATH_ID_GRANT);
     ASSERT_EQ(srv.ping_on, 0);
     ASSERT_EQ(srv.enable_stream_rate_limit, 0);
     ASSERT_EQ(srv.init_recv_window, 0);
 
-    /* Client side mp-on: MP gated, ping_on set, no grant cap. */
+    /* Client side mp-on: MP gated, ping_on set, the server's grant cap. */
     ASSERT_EQ(cli_mp_on.enable_multipath, 1);
     ASSERT_EQ(cli_mp_on.mp_ping_on, 1);
     ASSERT_EQ(cli_mp_on.ping_on, 1);
-    ASSERT_EQ(cli_mp_on.max_path_id_grant_max_value, 0);
+    ASSERT_EQ(cli_mp_on.max_path_id_grant_max_value, MQVPN_MAX_PATH_ID_GRANT);
     ASSERT_EQ(cli_mp_on.enable_stream_rate_limit, 1);
     ASSERT_EQ(cli_mp_on.init_recv_window, MQVPN_STREAM_INIT_RECV_WINDOW);
 
@@ -277,12 +277,6 @@ test_path_mtu_sizes_packets(void)
     return 0;
 }
 
-/* The server forces multipath ON unconditionally — mqvpn's client is the active
- * path creator, so the server allows MP regardless of its input flag
- * (mqvpn_build_conn_settings()). test_asymmetry_server_vs_client only feeds
- * the server enable_multipath=true; this pins the "ignore the input flag" half,
- * so a regression that made the server honour in->enable_multipath (silently
- * disabling server-side multipath when a caller passes false) fails here. */
 /* PMTUD: packets start at the base size, probing goes up to the PathMTU
  * size (or the xquic cap), both ends probe, and nothing changes without it */
 static int
@@ -374,6 +368,8 @@ test_pmtud_sizes(void)
     return 0;
 }
 
+/* The server enables multipath whatever its input flag says: the client
+ * creates the paths. test_asymmetry_server_vs_client only passes true. */
 static int
 test_server_forces_multipath_regardless_of_input(void)
 {
@@ -389,7 +385,7 @@ test_server_forces_multipath_regardless_of_input(void)
 
     ASSERT_EQ(cs.enable_multipath, 1);
     ASSERT_EQ(cs.mp_ping_on, 1);
-    ASSERT_EQ(cs.max_path_id_grant_max_value, 128);
+    ASSERT_EQ(cs.max_path_id_grant_max_value, MQVPN_MAX_PATH_ID_GRANT);
     ASSERT_EQ(cs.ping_on, 0); /* server never takes the client keep-alive role */
     return 0;
 }
@@ -545,14 +541,8 @@ test_defer_flush_tracks_batch_registration(void)
     mqvpn_build_conn_settings(&in, &cs);
     ASSERT_EQ(cs.defer_send_flush, 1);
 
-    /* Carried, not synthesised: the builder must not AND the caller's flag
-     * with any condition of its own.
-     *
-     * The input stays TRUE across these permutations deliberately. Asserting 0
-     * while flipping unrelated inputs would prove nothing — an implementation
-     * like `in->defer_send_flush && in->enable_multipath` satisfies that just
-     * as well. Only a true input that survives every permutation rules it
-     * out. */
+    /* A true input must survive every change of the other inputs, which rules
+     * out the builder ANDing it with a condition of its own. */
     in.defer_send_flush = true;
     in.enable_multipath = false;
     in.scheduler = MQVPN_SCHED_MINRTT;
@@ -569,8 +559,7 @@ test_defer_flush_tracks_batch_registration(void)
     mqvpn_build_conn_settings(&in, &cs);
     ASSERT_EQ(cs.defer_send_flush, 1);
 
-    /* Absent from a designated initializer = 0: a future call site that
-     * forgets the field gets the pre-patch behavior, never deferral. */
+    /* A call site that leaves the field out gets no deferral. */
     mqvpn_conn_settings_input_t unset = {
         .is_server = false,
         .scheduler = MQVPN_SCHED_WLB,
@@ -619,6 +608,28 @@ test_dgram_unsent_cap_both_sides(void)
             FAIL("dgram cap %u not below sndq_packets_used_max %llu",
                  cs.max_dgram_unsent_packets,
                  (unsigned long long)cs.sndq_packets_used_max);
+    }
+    return 0;
+}
+
+/* The hybrid lane raises the STREAM frame cap (and so the connection receive
+ * window) on both sides; without it the field stays 0, xquic's default. */
+static int
+test_hybrid_stream_frame_cap(void)
+{
+    for (int server = 0; server <= 1; server++) {
+        xqc_conn_settings_t cs;
+        mqvpn_conn_settings_input_t in = {
+            .is_server = server,
+            .enable_multipath = true,
+            .scheduler = MQVPN_SCHED_WLB,
+        };
+        mqvpn_build_conn_settings(&in, &cs);
+        ASSERT_EQ(cs.max_buffered_stream_frames, 0);
+
+        in.hybrid = true;
+        mqvpn_build_conn_settings(&in, &cs);
+        ASSERT_EQ(cs.max_buffered_stream_frames, MQVPN_HYBRID_STREAM_FRAMES);
     }
     return 0;
 }
@@ -720,6 +731,7 @@ main(void)
     failed += test_reinjection_mapping();
     failed += test_stream_unsent_cap_both_sides();
     failed += test_dgram_unsent_cap_both_sides();
+    failed += test_hybrid_stream_frame_cap();
     failed += test_body_buf_limit_both_sides();
     failed += test_stream_rate_limit_client_only();
     failed += test_tcp_stream_recv_rate_helper();

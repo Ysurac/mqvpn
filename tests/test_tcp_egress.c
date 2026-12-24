@@ -2,21 +2,13 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 /*
- * test_tcp_egress.c — server-side H3 request dispatch tests.
+ * test_tcp_egress.c — server-side H3 request dispatch and connect-tcp relay
+ * tests, on the real xquic engine.
  *
- * Unlike test_tcp_lane.c (fake-xquic), this needs the REAL xquic engine:
- * the thing under test is xquic-facing dispatch in cb_request_read
- * (mqvpn_server.c). mqvpn_server_t is exercised through the public
- * libmqvpn.h API (as in test_server.c's loopback harness), but the public
- * mqvpn_client API only ever sends fixed :protocol values ("connect-ip",
- * and "mqvpn-tcp" from the hybrid TCP lane) — it has no way to send an
- * arbitrary/bogus :protocol. So the "client" side here is a minimal raw H3
- * probe built directly on top of xquic, mirroring the engine/connection
- * setup mqvpn_client.c uses internally: it can open Extended CONNECT
- * requests with a caller-chosen :protocol and read back the response's
- * :status, and it can establish a genuine CONNECT-IP tunnel (200 +
- * ADDRESS_ASSIGN) and push inner-IP datagrams through it, which the
- * tunnel-survives-non-tunnel-stream-close regression test needs.
+ * The server runs through the public libmqvpn.h API. mqvpn_client sends only
+ * fixed :protocol values, so the client side is a minimal raw H3 probe on
+ * xquic: it opens Extended CONNECT requests with any :protocol, reads the
+ * :status, and can bring up a real CONNECT-IP tunnel and send datagrams on it.
  */
 
 #include "libmqvpn.h"
@@ -198,8 +190,7 @@ test_now_us(void)
     return (uint64_t)tv.tv_sec * 1000000ull + (uint64_t)tv.tv_usec;
 }
 
-/* Counts inner-IP packets the server forwarded out of the tunnel — the
- * observable the tunnel-survival regression test asserts on. */
+/* Inner-IP packets the server forwarded out of the tunnel. */
 static int g_tun_output_count = 0;
 
 static void
@@ -236,11 +227,7 @@ typedef struct {
     size_t protocol_len;
     char authority[64];
     int auto_open; /* open the probe request from handshake_finished */
-    /* :path for the probe request; NULL -> "/probe" (the historical
-     * fixed probe path, still fine for tests that only care about
-     * :protocol dispatch). Must be set BEFORE the request is opened
-     * (either before harness_start with auto_open, or before a manual
-     * probe_open_request call). */
+    /* :path for the probe request (NULL: "/probe"); set before it opens. */
     const char *path;
 
     int handshake_done;
@@ -248,11 +235,8 @@ typedef struct {
     int request_closed;
     char status[16];
 
-    /* Cached request object (relay tests below): probe_open_request_
-     * with_body sets this so probe_send_body_retry/probe_send_fin_retry
-     * and a direct xqc_h3_request_close (closing-notify idempotency test)
-     * have something to act on. NULL for the fire-and-forget dispatch
-     * probes above, which never need it. */
+    /* Request opened by probe_open_request_with_body, for the relay tests'
+     * send/fin/close calls. NULL for the fire-and-forget dispatch probes. */
     xqc_h3_request_t *req;
 
     /* CONNECT-IP tunnel state (probe_open_connect_ip) */
@@ -264,12 +248,9 @@ typedef struct {
     uint8_t body_buf[256];
     size_t body_len;
 
-    /* Raw body capture (relay tests below): when set, probe_cb_request_
-     * read's body branch accumulates bytes verbatim into a growable buffer
-     * instead of running the CONNECT-IP capsule decoder above — the
-     * connect-tcp relay tests need the exact echoed bytes, not capsule
-     * semantics. raw_recv_fin mirrors recv_body's *fin contract (verified
-     * level-triggered re-report — set once observed, never cleared). */
+    /* When set, the read callback appends body bytes verbatim to
+     * raw_recv_buf instead of decoding capsules (relay tests). raw_recv_fin
+     * latches once the fin is seen. */
     int raw_capture;
     uint8_t *raw_recv_buf;
     size_t raw_recv_len;
@@ -312,8 +293,7 @@ probe_log_write(xqc_log_level_t lvl, const void *buf, size_t size, void *user_da
     (void)buf;
     (void)size;
     (void)user_data;
-    /* Silent — this test cares about dispatch behavior, not xquic's own log
-     * noise. */
+    /* Silent. */
 }
 
 typedef struct harness harness_t;
@@ -324,9 +304,6 @@ probe_set_event_timer(xqc_usec_t wake_after, void *user_data)
 {
     /* Engine user_data is the harness (NULL for a bare engine). */
     if (user_data) harness_note_probe_wake((harness_t *)user_data, wake_after);
-    /* The driving loop below polls unconditionally rather than waiting for
-     * xquic's requested wake time (mirrors test_server.c's bounded
-     * poll-loop idiom). */
 }
 
 static ssize_t
@@ -420,22 +397,14 @@ probe_open_request(probe_conn_t *p)
         headers.count = 6;
     }
 
-    /* fin=1: headers-only probe request, no body needed for any of the
-     * dispatch branches under test. */
+    /* fin=1: the dispatch tests need no body. */
     ssize_t ret = xqc_h3_request_send_headers(req, &headers, 1);
     if (ret < 0) return -1;
     return 0;
 }
 
-/* Same header set as probe_open_request, but fin=0 (a body follows) and
- * caches the request object on the probe (p->req) for the relay tests
- * below — those need to drive send_body/send_fin/close on the SAME
- * request object across multiple harness_pump slices, not just fire
- * headers and forget it. Kept as a separate function rather than adding a
- * fin parameter to probe_open_request: every existing caller of that one
- * wants the fixed fin=1 dispatch-probe shape, and this one is only ever
- * used by the mqvpn-tcp relay tests (which always want fin=0 + the cached
- * pointer). */
+/* As probe_open_request, but fin=0 (a body follows) and the request is kept
+ * in p->req for later send/fin/close calls. */
 static int
 probe_open_request_with_body(probe_conn_t *p)
 {
@@ -641,9 +610,7 @@ probe_cb_request_read(xqc_h3_request_t *h3_request, xqc_request_notify_flag_t fl
 
     if (flag & XQC_REQ_NOTIFY_READ_BODY) {
         if (p->raw_capture) {
-            /* Relay tests: capture the echoed bytes verbatim,
-             * growing the buffer as needed — no capsule framing on a
-             * connect-tcp stream, this IS the relayed payload. */
+            /* connect-tcp body: raw payload, no capsules. */
             unsigned char buf[4096];
             unsigned char fin = 0;
             ssize_t n;
@@ -667,9 +634,8 @@ probe_cb_request_read(xqc_h3_request_t *h3_request, xqc_request_notify_flag_t fl
             if (n == 0 && fin) p->raw_recv_fin = 1;
             return 0;
         }
-        /* Accumulate and decode capsules — the CONNECT-IP response body
-         * carries ADDRESS_ASSIGN (and ROUTE_ADVERTISEMENT), which the
-         * tunnel-survival test needs for the inner packet's src IP. */
+        /* CONNECT-IP body: decode ADDRESS_ASSIGN for the inner packets'
+         * source address. */
         unsigned char buf[256];
         unsigned char fin = 0;
         ssize_t n;
@@ -811,14 +777,9 @@ probe_create_engine(void *engine_user_data)
 
 /* ── Loopback harness: mqvpn server (public API) + raw H3 probe ── */
 
-/* Minimal fd-interest reactor for mqvpn_server_callbacks_t.egress_fd_register
- * — a real platform embedder runs an actual event loop (epoll/kqueue/IOCP);
- * this harness just tracks the handful of egress fds a test's connect-tcp
- * flows open and polls them from harness_pump. Without this, tcp_egress.c's
- * EINPROGRESS connects register interest but nothing ever calls
- * mqvpn_server_on_egress_fd_ready, so they stall forever (exactly the
- * documented rough edge for an operator who never wires the callback —
- * except here it's the TEST that must wire it, not the code under test). */
+/* Minimal reactor for egress_fd_register: harness_pump polls the registered
+ * egress fds and calls mqvpn_server_on_egress_fd_ready, without which
+ * tcp_egress.c's non-blocking connects never complete. */
 #define HARNESS_MAX_EGRESS_FDS 8
 
 typedef struct {
@@ -871,12 +832,8 @@ harness_note_probe_wake(harness_t *h, uint64_t wake_after)
     h->probe_last_wake_us = wake_after;
 }
 
-/* mqvpn_server_callbacks_t.egress_fd_register implementation: records/
- * updates one slot in h->egress_fds, keyed by fd. Passed mqvpn_server_new's
- * user_ctx (the harness itself) as `user_ctx`. Mirrors the real contract
- * (libmqvpn.h / platform_linux.c): register only ever (re)arms interest —
- * dropping it is the SEPARATE egress_fd_unregister callback below, not a
- * want_read=want_write=0 call here. */
+/* egress_fd_register: (re)arms interest for fd; removal is only through
+ * egress_fd_unregister, as in libmqvpn.h. */
 static void
 harness_egress_fd_register(int fd, int want_read, int want_write, void *fd_ctx,
                            void *user_ctx)
@@ -901,22 +858,15 @@ harness_egress_fd_register(int fd, int want_read, int want_write, void *fd_ctx,
             return;
         }
     }
-    /* Slot table full: this harness only ever runs one or two flows per
-     * test, so silently dropping here would only mask a real test bug —
-     * fail loudly instead of stalling mysteriously later. */
+    /* Table full: a test bug, so fail instead of stalling later. */
     printf("FAIL\n    harness_egress_fd_register: HARNESS_MAX_EGRESS_FDS exceeded\n");
     exit(1);
 }
 
-/* mqvpn_server_callbacks_t.egress_fd_unregister implementation: clears the
- * slot for fd, if any. No-op for an fd the harness never registered
- * (mirrors platform_linux.c's find_egress_slot-returns-NULL no-op) — every
- * flow-destroy path calls this, including ones that never registered a fd
- * at all (synchronous connect() failures). Critical for correctness, not
- * just bookkeeping: once tcp_egress.c close()s the real fd, the fd number
- * can be reused by an unrelated socket; if the harness kept polling a stale
- * slot it would eventually call mqvpn_server_on_egress_fd_ready with a
- * dangling fd_ctx pointing at an already-freed flow. */
+/* egress_fd_unregister: clears fd's slot; a no-op for an fd never
+ * registered (synchronous connect() failures call it too). A stale slot
+ * would hand a freed flow's fd_ctx to mqvpn_server_on_egress_fd_ready once
+ * the fd number is reused. */
 static void
 harness_egress_fd_unregister(int fd, void *user_ctx)
 {
@@ -1000,11 +950,9 @@ check_asked(int i, const char *literal)
     ASSERT_EQ(memcmp(g_fake_local.asked[i].addr, want, v6 ? 16 : 4), 0);
 }
 
-/* Everything up to (and including) the QUIC connect. Returns 0 on success;
- * on failure everything partially created is torn down. `cfg_hook`
- * (nullable) runs on the server config after the fixed harness defaults and
- * before mqvpn_server_new — the seam tests use to exercise config-dependent
- * server behavior (e.g. the egress ACL) through the PUBLIC setter API. */
+/* Everything up to and including the QUIC connect; 0 on success, and on
+ * failure everything is torn down. `cfg_hook` (nullable) edits the server
+ * config through the public setters before mqvpn_server_new. */
 typedef struct {
     uint64_t recv_rate_bytes_per_sec; /* probe conn-level receive rate, 0: none */
     uint32_t s2c_delay_us;            /* initial server->probe delay */
@@ -1055,12 +1003,8 @@ harness_start_opts(harness_t *h, const char *protocol, size_t protocol_len, int 
         mqvpn_config_set_subnet(svr_cfg, "10.0.0.0/24");
         mqvpn_config_set_tls_cert(svr_cfg, TEST_CERT_FILE, TEST_KEY_FILE);
         mqvpn_config_set_log_level(svr_cfg, MQVPN_LOG_ERROR);
-        /* [Hybrid] Enabled defaults to false (docs/control-api.md) — this
-         * whole file's dispatch tests exercise the connect-tcp path, which
-         * (I2 fix) now ALSO gates on this runtime flag, not just the compile
-         * flag. Default it on here so every existing test keeps exercising
-         * real dispatch; run_hybrid_disabled_gets_501 below overrides it
-         * back off via cfg_hook to cover the gate itself. */
+        /* connect-tcp dispatch needs [Hybrid] Enabled (default off);
+         * hybrid_disabled_gets_501 turns it back off via cfg_hook. */
         mqvpn_config_set_hybrid_enabled(svr_cfg, 1);
         if (cfg_hook) cfg_hook(svr_cfg);
 
@@ -1124,10 +1068,8 @@ harness_start_opts(harness_t *h, const char *protocol, size_t protocol_len, int 
         memset(&ssl_cfg, 0, sizeof(ssl_cfg));
         ssl_cfg.cert_verify_flag = XQC_TLS_CERT_FLAG_ALLOW_SELF_SIGNED;
 
-        /* xqc_h3_connect may return a cid pointer that is not 8-byte aligned
-         * for xqc_cid_t (it points into xquic-internal storage); we only copy
-         * its bytes, so hold it as void* to avoid a -fsanitize=alignment
-         * report on a pointer we never dereference as an xqc_cid_t. */
+        /* The returned cid may be misaligned for xqc_cid_t; hold it as void*
+         * and only memcpy it (avoids a -fsanitize=alignment report). */
         const void *cid = xqc_h3_connect(h->probe.engine, &cs, NULL, 0, "127.0.0.1", 0,
                                          &ssl_cfg, (struct sockaddr *)&h->svr_addr,
                                          sizeof(h->svr_addr), &h->probe);
@@ -1220,12 +1162,8 @@ harness_pump(harness_t *h, const int *done, int budget_ms)
          * nothing is ready yet. */
         for (int i = 0; i < HARNESS_MAX_EGRESS_FDS && !h->freeze_egress; i++) {
             if (!h->egress_fds[i].active) continue;
-            /* No-interest registration (want_read=0, want_write=0): the
-             * server parked the fd (e.g. ACTIVE flow awaiting the relay
-             * stage). libevent would never fire an event with neither
-             * EV_READ nor EV_WRITE — skip entirely, or poll()'s
-             * always-reported POLLHUP/POLLERR would dispatch events the
-             * real platform never delivers. */
+            /* No interest: a real event loop delivers nothing, but poll()
+             * would still report POLLHUP/POLLERR. */
             if (!h->egress_fds[i].want_read && !h->egress_fds[i].want_write) continue;
             struct pollfd epfd = {.fd = h->egress_fds[i].fd, .events = 0};
             if (h->egress_fds[i].want_read) epfd.events |= POLLIN;
@@ -1266,17 +1204,10 @@ harness_pump(harness_t *h, const int *done, int budget_ms)
     }
 }
 
-/* Send `len` bytes of H3 body from `data`, retrying across -XQC_EAGAIN by
- * pumping the harness between attempts (mirrors the client tcp_lane's own
- * partial-accept-then-retry discipline — the probe's send window is
- * finite, and the downlink-backpressure test deliberately never drains its
- * sink, which propagates all the way back to blocking the probe's own H3
- * sends via ordinary QUIC stream flow control). `iter_budget` bounds the
- * number of 20ms pump slices attempted (not wall-clock time — the harness's
- * own poll already has generous per-iteration timeouts) as a livelock
- * backstop; a real bug shows up as a failed byte-count assertion long
- * before this fires. Returns 0 once every byte was accepted by xquic, -1 on
- * a fatal send error or exhausted budget. */
+/* Sends `len` body bytes, pumping the harness across -XQC_EAGAIN (flow
+ * control blocks the probe when the sink is not drained). `iter_budget`
+ * bounds the 20 ms pump slices. 0 once xquic accepted every byte, -1 on a
+ * fatal error or exhausted budget. */
 static int
 probe_send_body_retry(harness_t *h, probe_conn_t *p, const uint8_t *data, size_t len,
                       int iter_budget)
@@ -1297,10 +1228,9 @@ probe_send_body_retry(harness_t *h, probe_conn_t *p, const uint8_t *data, size_t
     return -1;
 }
 
-/* Bare H3 fin (send_body(NULL, 0, 1)), same EAGAIN-retry shape as above.
- * Mirrors the server's own svr_tcp_egress_try_uplink_fin retry discipline
- * from the OTHER direction — xquic does not buffer a fin-only send across
- * -XQC_EAGAIN on either side of the connection. */
+/* Bare H3 fin with the same retry: xquic does not buffer a fin-only send
+ * across -XQC_EAGAIN (the server retries it too, in
+ * svr_tcp_egress_try_uplink_fin). */
 static int
 probe_send_fin_retry(harness_t *h, probe_conn_t *p, int iter_budget)
 {
@@ -1373,25 +1303,17 @@ harness_stop(harness_t *h)
     close(h->cli_fd);
 }
 
-/* ── Minimal in-test TCP echo/sink server (relay tests below) ──
+/* ── Minimal in-test TCP echo/sink server (relay tests) ──
  *
- * The relay paths under test run REAL syscalls against a REAL egress
- * socket (send()/recv()/shutdown() in tcp_egress.c) — proving them needs a
- * real TCP peer, not a fake-xquic double (test_tcp_lane.c's approach
- * doesn't apply: the thing under test IS the socket boundary itself). This
- * is a tiny, single-connection, manually-pumped TCP server driven from the
- * SAME test-loop tick as harness_pump — no threads, so it composes with
- * the existing poll-based harness without adding concurrency to reason
- * about. */
+ * The relay runs real socket calls, so it needs a real TCP peer. One
+ * connection, non-blocking, pumped from the test loop (no threads). */
 typedef struct {
     int listen_fd;
     int conn_fd; /* -1 until accepted */
     int port;
-    int echo;                   /* 1: echo every byte read straight back (tests 1-3);
-                                 * 0: sink mode — accept only, never read (test 4 drains
-                                 * the accepted fd directly from the test body instead). */
-    int close_after_first_echo; /* test 2 (EOF -> H3 FIN): close() right
-                                 * after echoing back whatever was read. */
+    int echo;                   /* 1: echo every byte back; 0: accept only, the
+                                 * test reads conn_fd itself. */
+    int close_after_first_echo; /* close() right after the first echo. */
     int eof_seen;               /* recv()==0 observed on conn_fd (echo mode only). */
     uint64_t echoed_bytes;
 } tcp_sink_t;
@@ -1423,11 +1345,8 @@ tcp_sink_open(tcp_sink_t *s, int echo)
     return 0;
 }
 
-/* One non-blocking tick: accept if not yet accepted, then (echo mode only)
- * drain+echo whatever's currently available and note EOF. Sink mode
- * (echo=0) only ever accepts here — test 4 reads the accepted fd directly
- * from the test body once it's ready to start draining, which is the
- * entire point of that test. Call once per harness_pump slice. */
+/* One non-blocking tick: accept, then in echo mode echo what is available
+ * and note EOF. Call once per harness_pump slice. */
 static void
 tcp_sink_pump(tcp_sink_t *s)
 {
@@ -1454,15 +1373,12 @@ tcp_sink_pump(tcp_sink_t *s)
         if (n < 0) break; /* EAGAIN (or a real error) — nothing more now */
         ssize_t off = 0;
         while (off < n) {
-            /* MSG_NOSIGNAL: don't let a peer that already closed take the
-             * whole test process down with SIGPIPE (same suppression the
-             * code under test applies to its own sends). */
+            /* MSG_NOSIGNAL: no SIGPIPE from a peer that already closed. */
             ssize_t sent = send(s->conn_fd, buf + off, (size_t)(n - off),
                                 MSG_DONTWAIT | MSG_NOSIGNAL);
             if (sent <= 0)
-                break; /* best-effort; the small test payloads
-                        * used here never hit real backpressure
-                        * echoing back over loopback. */
+                break; /* best-effort: the small payloads here never
+                        * hit backpressure over loopback. */
             off += sent;
         }
         s->echoed_bytes += (uint64_t)n;
@@ -1510,10 +1426,7 @@ harness_held_bytes(harness_t *h, tcp_sink_t *sink, size_t sink_sent)
     return held > 0 ? (size_t)held : 0;
 }
 
-/* harness_pump, plus a tcp_sink_pump tick before each slice — the shape
- * every relay test drives its I/O with. `done` follows harness_pump's own
- * contract (a probe-side flag such as response_done); pass a throwaway int
- * for tests that only care about the sink-side observable. */
+/* harness_pump with a tcp_sink_pump tick before each 20 ms slice. */
 static void
 harness_pump_with_sink(harness_t *h, tcp_sink_t *sink, const int *done, int budget_ms)
 {
@@ -1545,14 +1458,9 @@ run_dispatch_probe(const char *protocol, size_t protocol_len, char *out_status,
     return ok ? 0 : -1;
 }
 
-/* Same as run_dispatch_probe but with a caller-chosen :path — needed for
- * the connect-tcp ACL wiring test below, which must send a syntactically
- * valid connect-tcp template (run_dispatch_probe's probes all use the
- * fixed "/probe" path, which never gets past svr_tcp_egress_parse_path).
- * auto_open is NOT used here: the path must be set on the probe before its
- * request is opened, and auto_open would fire from handshake_finished
- * before this function gets a chance to set it. `cfg_hook` (nullable)
- * customizes the server config — see harness_start. */
+/* run_dispatch_probe with a chosen :path (the default "/probe" never parses
+ * as connect-tcp). Opens the request after the handshake, so the path is set
+ * first. `cfg_hook`: see harness_start_opts. */
 static int
 run_dispatch_probe_with_path(const char *protocol, size_t protocol_len, const char *path,
                              void (*cfg_hook)(mqvpn_config_t *), char *out_status,
@@ -1590,10 +1498,7 @@ TEST(unrecognized_protocol_gets_501)
 
 TEST(mqvpn_tcp_bad_path_gets_400)
 {
-    /* Proves the dispatch branch is reached and real request-path parsing
-     * runs: the probe's fixed "/probe" :path doesn't match the connect-tcp
-     * template, so (with no PSK configured, i.e. auth open) the request is
-     * rejected for a malformed path — not the old unconditional 403 stub. */
+    /* "/probe" does not match the connect-tcp template: 400 (auth open). */
     char status[16] = {0};
     int rc = run_dispatch_probe("mqvpn-tcp", 9, status, sizeof(status));
     ASSERT_EQ(rc, 0);
@@ -1602,11 +1507,8 @@ TEST(mqvpn_tcp_bad_path_gets_400)
 
 TEST(mqvpn_tcp_acl_denied_gets_403)
 {
-    /* Proves the egress ACL is wired into the LIVE request path, not just
-     * unit-tested in isolation: a syntactically valid connect-tcp request
-     * targeting an RFC1918 address must be denied even though this
-     * harness's server has no PSK configured (the ACL is unconditional;
-     * only the identity check is optional). */
+    /* The egress ACL is on the live request path: an RFC1918 target is
+     * denied even with auth open. */
     char status[16] = {0};
     int rc = run_dispatch_probe_with_path("mqvpn-tcp", 9,
                                           "/.well-known/mqvpn/tcp/10.0.0.5/80/", NULL,
@@ -1617,13 +1519,8 @@ TEST(mqvpn_tcp_acl_denied_gets_403)
 
 TEST(mqvpn_tcp_v6_loopback_denied_gets_403)
 {
-    /* Task 6.2 wiring proof, live: a syntactically valid connect-tcp
-     * request with a BARE v6 literal target must be recognized (not
-     * rejected as an oversized/unparseable host — the old 16-byte
-     * target_host buffer made this a 400) and denied via
-     * svr_tcp_egress_acl_allowed's ':'-based family detection +
-     * DEFAULT_DENY_V6. No real network I/O: the ACL denies before
-     * start_connect ever runs, exactly like the v4 RFC1918 test above. */
+    /* A bare v6 literal target parses (not 400) and ::1 is denied by the
+     * default v6 deny list, before any connect. */
     char status[16] = {0};
     int rc = run_dispatch_probe_with_path(
         "mqvpn-tcp", 9, "/.well-known/mqvpn/tcp/::1/80/", NULL, status, sizeof(status));
@@ -1644,12 +1541,8 @@ harness_cfg_subnet6(mqvpn_config_t *cfg)
 
 TEST(mqvpn_tcp_v6_tunnel_subnet_denied_gets_403)
 {
-    /* has_v6-gated tunnel-deny wiring, live: with Subnet6 configured, a v6
-     * egress target INSIDE that tunnel subnet must be denied — proving
-     * svr_get_egress_policy's has_v6 branch (not just acl_decide's tunnel
-     * parameter in isolation) is wired into the real request path, mirroring
-     * how mqvpn_tcp_acl_denied_gets_403 proves the v4 tunnel/ACL wiring. No
-     * real connect() happens: the ACL denies before start_connect runs. */
+    /* With Subnet6 set, a v6 target inside the tunnel subnet is denied
+     * (svr_get_egress_policy's has_v6 branch), before any connect. */
     char status[16] = {0};
     int rc = run_dispatch_probe_with_path("mqvpn-tcp", 9,
                                           "/.well-known/mqvpn/tcp/2001:db8:abcd::5/80/",
@@ -1682,11 +1575,9 @@ harness_cfg_log_info(mqvpn_config_t *cfg)
 
 TEST(mqvpn_tcp_acl_refusal_is_logged)
 {
-    /* An operator must be able to find a refusal: one INFO line per refused
-     * target (the default level shows INFO), the target printed from the
-     * parsed address: the upper-case, dotted-tail spelling below comes out
-     * canonical. A target that is not an IP literal is refused too, and its
-     * text never reaches the log. */
+    /* One INFO line per refused target, printed from the parsed address (so
+     * the upper-case dotted-tail spelling comes out canonical). A non-IP
+     * target is refused and its text is not logged. */
     const char *paths[] = {"/.well-known/mqvpn/tcp/10.0.0.5/80/",
                            "/.well-known/mqvpn/tcp/64:FF9B::10.0.5.5/443/",
                            "/.well-known/mqvpn/tcp/not-an-ip/80/"};
@@ -1739,10 +1630,7 @@ TEST(mqvpn_tcp_acl_refusal_names_the_user)
               1);
 }
 
-/* Config hook for hybrid_disabled_gets_501 below: overrides harness_start's
- * default (Enabled=1, see its comment) back to false, matching the real
- * documented default (docs/control-api.md: "[Hybrid] Enabled" is a
- * client+server kill switch, default false). */
+/* Turns [Hybrid] Enabled back off (its real default). */
 static void
 harness_cfg_hybrid_disabled(mqvpn_config_t *cfg)
 {
@@ -1751,13 +1639,9 @@ harness_cfg_hybrid_disabled(mqvpn_config_t *cfg)
 
 TEST(hybrid_disabled_gets_501)
 {
-    /* I2 regression: a hybrid-compiled server with runtime Enabled=false
-     * must treat :protocol=="mqvpn-tcp" exactly like an unrecognized
-     * protocol (501), not serve egress. Uses a syntactically VALID
-     * connect-tcp path (same template mqvpn_tcp_acl_denied_gets_403 above
-     * uses) specifically to prove the gate fires before path parsing / ACL
-     * / connect ever run — a bad-path or ACL-denied response would not
-     * distinguish "gated off" from "gated on but rejected downstream". */
+    /* With [Hybrid] Enabled=false, mqvpn-tcp gets 501 like an unknown
+     * protocol. The path is valid, so a 400/403 would mean the gate ran
+     * after parsing or the ACL. */
     char status[16] = {0};
     int rc = run_dispatch_probe_with_path(
         "mqvpn-tcp", 9, "/.well-known/mqvpn/tcp/10.0.0.5/80/",
@@ -1766,11 +1650,8 @@ TEST(hybrid_disabled_gets_501)
     ASSERT_STREQ(status, "501");
 }
 
-/* Config hook for the allow-hole tests below: the PUBLIC egress-ACL setter,
- * exactly as a platform embedding libmqvpn would call it. 127.0.0.1/32
- * (not 10.0.0.0/8): these tests now drive a REAL egress connect() against a
- * loopback listener the test process itself opens, so the hole needs to
- * punch through the built-in loopback default-deny, not RFC1918. */
+/* Allows 127.0.0.1/32 through the default deny, so tests can connect to a
+ * loopback listener they open. */
 static void
 harness_cfg_allow_127(mqvpn_config_t *cfg)
 {
@@ -1781,9 +1662,7 @@ harness_cfg_allow_127(mqvpn_config_t *cfg)
     }
 }
 
-/* Same allow-hole, plus a short (1s) connect timeout — used by the
- * connect-timeout test so the deadline sweep fires quickly instead of
- * waiting out the 10s config default. */
+/* Allow hole plus a 1 s connect timeout (default 10 s). */
 static void
 harness_cfg_allow_127_short_timeout(mqvpn_config_t *cfg)
 {
@@ -1795,8 +1674,7 @@ harness_cfg_allow_127_short_timeout(mqvpn_config_t *cfg)
     }
 }
 
-/* Allow-hole + a global egress fd cap of 1 (limits work, Step 1) — used by
- * the global-cap 503 test below. */
+/* Allow hole plus a global egress flow cap of 1. */
 static void
 harness_cfg_allow_127_global_cap1(mqvpn_config_t *cfg)
 {
@@ -1808,10 +1686,7 @@ harness_cfg_allow_127_global_cap1(mqvpn_config_t *cfg)
     }
 }
 
-/* Allow-hole + a 1s ACTIVE idle timeout (limits work, Step 2) — shared
- * tcp_idle_timeout_sec field with the client's tcp_lane, set via the same
- * public setter tcp_lane's own tests use; tcp_max_flows kept at its
- * ordinary default (256) since these tests aren't exercising that cap. */
+/* Allow hole plus a 1 s idle timeout; tcp_max_flows stays at 256. */
 static void
 harness_cfg_allow_127_idle_timeout_1(mqvpn_config_t *cfg)
 {
@@ -1822,32 +1697,23 @@ harness_cfg_allow_127_idle_timeout_1(mqvpn_config_t *cfg)
     }
 }
 
-/* Injects an INVALID hybrid scalar the way the INI/JSON bridge does —
- * mqvpn_config_apply_hybrid (mqvpn_internal.h) copies raw with no range
- * checks, exactly like platform_linux.c's file-config bridge; the PUBLIC
- * setters would reject the 0 — then punches the usual loopback allow hole
- * alongside it. Used by the sanitize-at-consumer test below: server_new
- * must warn-reset ONLY the bad field, leaving the hole (ACL) intact. */
+/* Injects an invalid hybrid value through mqvpn_config_apply_hybrid, which
+ * copies without range checks as the file-config bridge does (the public
+ * setters reject 0), plus the usual allow hole. */
 static void
 harness_cfg_invalid_hybrid_global_cap0(mqvpn_config_t *cfg)
 {
     mqvpn_hybrid_config_t bad;
     mqvpn_hybrid_config_default(&bad);
-    bad.enabled = 1;              /* mqvpn_config_apply_hybrid replaces the WHOLE block,
-                                   * including Enabled — without this, this test's own
-                                   * harness_start default (Enabled=1) is wiped out by
-                                   * mqvpn_hybrid_config_default's false, and I2's runtime
-                                   * gate would 501 the probe before it ever reaches the
-                                   * sanitize-then-ACL behavior this test targets. */
+    bad.enabled = 1;              /* apply_hybrid replaces the whole block,
+                                   * Enabled included */
     bad.tcp_max_global_flows = 0; /* invalid: would freeze the fd budget at 0 */
     mqvpn_config_apply_hybrid(cfg, &bad);
     harness_cfg_allow_127(cfg);
 }
 
-/* Opens a real loopback listener on an ephemeral port and returns it
- * (still LISTENing, nothing accepted) plus the port in host byte order.
- * Shared by the real-connect-success test and the second-probe-after-
- * timeout regression below. */
+/* Opens a loopback listener on an ephemeral port (nothing accepted);
+ * *out_port in host order. */
 static int
 open_loopback_listener(int *out_port)
 {
@@ -1873,16 +1739,8 @@ open_loopback_listener(int *out_port)
 
 TEST(mqvpn_tcp_acl_allow_hole_reaches_real_connect)
 {
-    /* Proves CONFIGURED allow lists reach the live request path (public
-     * setter -> config.hybrid -> svr_get_egress_policy -> decision) all the
-     * way through to a real, successful egress connect(): with
-     * egress_allow=127.0.0.1/32 punched through the loopback default-deny,
-     * a connect-tcp request targeting a real local listener gets a genuine
-     * 200 (replacing the old start_connect stub's unconditional 503), AND
-     * the stream stays open (fin=0 — the relay-ready contract the next
-     * task's relay depends on): no request-close lands within a post-200
-     * pump window. Contrast the 501/4xx paths, where fin=1 makes
-     * request_closed fire promptly (see the tunnel-survival test). */
+    /* A configured allow list reaches the live path: a connect to a local
+     * listener gets 200 and the stream stays open (fin=0) for the relay. */
     int target_port = 0;
     int listen_fd = open_loopback_listener(&target_port);
     ASSERT_EQ(listen_fd >= 0, 1);
@@ -1898,10 +1756,7 @@ TEST(mqvpn_tcp_acl_allow_hole_reaches_real_connect)
     harness_pump(&h, &h.probe.handshake_done, 10000);
     ASSERT_EQ(h.probe.handshake_done, 1);
 
-    /* Zero egress flows: get_interest works and imposes no egress clamp
-     * (whatever xquic's timer says stands — only sanity-assertable here
-     * since xquic's own value isn't pinned). Contrast the <= 1000 assert
-     * below once a flow is live. */
+    /* No egress flow: no egress clamp on the timer (only a sanity check). */
     {
         mqvpn_interest_t it = {0};
         ASSERT_EQ(mqvpn_server_get_interest(h.svr, &it), MQVPN_OK);
@@ -1914,19 +1769,15 @@ TEST(mqvpn_tcp_acl_allow_hole_reaches_real_connect)
     ASSERT_EQ(h.probe.response_done, 1);
     ASSERT_STREQ(h.probe.status, "200");
 
-    /* One live egress flow: the interest timer must be clamped to <= 1s so
-     * a quiet platform still ticks often enough for the connect-timeout /
-     * idle-eviction sweeps (svr_tcp_egress_tick) to fire near their
-     * deadlines — xquic's own timer knows nothing about them. */
+    /* A live egress flow clamps the timer to <= 1 s so svr_tcp_egress_tick's
+     * timeout and idle sweeps run near their deadlines. */
     {
         mqvpn_interest_t it = {0};
         ASSERT_EQ(mqvpn_server_get_interest(h.svr, &it), MQVPN_OK);
         ASSERT_EQ(it.next_timer_ms >= 1 && it.next_timer_ms <= 1000, 1);
     }
 
-    /* fin=0 assertion: keep pumping past the 200 — the request must NOT
-     * close. (400ms window; a server-sent fin would close the client-side
-     * request well within it, as the 501 test's request_closed wait shows.) */
+    /* The request must not close within 400 ms after the 200. */
     harness_pump(&h, &h.probe.request_closed, 400);
     ASSERT_EQ(h.probe.request_closed, 0);
 
@@ -2071,14 +1922,9 @@ TEST(mqvpn_tcp_allowed_flow_logs_no_refusal)
 
 TEST(mqvpn_tcp_connect_timeout_gets_504)
 {
-    /* Deterministic, netns-free "blackhole": a listening socket with a
-     * small backlog whose accept queue is filled by non-blocking filler
-     * connects that are never accept()ed. A subsequent connect() to the
-     * same listener then never resolves (empirically verified 5/5 runs
-     * with an 800ms poll window standalone before wiring this in) — the
-     * server's own connect_deadline_us sweep (svr_tcp_egress_tick), not any
-     * OS-level SYN-retry timeout, is what must fire here. TcpConnectTimeoutSec
-     * is set to 1 via cfg_hook so the test doesn't wait out the 10s default. */
+    /* Blackhole without netns: fill a backlog-1 listener's accept queue
+     * with never-accepted connects, so the next connect() never completes.
+     * The server's connect_deadline_us sweep must answer 504 (timeout 1 s). */
     int target_port = 0;
     int listen_fd = open_loopback_listener(&target_port);
     ASSERT_EQ(listen_fd >= 0, 1);
@@ -2116,11 +1962,8 @@ TEST(mqvpn_tcp_connect_timeout_gets_504)
     ASSERT_EQ(h.probe.response_done, 1);
     ASSERT_STREQ(h.probe.status, "504");
 
-    /* Regression: after the timed-out flow is torn down, its counters
-     * (per-connection tcp_flow_count, global tcp_egress_global_fd_count)
-     * must not be stuck elevated (or underflowed) — a second connect-tcp
-     * request on the SAME h3 connection, this time to a real listener,
-     * must still succeed. */
+    /* The timed-out flow released its counters: a second request on the
+     * same connection to a real listener succeeds. */
     int ok_port = 0;
     int ok_listen_fd = open_loopback_listener(&ok_port);
     ASSERT_EQ(ok_listen_fd >= 0, 1);
@@ -2143,18 +1986,10 @@ TEST(mqvpn_tcp_connect_timeout_gets_504)
 #undef N_FILLERS
 }
 
-/* Global fd cap (limits work, Step 1): with tcp_max_global_flows=1, a first
- * connect-tcp flow is admitted and stays open; a SECOND, CONCURRENT flow on
- * the SAME H3 connection is rejected with 503 before it even attempts a
- * connect() (the admission check in svr_tcp_egress_start_connect runs before
- * socket()). Proves the cap is server-wide, not merely per-H3-connection:
- * distinct from tcp_max_flows (default 256), which wouldn't reject a second
- * request on the same connection at all. Uses a second, independently
- * request-scoped probe_conn_t as request-level user_data for the SAME
- * xquic connection/cid (probe_open_request_with_body only touches
- * request-scoped fields, so this is safe) rather than a second full client
- * connection — simpler, and the global counter tcp_egress.c decrements/
- * increments doesn't care which connection a flow came from either way. */
+/* With tcp_max_global_flows=1, a second concurrent flow gets 503 before any
+ * socket() (svr_tcp_egress_start_connect's admission check); tcp_max_flows
+ * (256) alone would admit it. The second request reuses the connection with
+ * its own probe_conn_t as request user_data. */
 TEST(mqvpn_tcp_global_cap_gets_503)
 {
     int port1 = 0, port2 = 0;
@@ -2181,10 +2016,7 @@ TEST(mqvpn_tcp_global_cap_gets_503)
     ASSERT_EQ(h.probe.response_done, 1);
     ASSERT_STREQ(h.probe.status, "200"); /* consumes the one global fd slot */
 
-    /* mqvpn_server_get_stats().tcp_flows_active must reflect exactly this
-     * one open egress flow — the whole-server wiring reads
-     * tcp_egress_global_fd_count verbatim (see mqvpn_server.c), so this
-     * pins that it is neither stuck at 0 nor double-counting. */
+    /* tcp_flows_active reads tcp_egress_global_fd_count: exactly 1. */
     {
         mqvpn_stats_t st;
         memset(&st, 0, sizeof(st));
@@ -2206,10 +2038,7 @@ TEST(mqvpn_tcp_global_cap_gets_503)
     ASSERT_EQ(second.response_done, 1);
     ASSERT_STREQ(second.status, "503");
 
-    /* The cumulative cap counters must move: exactly one flow was admitted
-     * so far (flows_total == 1, still active) and exactly one was cap-503'd
-     * (flows_rejected == 1). Neither decrements, so these are stable proofs
-     * the wiring reads the real tcp_egress counters, not a stub. */
+    /* Cumulative counters: one admitted, one rejected by the cap. */
     {
         mqvpn_stats_t st;
         memset(&st, 0, sizeof(st));
@@ -2218,10 +2047,7 @@ TEST(mqvpn_tcp_global_cap_gets_503)
         ASSERT_EQ(st.tcp_flows_rejected, 1);
     }
 
-    /* Release the one slot (close flow #1's stream and wait for the
-     * client-visible close), then a THIRD attempt on the same connection
-     * must succeed again — the cap releases on destroy, same regression
-     * shape as the connect-timeout test above. */
+    /* Closing flow 1 releases the slot, so a third request succeeds. */
     ASSERT_EQ(xqc_h3_request_close(h.probe.req), 0);
     int flow1_gone = 0;
     for (int i = 0; i < 500 && !flow1_gone; i++) {
@@ -2231,10 +2057,7 @@ TEST(mqvpn_tcp_global_cap_gets_503)
     }
     ASSERT_EQ(flow1_gone, 1);
 
-    /* The slot's release must be visible in tcp_flows_active too — proves
-     * the counter decrements on flow teardown, not just increments on
-     * open (a stuck-elevated counter would otherwise silently mislead
-     * monitoring long after the flow that caused it is gone). */
+    /* tcp_flows_active decrements on teardown. */
     {
         mqvpn_stats_t st;
         memset(&st, 0, sizeof(st));
@@ -2258,21 +2081,11 @@ TEST(mqvpn_tcp_global_cap_gets_503)
     free(second.raw_recv_buf);
 }
 
-/* Sanitize-at-consumer (limits follow-up): an INVALID hybrid scalar arriving
- * through the raw file-config bridge (TcpMaxGlobalFlows = 0 — CFG_U32
- * stores it unchecked) must be warn-reset PER FIELD by mqvpn_server_new
- * BEFORE the fd budget is frozen — and ONLY that field: a whole-block
- * default reset would silently drop the operator's egress ACL policy over
- * an unrelated typo (fail-open on the deny direction). Two behavioral pins:
- *   1. the frozen budget is nonzero (came from the DEFAULT cap, not the
- *      invalid 0 — without the consumer-side sanitize it would freeze at 0
- *      and every connect-tcp request would 503 with zero log);
- *   2. the allow hole injected ALONGSIDE the invalid scalar SURVIVES: a
- *      loopback target gets a real 200 — not 403 (which a whole-block
- *      reset wiping the ACL would produce) and not 503 (which the
- *      unsanitized budget-0 config would produce).
- * The warns themselves aren't asserted (the harness pins log_level=ERROR
- * and has no capture hook); the behavioral outcome is the contract. */
+/* An invalid TcpMaxGlobalFlows = 0 from the file-config bridge is reset per
+ * field by mqvpn_server_new before the fd budget is frozen, and only that
+ * field: a whole-block reset would drop the operator's egress ACL. Pins:
+ * the budget is nonzero, and the allow hole survives (200, not 403 from a
+ * wiped ACL or 503 from a zero budget). The warning is not asserted. */
 TEST(mqvpn_tcp_invalid_hybrid_field_sanitized_acl_survives)
 {
     int target_port = 0;
@@ -2290,8 +2103,7 @@ TEST(mqvpn_tcp_invalid_hybrid_field_sanitized_acl_survives)
     /* Pin 1: budget frozen from the per-field default, not the invalid 0. */
     ASSERT_EQ(mqvpn_server_egress_fd_budget(h.svr) > 0, 1);
 
-    /* Pin 2: 200 — hole survived AND budget admits (403 = ACL wiped by a
-     * whole-block reset; 503 = budget frozen at the unsanitized 0). */
+    /* Pin 2: 200 (see above). */
     h.probe.path = path;
     harness_pump(&h, &h.probe.handshake_done, 10000);
     ASSERT_EQ(h.probe.handshake_done, 1);
@@ -2304,15 +2116,10 @@ TEST(mqvpn_tcp_invalid_hybrid_field_sanitized_acl_survives)
     close(listen_fd);
 }
 
-/* ── Relay: real syscalls against a real TCP peer ──
- *
- * Every test below opens a genuine connect-tcp flow against tcp_sink_t
- * (never against the raw H3 probe's own transport — this exercises
- * tcp_egress.c's send()/recv()/shutdown() calls for real, over loopback). */
+/* ── Relay: real syscalls against a real TCP peer (tcp_sink_t) ── */
 
-/* Test 1: echo roundtrip — proves BOTH relay directions in one shot: the
- * probe's body reaches the sink (downlink), and the sink's echoed reply
- * reaches the probe's H3 response body (uplink). */
+/* Echo roundtrip: the probe's body reaches the sink (server downlink) and
+ * the echo reaches the probe's response body (uplink). */
 TEST(mqvpn_tcp_echo_roundtrip)
 {
     tcp_sink_t sink;
@@ -2354,37 +2161,19 @@ TEST(mqvpn_tcp_echo_roundtrip)
     free(h.probe.raw_recv_buf);
 }
 
-/* Test 1b: ONE readable event relays at most TCP_EGRESS_RELAY_BUDGET bytes.
+/* One readable event relays at most TCP_EGRESS_RELAY_BUDGET bytes, so one
+ * fast flow cannot take a whole send-queue release from the others
+ * (rationale at TCP_EGRESS_RELAY_BUDGET in tcp_egress.h). Fairness itself
+ * needs concurrent flows over real paths; this checks the cause: queue more
+ * than a budget, dispatch one event, count what left the socket.
  *
- * The relay loop used to read until the egress socket ran dry. That is right
- * for one flow and wrong for several: an egress socket with a fast peer
- * behind it is refilled about as fast as the loop drains it, so what stops
- * the loop is xquic's send queue — by which point the flow the reactor
- * happened to dispatch first has spent the whole send-queue release, and the
- * other flows on the connection are down to what their H3 write notify can
- * push out of a stash. TCP_EGRESS_RELAY_BUDGET's comment in tcp_egress.h has
- * the mechanism and the xquic side of it.
- *
- * A unit test cannot see the throughput split that comes out of that, but it
- * can see the thing that causes it, so that is what is asserted: queue more
- * than a budget on the egress socket, dispatch exactly ONE readable event,
- * and count what left the socket. Without a budget the answer is "all of it".
- *
- * Deliberately NOT a fairness or throughput assertion — that needs several
- * concurrent flows over real paths, which is netns territory
- * (tests/test_e2e_hybrid_h2.sh, whose iperf3 probes run one flow at a time).
- *
- * The two properties that make the budget a yield rather than a stall are
- * pinned as well: want_read stays armed (the flow is out of budget, not
- * uplink_withheld), and a second event takes the remainder with no re-arm of
- * any kind — the fd is level-triggered in both reactors (EV_PERSIST | EV_READ
- * in platform_linux.c, POLLIN in harness_pump above). */
+ * It is a yield, not a stall: want_read stays armed, and a second event takes
+ * the remainder with no re-arm (the fd is level-triggered in both reactors:
+ * EV_PERSIST in platform_linux.c, poll() in harness_pump). */
 TEST(mqvpn_tcp_uplink_relay_stops_at_budget)
 {
-    /* echo=0: the sink accepts and then never touches the connection, so
-     * this test body owns the accepted fd and is the only thing writing to
-     * it. Nothing is echoed, so the server's egress socket holds exactly
-     * what this test puts there and not a byte more. */
+    /* echo=0: only this test writes to the accepted fd, so the egress socket
+     * holds exactly what the test sends. */
     tcp_sink_t sink;
     ASSERT_EQ(tcp_sink_open(&sink, /*echo=*/0), 0);
 
@@ -2404,17 +2193,14 @@ TEST(mqvpn_tcp_uplink_relay_stops_at_budget)
     ASSERT_EQ(h.probe.response_done, 1);
     ASSERT_STREQ(h.probe.status, "200");
 
-    /* The accept has to have happened before anything can be written back
-     * down the connection (the 200 can beat it: the kernel completes the
-     * handshake from the listen backlog, accept() is the sink's own tick). */
+    /* The 200 can come before the sink's accept(); wait for it. */
     for (int i = 0; i < 200 && sink.conn_fd < 0; i++) {
         int never = 0;
         harness_pump_with_sink(&h, &sink, &never, 20);
     }
     ASSERT_EQ(sink.conn_fd >= 0, 1);
 
-    /* The flow's egress socket: exactly one is registered at this point (one
-     * flow, one fd), and its fd_ctx is what the reactor dispatches with. */
+    /* The flow's one registered egress fd and its fd_ctx. */
     int egress_fd = -1;
     void *egress_ctx = NULL;
     int egress_slots = 0;
@@ -2427,22 +2213,15 @@ TEST(mqvpn_tcp_uplink_relay_stops_at_budget)
     ASSERT_EQ(egress_slots, 1);
     ASSERT_EQ(h.egress_fds[0].want_read, 1);
 
-    /* One budget plus a little, and deliberately no more: it all has to fit
-     * in the egress socket's receive queue with the sink's own send queue
-     * left empty, or bytes still in flight would trickle in DURING the
-     * dispatch below and the count would measure the kernel instead of the
-     * loop. 72 KiB, against a loopback receive queue that defaults to well
-     * over that; if some platform's is smaller the two ASSERT_EQs below fail
-     * rather than mismeasuring. */
+    /* One budget plus 8 KiB: small enough to sit entirely in the egress
+     * receive queue, so nothing trickles in during the dispatch. If the
+     * queue is smaller, the ASSERT_EQs below fail instead of mismeasuring. */
     const size_t flood = (size_t)TCP_EGRESS_RELAY_BUDGET + 8192;
     uint8_t *blob = (uint8_t *)malloc(flood);
     ASSERT_EQ(blob != NULL, 1);
     memset(blob, 0xA5, flood);
 
-    /* NO harness_pump from here to the measurement below: pumping would
-     * dispatch the readable event itself and there would be nothing left to
-     * count. The bytes reach the egress socket's receive queue through the
-     * kernel, which needs no help from the test loop. */
+    /* No harness_pump until the measurement: it would dispatch the event. */
     size_t off = 0;
     for (int i = 0; i < 2000 && off < flood; i++) {
         ssize_t k =
@@ -2464,11 +2243,10 @@ TEST(mqvpn_tcp_uplink_relay_stops_at_budget)
         if (ioctl(egress_fd, FIONREAD, &q0) == 0 && (size_t)q0 >= flood) break;
         usleep(1000);
     }
-    /* Everything arrived and nothing is still in flight, so the receive queue
-     * is the whole population this one dispatch can draw from. */
+    /* Everything is in the receive queue, nothing in flight. */
     ASSERT_EQ((size_t)q0, flood);
 
-    /* Exactly one readable event, which is what the reactor delivers. */
+    /* Exactly one readable event. */
     mqvpn_server_on_egress_fd_ready(h.svr, egress_fd, egress_ctx, /*readable=*/1,
                                     /*writable=*/0);
 
@@ -2476,8 +2254,7 @@ TEST(mqvpn_tcp_uplink_relay_stops_at_budget)
     ASSERT_EQ(ioctl(egress_fd, FIONREAD, &q1), 0);
     size_t consumed = (size_t)q0 - (size_t)q1;
 
-    /* THE ASSERTION. Without the budget this is `flood` — the loop drains the
-     * socket — and 73728 > 65536 fails here. */
+    /* Without the budget this would be all of `flood`. */
     if (consumed > (size_t)TCP_EGRESS_RELAY_BUDGET) {
         printf("FAIL\n    %s:%d: one readable event relayed %zu bytes, "
                "budget is %d\n",
@@ -2485,17 +2262,13 @@ TEST(mqvpn_tcp_uplink_relay_stops_at_budget)
         exit(1);
     }
 
-    /* A yield, not a stall. want_read stays armed: the flow is out of budget,
-     * not uplink_withheld — the interest helper computes want_read from
-     * uplink_withheld, so a 0 here would mean xquic refused the body and the
-     * number above measured backpressure rather than the budget. */
+    /* want_read stays armed: 0 would mean uplink_withheld (xquic refused the
+     * body), i.e. the count measured backpressure, not the budget. */
     ASSERT_EQ(h.egress_fds[0].want_read, 1);
-    /* And the budget was actually spent, so the count above is the budget
-     * binding rather than an early exit on a short read. */
+    /* The budget was spent, not cut short by a short read. */
     ASSERT_EQ(consumed, (size_t)TCP_EGRESS_RELAY_BUDGET);
 
-    /* The remainder is still there and the next event takes it: a
-     * level-triggered fd with bytes left is reported again, with no re-arm. */
+    /* The next event takes the remainder, with no re-arm. */
     mqvpn_server_on_egress_fd_ready(h.svr, egress_fd, egress_ctx, /*readable=*/1,
                                     /*writable=*/0);
     int q2 = 0;
@@ -2507,10 +2280,8 @@ TEST(mqvpn_tcp_uplink_relay_stops_at_budget)
     tcp_sink_close(&sink);
 }
 
-/* Test 2: egress EOF -> pure H3 FIN. The sink closes right after echoing,
- * so the server's egress recv() sees EOF and must map it to
- * send_body(NULL, 0, 1) rather than silently going quiet or resetting the
- * stream. */
+/* Egress EOF becomes a bare H3 FIN (send_body(NULL, 0, 1)), not silence or a
+ * stream reset. The sink closes right after echoing. */
 TEST(mqvpn_tcp_egress_eof_becomes_h3_fin)
 {
     tcp_sink_t sink;
@@ -2545,8 +2316,7 @@ TEST(mqvpn_tcp_egress_eof_becomes_h3_fin)
         fin_seen = h.probe.raw_recv_fin;
     }
     ASSERT_EQ(fin_seen, 1);
-    /* The echoed bytes must have arrived too — the sink closes AFTER
-     * echoing, so a correct FIN mapping never truncates them. */
+    /* The echoed bytes arrived before the FIN. */
     ASSERT_EQ(h.probe.raw_recv_len, msg_len);
     ASSERT_EQ(memcmp(h.probe.raw_recv_buf, msg, msg_len), 0);
 
@@ -2555,11 +2325,8 @@ TEST(mqvpn_tcp_egress_eof_becomes_h3_fin)
     free(h.probe.raw_recv_buf);
 }
 
-/* Test 3: H3 fin (client's send half) -> shutdown(fd, SHUT_WR). The probe
- * fins its OWN send direction after its bytes; the sink must observe a
- * clean half-close (read()==0) only once every byte has arrived (never a
- * premature/truncating shutdown), while the uplink direction (the sink's
- * echoed reply) still completes independently of that half-close. */
+/* The probe's H3 fin becomes shutdown(fd, SHUT_WR): the sink sees EOF only
+ * after every byte, and the echo direction is unaffected. */
 TEST(mqvpn_tcp_h3_fin_becomes_shut_wr)
 {
     tcp_sink_t sink;
@@ -2586,9 +2353,7 @@ TEST(mqvpn_tcp_h3_fin_becomes_shut_wr)
     size_t msg_len = strlen(msg);
     ASSERT_EQ(probe_send_body_retry(&h, &h.probe, (const uint8_t *)msg, msg_len, 500), 0);
 
-    /* Wait for the echo to complete BEFORE fin'ing, proving the uplink
-     * direction fully works ahead of (and thus independent of) the
-     * downlink half-close below. */
+    /* Echo completes before the fin. */
     int got_echo = 0;
     for (int i = 0; i < 500 && !got_echo; i++) {
         int never = 0;
@@ -2615,44 +2380,13 @@ TEST(mqvpn_tcp_h3_fin_becomes_shut_wr)
     free(h.probe.raw_recv_buf);
 }
 
-/* C1 regression: standalone READ_EMPTY_FIN dispatch.
- *
- * mqvpn_tcp_h3_fin_becomes_shut_wr above sends real body bytes before its
- * fin, so xquic's h3 layer resolves that fin through the ordinary
- * XQC_REQ_NOTIFY_READ_BODY path (recv_body's *fin out-param) — it never
- * proves the OTHER wire shape exists. And critically, probe_send_fin_retry's
- * xqc_h3_request_send_body(req, NULL, 0, 1) does NOT produce that other
- * shape either: traced through xqc_h3_stream_send_data_frame
- * (third_party/xquic/src/http3/xqc_h3_stream.c), a fin-only send_body call
- * still emits a 2-byte H3 DATA frame header (type + zero-length varint)
- * carrying the transport fin — never a truly empty (0-byte) QUIC STREAM
- * frame — so xqc_h3_stream_process_request always sees data_len==2, not 0,
- * and resolves through the ordinary DATA-frame/READ_BODY path regardless of
- * how it's timed relative to prior body bytes (confirmed empirically by
- * instrumenting xqc_h3_stream_process_request while writing this test).
- *
- * The one API that produces a genuinely bare QUIC-level fin with NO H3
- * framing at all is xqc_h3_request_finish (-> xqc_h3_stream_send_finish),
- * which appends a true zero-length var_buf with only the fin bit set — no
- * DATA frame header, nothing else queued. That is what
- * xqc_h3_request_on_recv_empty_fin's data_len==0 branch is actually for, and
- * it's used here (via probe_send_finish_retry) instead of
- * probe_send_fin_retry specifically to hit XQC_REQ_NOTIFY_READ_EMPTY_FIN
- * standalone (verified: read_flag is back to XQC_REQ_NOTIFY_READ_NULL by
- * this point since the header notify already drained via recv_headers and
- * no body was ever sent, satisfying on_recv_empty_fin's "notify only if
- * nothing is still pending application consumption" guard). This is the
- * exact standalone notify C1 fixes mqvpn_server.c's cb_request_read to
- * dispatch (previously only CONNECT_TCP's READ_BODY case was wired, so this
- * notify hit the dispatcher's blanket `if (flag & XQC_REQ_NOTIFY_READ_BODY)`
- * miss and fell all the way to the trailing `return 0`, and
- * shutdown(fd, SHUT_WR) was never issued — the sink would hang waiting for
- * EOF forever). mqvpn's own production code (both client and server) always
- * uses send_body(NULL,0,1) for its uplink/downlink fin, never
- * xqc_h3_request_finish — so this test exercises the dispatch branch
- * directly at the xquic-notify level rather than reproducing a real client
- * wire trace; the de-coalesced e2e half-close test below covers the
- * production send_body(NULL,0,1) shape. */
+/* Standalone XQC_REQ_NOTIFY_READ_EMPTY_FIN must reach cb_request_read's
+ * connect-tcp dispatch, or shutdown(fd, SHUT_WR) never happens and the sink
+ * waits forever. A fin-only send_body(NULL, 0, 1) still sends a 2-byte DATA
+ * frame header and arrives as READ_BODY; only xqc_h3_request_finish sends a
+ * bare QUIC fin with no H3 framing, which is what triggers READ_EMPTY_FIN.
+ * mqvpn itself always uses send_body(NULL, 0, 1); Test 4 of
+ * tests/test_e2e_hybrid_h2.sh covers that shape end to end. */
 static int
 probe_send_finish_retry(harness_t *h, probe_conn_t *p, int iter_budget)
 {
@@ -2669,9 +2403,7 @@ probe_send_finish_retry(harness_t *h, probe_conn_t *p, int iter_budget)
 TEST(mqvpn_tcp_bodiless_fin_becomes_shut_wr)
 {
     tcp_sink_t sink;
-    /* echo=1, not 0: tcp_sink_pump only latches eof_seen in echo mode (sink
-     * mode's accept-only tick never inspects the fd for EOF — see its
-     * docstring). No data is ever sent either direction here regardless. */
+    /* echo=1: tcp_sink_pump notes EOF only in echo mode. */
     ASSERT_EQ(tcp_sink_open(&sink, /*echo=*/1), 0);
 
     char path[64];
@@ -2690,8 +2422,7 @@ TEST(mqvpn_tcp_bodiless_fin_becomes_shut_wr)
     ASSERT_EQ(h.probe.response_done, 1);
     ASSERT_STREQ(h.probe.status, "200");
 
-    /* Not a single downlink byte sent before this — the bare finish() below
-     * is the ENTIRE downlink content of the stream. */
+    /* The bare finish is the stream's whole body. */
     ASSERT_EQ(probe_send_finish_retry(&h, &h.probe, 500), 0);
 
     int eof_seen = 0;
@@ -2727,18 +2458,11 @@ bp_pump(harness_t *h, tcp_sink_t *sink, int ms)
     harness_pump(h, &never, ms);
 }
 
-/* Test 4: downlink backpressure pause/resume + deferred-shutdown ordering.
- * The sink accepts but NEVER reads and has a 16 KiB receive buffer; the
- * server's egress socket gets a 16 KiB send buffer. The probe sends 2 MiB,
- * far more than the two socket buffers hold, so send()'s EWOULDBLOCK in
- * svr_tcp_egress_drain_body is hit for real and the flow pauses
- * (want_write armed; asserted before the FIN). The 2 MiB fits in the
- * stream window, so the probe can send it all and the FIN while the flow
- * is still paused (before the sink ever drains), exercising the "fin
- * arrives during pause must not shutdown ahead of the still-stashed
- * bytes" ordering. The sink then starts draining and must receive every byte,
- * in order, with nothing lost — which is only possible if the deferred
- * shutdown really waited for the stash to fully flush first. */
+/* Downlink backpressure and deferred shutdown. The sink never reads and both
+ * socket buffers are 16 KiB, so 2 MiB makes send() hit EWOULDBLOCK in
+ * svr_tcp_egress_drain_body and the flow pauses (want_write). The 2 MiB fits
+ * the stream window, so the FIN arrives while paused. When the sink drains,
+ * every byte must arrive in order before the SHUT_WR. */
 TEST(mqvpn_tcp_downlink_backpressure_pause_resume)
 {
     tcp_sink_t sink;
@@ -2762,8 +2486,6 @@ TEST(mqvpn_tcp_downlink_backpressure_pause_resume)
     ASSERT_EQ(h.probe.handshake_done, 1);
     ASSERT_EQ(probe_open_request_with_body(&h.probe), 0);
 
-    /* tcp_sink_pump's accept-only branch (echo=0) still needs to run so the
-     * server's egress connect() actually completes. */
     harness_pump_with_sink(&h, &sink, &h.probe.response_done, 10000);
     ASSERT_EQ(h.probe.response_done, 1);
     ASSERT_STREQ(h.probe.status, "200");
@@ -2779,11 +2501,7 @@ TEST(mqvpn_tcp_downlink_backpressure_pause_resume)
     for (size_t i = 0; i < payload_len; i++)
         payload[i] = (uint8_t)(i & 0xFF);
 
-    /* Pumps via harness_pump_with_sink so the sink keeps accept()ing (it's
-     * already accepted by now) without ever reading — this is what forces
-     * real EWOULDBLOCK on the server's egress send(). iter_budget is
-     * generous: each retry slice is 20ms and this may need many while the
-     * flow is genuinely paused. */
+    /* Send everything; many 20 ms slices may pass while the flow is paused. */
     int sent_ok = 0;
     {
         size_t off = 0;
@@ -2813,9 +2531,7 @@ TEST(mqvpn_tcp_downlink_backpressure_pause_resume)
     /* Fin while the flow is paused — the point of this test. */
     ASSERT_EQ(probe_send_fin_retry(&h, &h.probe, 500), 0);
 
-    /* Now start draining the sink and keep pumping until every byte has
-     * arrived (or the budget is exhausted, which fails the length assert
-     * below rather than hanging). */
+    /* Drain the sink until every byte arrived (or the budget runs out). */
     uint8_t *received = malloc(payload_len);
     ASSERT_EQ(received != NULL, 1);
     size_t received_len = 0;
@@ -2838,12 +2554,8 @@ TEST(mqvpn_tcp_downlink_backpressure_pause_resume)
     ASSERT_EQ(received_len, payload_len);
     ASSERT_EQ(memcmp(received, payload, payload_len), 0);
 
-    /* Deferred SHUT_WR must actually land: the fin above was sent while
-     * the flow was paused, so the shutdown was deferred until the stash
-     * drained — after the last payload byte, the sink must observe a clean
-     * half-close (recv()==0). Without this, a broken deferred-shutdown
-     * path (or a lost sticky-fin re-report feeding it) would leak the flow
-     * half-open while every byte-count assertion above still passed. */
+    /* The deferred SHUT_WR lands after the last byte; otherwise the flow
+     * would stay half-open with every byte count above still passing. */
     int shutdown_seen = 0;
     for (int i = 0; i < 500 && !shutdown_seen; i++) {
         if (sink.conn_fd >= 0) {
@@ -3026,25 +2738,17 @@ harness_egress_wants_write(const harness_t *h)
     return 0;
 }
 
-/* Relay-error busy loop (test server, 2026-10-03: ~64k "relay I/O error
- * (errno=32)" lines in under two seconds). A downlink-paused flow keeps
- * want_write armed; when the upstream RSTs the egress socket, a reset
- * socket is level-triggered writable forever, so unless the relay error
- * drops fd interest, every reactor pass re-runs flush_downlink_retry ->
- * send() EPIPE -> on_relay_error until the H3 close notify finally destroys
- * the flow — one round trip to the client away in production, never in
- * this test (the probe is frozen after the RST). The flow must be
- * dispatched exactly once after the RST: the first pass reaches the relay
- * error (the slot is armed, the reset socket is writable, the send fails),
- * and the teardown it triggers must leave nothing to dispatch again. */
+/* A downlink-paused flow keeps want_write armed, and a reset socket is
+ * writable forever: unless the relay error drops fd interest, every reactor
+ * pass re-runs send() -> EPIPE -> on_relay_error until the H3 close notify
+ * arrives (a client round trip; never here, the probe is frozen). The flow
+ * must be dispatched exactly once after the RST. */
 TEST(mqvpn_tcp_relay_error_stops_fd_dispatch)
 {
     tcp_sink_t sink;
     ASSERT_EQ(tcp_sink_open(&sink, /*echo=*/0), 0); /* never reads */
-    /* A small receive buffer (inherited by the accepted socket, so it must
-     * be set before the server connects) makes the server's send() block
-     * after a few KiB instead of after loopback's multi-MiB autotuned
-     * buffers. */
+    /* Small receive buffer (inherited on accept, so set before the
+     * connect): the server's send() blocks after a few KiB. */
     int rcvbuf = 4096;
     ASSERT_EQ(setsockopt(sink.listen_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)),
               0);
@@ -3066,9 +2770,7 @@ TEST(mqvpn_tcp_relay_error_stops_fd_dispatch)
     ASSERT_STREQ(h.probe.status, "200");
     ASSERT_EQ(sink.conn_fd >= 0, 1);
 
-    /* Upload until the server's send() blocks and it parks the flow with
-     * want_write=1 (the same forcing as the backpressure test above, but
-     * open-ended: the same chunk is resent until the pause shows up). */
+    /* Upload until the server's send() blocks and sets want_write. */
     uint8_t chunk[16384];
     memset(chunk, 0xA5, sizeof(chunk));
     for (int i = 0; i < 2000 && !harness_egress_wants_write(&h); i++) {
@@ -3079,10 +2781,8 @@ TEST(mqvpn_tcp_relay_error_stops_fd_dispatch)
     }
     ASSERT_EQ(harness_egress_wants_write(&h), 1);
 
-    /* RST the egress socket: SO_LINGER{on, 0} turns the close into a reset
-     * (unread data in the receive buffer would too — this makes it
-     * explicit). Freeze the probe first so the server's RESET_STREAM is
-     * never answered and the close notify cannot rescue the flow. */
+    /* RST the egress socket (SO_LINGER 0). Freeze the probe first so the
+     * close notify cannot rescue the flow. */
     h.freeze_probe = 1;
     struct linger lg = {.l_onoff = 1, .l_linger = 0};
     ASSERT_EQ(setsockopt(sink.conn_fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg)), 0);
@@ -3102,15 +2802,12 @@ TEST(mqvpn_tcp_relay_error_stops_fd_dispatch)
     free(h.probe.raw_recv_buf);
 }
 
-/* Upload-direction backlog cap (test server, 2026-10-03 speedtest: one
- * upload flow's client had handed xquic 11.1 MB while the server had
- * received 1.78 MB, and the speedtest server reset the connection). A stream
- * write frames data as far as flow control allows, and the stock windows are
- * 16 MiB, so without a cap that much can wait unsent in the sender. Here no
- * harness_pump runs after the 200, so no ACK reaches the probe: what it
- * sends is held to its initial congestion window (32 packets under BBR2),
- * and the rest of what send_body accepts is unsent backlog, which must stop
- * at MQVPN_STREAM_UNSENT_PACKETS packets. */
+/* Upload backlog cap. send_body frames data as far as flow control allows
+ * (16 MiB stock windows), so without a cap that much can sit unsent and a
+ * speedtest peer can give up on the connection. With no harness_pump after
+ * the 200, no ACK arrives: the probe sends one initial window (32 packets
+ * under BBR2) and the rest of what send_body accepts is unsent backlog,
+ * which must stop at MQVPN_STREAM_UNSENT_PACKETS packets. */
 TEST(mqvpn_tcp_uplink_backlog_stops_at_unsent_cap)
 {
     tcp_sink_t sink;
@@ -3158,20 +2855,9 @@ TEST(mqvpn_tcp_uplink_backlog_stops_at_unsent_cap)
     free(h.probe.raw_recv_buf);
 }
 
-/* Closing-notify idempotency. (Uplink -XQC_EAGAIN coverage note: the
- * stash-WRITE half of that path — send_body backpressure parking the flow
- * via svr_tcp_egress_stash_uplink — IS exercised by
- * mqvpn_tcp_parked_flow_idle_eviction below, with real H3 window
- * exhaustion, no syscall interposition. What remains uncovered black-box
- * is the stash-FLUSH/resume half: on_h3_writable draining the stash and
- * re-arming want_read once the client reopens its window — the same
- * forcing technique never reopens the window by construction, and the
- * idle sweep collects the flow instead. The e2e/netem chunk owns that
- * resume path.) The probe RESETs its own request mid-relay; the server
- * must tear the flow down exactly once (verified indirectly — a
- * double-destroy would double-free/double-close and show up under the
- * ASan run) and must actually close its egress socket as part of that
- * teardown, which the sink observes as EOF. */
+/* The probe resets its request mid-relay: the server tears the flow down
+ * once (a double destroy shows under ASan) and closes the egress socket,
+ * which the sink sees as EOF. */
 TEST(mqvpn_tcp_closing_notify_idempotent)
 {
     tcp_sink_t sink;
@@ -3210,15 +2896,11 @@ TEST(mqvpn_tcp_closing_notify_idempotent)
     free(h.probe.raw_recv_buf);
 }
 
-/* ── Limits (Step 2): ACTIVE-flow idle timeout eviction ──
+/* ── ACTIVE-flow idle timeout eviction ──
  *
- * TcpIdleTimeoutSec=1. A roundtrip proves the flow is genuinely ACTIVE and
- * refreshes last_activity_us (the idle clock must start counting from the
- * LAST byte moved, not from connect time); then the flow goes quiet. Once
- * idle for longer than the configured timeout, svr_tcp_egress_tick's sweep
- * must close the H3 stream (never a 5xx — a 200 already went out) AND the
- * destroy funnel must actually close() the egress socket, which the sink
- * observes as a clean EOF. */
+ * TcpIdleTimeoutSec=1. After a roundtrip (idle clock counts from the last
+ * byte moved) the flow goes quiet; svr_tcp_egress_tick must close the H3
+ * stream (no 5xx after a 200) and the egress socket (sink EOF). */
 TEST(mqvpn_tcp_active_idle_timeout_evicts)
 {
     tcp_sink_t sink;
@@ -3253,15 +2935,9 @@ TEST(mqvpn_tcp_active_idle_timeout_evicts)
     }
     ASSERT_EQ(got_echo, 1);
 
-    /* Now go quiet for longer than the 1s idle timeout. Bound on REAL
-     * wall-clock, NOT pump-iteration count: harness_pump credits its budget
-     * in intended poll-timeout ms (elapsed += wait_ms), which decouples from
-     * real time whenever poll returns early — exactly what QUIC-timer churn
-     * on a loaded sanitizer-CI runner produces. The idle sweep is gated on
-     * real time (svr_now_us), so this wait must be too, or the
-     * iteration budget can expire in <1s of real time and the sweep never
-     * fires. 4s real ceiling: a working sweep fires ~1s in; a broken one is
-     * still bounded so the suite can't hang. */
+    /* Wait in wall-clock time (4 s cap): the sweep runs on svr_now_us, and
+     * harness_pump's budget counts intended poll timeouts, which can run
+     * ahead of real time when poll returns early. */
     int evicted = 0;
     uint64_t wait_start_us = test_now_us();
     while (!evicted && test_now_us() - wait_start_us < 4000000ull) {
@@ -3273,9 +2949,7 @@ TEST(mqvpn_tcp_active_idle_timeout_evicts)
     ASSERT_EQ(h.probe.request_closed, 1);
     ASSERT_EQ(sink.eof_seen, 1);
 
-    /* Regression, same shape as the connect-timeout/global-cap tests: the
-     * evicted flow's counters must not be stuck elevated — a fresh
-     * connect-tcp request on the same H3 connection still succeeds. */
+    /* The evicted flow released its counters: a new request succeeds. */
     tcp_sink_t sink2;
     ASSERT_EQ(tcp_sink_open(&sink2, /*echo=*/1), 0);
     char path2[64];
@@ -3294,25 +2968,12 @@ TEST(mqvpn_tcp_active_idle_timeout_evicts)
     free(h.probe.raw_recv_buf);
 }
 
-/* Two co-resident ACTIVE flows on the SAME H3 connection, idle clocks
- * ALIGNED to within one pump slice (one byte echoed on each, back-to-back
- * — see below), so both deadlines land inside the same 1s-timeout window
- * and one sweep pass evicts BOTH in the same walk. Walk order is
- * deterministic: the D3 list head-inserts, so the walk visits flow 2 (head)
- * then flow 1 — evicting the head with a LIVE successor is exactly the
- * mid-walk-unlink case the save-next discipline in svr_tcp_egress_tick
- * exists for (on_idle_evict's xqc_h3_request_close can synchronously
- * re-enter the close-notify funnel and unlink+free the flow mid-walk).
- * Honest caveat on "same pass": alignment is to microseconds against a >=1s
- * sweep period, so a tick landing between the two deadlines is vanishingly
- * unlikely but not impossible — what this test pins HARD is head-eviction
- * with a live successor plus both-evicted cleanliness; same-pass
- * co-eviction is the overwhelmingly common execution. Asserts both streams
- * close, both egress sockets really close (sink EOFs), and the CONNECTION
- * itself survives — a subsequent connect-tcp request on it is still
- * serviced with a 200, which also re-pins that both flows' counters were
- * released. The ASan run of this binary covers the no-UAF/no-double-free
- * half of the claim. */
+/* Two flows on one connection with aligned idle clocks, so one sweep
+ * usually evicts both. The flow list head-inserts, so the walk evicts flow 2
+ * with flow 1 as a live successor: the save-next case in
+ * svr_tcp_egress_tick (on_idle_evict's close can free the flow mid-walk).
+ * Both streams and sockets close, and the connection still serves a new
+ * request. ASan covers use-after-free and double free. */
 TEST(mqvpn_tcp_two_flow_same_conn_idle_eviction)
 {
     tcp_sink_t sink1, sink2;
@@ -3332,9 +2993,8 @@ TEST(mqvpn_tcp_two_flow_same_conn_idle_eviction)
     harness_pump(&h, &h.probe.handshake_done, 10000);
     ASSERT_EQ(h.probe.handshake_done, 1);
 
-    /* Flow 1 (h.probe) and flow 2 (a second request-scoped probe_conn_t on
-     * the SAME engine/connection — the global-cap test's idiom). Both reach
-     * ACTIVE (200 received ⇒ svr_tcp_egress_on_connected ran). */
+    /* Flow 1 is h.probe; flow 2 a second probe_conn_t on the same
+     * connection, as in the global-cap test. */
     h.probe.raw_capture = 1; /* echoed bytes below bypass the capsule decoder */
     ASSERT_EQ(probe_open_request_with_body(&h.probe), 0);
     harness_pump_with_sink(&h, &sink1, &h.probe.response_done, 10000);
@@ -3355,11 +3015,8 @@ TEST(mqvpn_tcp_two_flow_same_conn_idle_eviction)
     ASSERT_EQ(second.response_done, 1);
     ASSERT_STREQ(second.status, "200");
 
-    /* Align the two idle clocks: one byte on EACH flow, submitted
-     * back-to-back with no pump in between — the server relays both in the
-     * same engine pass, so both last_activity_us stamps land microseconds
-     * apart (the two 200s above, by contrast, are a full pump roundtrip
-     * apart). A fresh post-200 stream window always accepts 1 byte. */
+    /* Align the idle clocks: one byte on each flow with no pump between, so
+     * both are relayed in the same engine pass. */
     ASSERT_EQ(xqc_h3_request_send_body(h.probe.req, (unsigned char *)"x", 1, 0), 1);
     ASSERT_EQ(xqc_h3_request_send_body(second.req, (unsigned char *)"y", 1, 0), 1);
     {
@@ -3374,12 +3031,7 @@ TEST(mqvpn_tcp_two_flow_same_conn_idle_eviction)
         ASSERT_EQ(both_echoed, 1); /* both flows refreshed, now aligned */
     }
 
-    /* Quiet from here on; both deadlines expire together, so the sweep
-     * evicts the head (flow 2) and then its live walk-successor (flow 1)
-     * in the same pass. Wait for all four observables; keep pumping both
-     * sinks so their EOFs land. Real-wall-clock bound, not iteration count
-     * — see the idle-timeout-evicts test for why (harness_pump's budget
-     * accounting decouples from real time under CI poll churn). */
+    /* Quiet now. Wall-clock wait, as in active_idle_timeout_evicts. */
     int all_gone = 0;
     uint64_t wait_start_us = test_now_us();
     while (!all_gone && test_now_us() - wait_start_us < 4000000ull) {
@@ -3395,8 +3047,7 @@ TEST(mqvpn_tcp_two_flow_same_conn_idle_eviction)
     ASSERT_EQ(sink1.eof_seen, 1);
     ASSERT_EQ(sink2.eof_seen, 1);
 
-    /* Connection survives the double eviction: a fresh request on it is
-     * still serviced end-to-end. */
+    /* The connection survives the double eviction. */
     tcp_sink_t sink3;
     ASSERT_EQ(tcp_sink_open(&sink3, /*echo=*/1), 0);
     char path3[64];
@@ -3418,24 +3069,14 @@ TEST(mqvpn_tcp_two_flow_same_conn_idle_eviction)
     free(second.raw_recv_buf);
 }
 
-/* ── Limits: parked-flow eviction ──
+/* ── parked-flow eviction ──
  *
- * A flow parked by UPLINK backpressure (uplink_withheld=1: the server's
- * send_body() to the client is -XQC_EAGAIN'ing because the client's H3
- * receive window is full AND the client never reads to reopen it) has no
- * recovery path of its own — want_read is dropped for the egress fd, so the
- * server never even looks at that socket again. The ACTIVE idle sweep is
- * its ONLY collector, which is exactly what last_activity_us's "no bytes
- * moved, no refresh" rule (see that field's comment in tcp_egress.c) is for.
- *
- * Forced black-box, no syscall interposition needed: the probe opens its
- * request with a per-stream receive rate (so the stream window is small,
- * not the 16 MiB default) and never reads, so xquic never sends a
- * MAX_STREAM_DATA update and the window never reopens. The sink floods the
- * egress connection until the relay's send_body() returns a real -XQC_EAGAIN
- * and the flow parks (want_read dropped, asserted before the idle check).
- * What a parked flow holds is bounded by the H3 receive-buffer limit plus
- * that stream window. */
+ * A flow parked by uplink backpressure (uplink_withheld: the client's window
+ * is full and it never reads) has want_read dropped and no way to recover;
+ * the idle sweep is its only collector (last_activity_us is not refreshed
+ * without traffic). The probe sets a per-stream receive rate (small window)
+ * and never reads; the sink floods until send_body returns -XQC_EAGAIN and
+ * the flow parks. */
 TEST(mqvpn_tcp_parked_flow_idle_eviction)
 {
     tcp_sink_t sink;
@@ -3473,14 +3114,8 @@ TEST(mqvpn_tcp_parked_flow_idle_eviction)
     }
     ASSERT_EQ(slot->want_read, 0);
 
-    /* Quiet now: no more sink sends, no probe reads. Bounded wait for the
-     * idle sweep, the flow's only collector. Checks both sides: the sink's
-     * real fd close AND the probe's H3 stream close (a server-initiated
-     * stream close/reset is a control-frame operation, not subject to the
-     * stream-data flow control that's stuck full here). */
-    /* Real-wall-clock bound, not iteration count — the idle sweep fires on
-     * real time (svr_now_us), while harness_pump's budget accounting can run
-     * ahead of real time under CI poll churn (see idle-timeout-evicts). */
+    /* Quiet now; wall-clock wait for the sweep. Both the egress fd and the
+     * H3 stream close (a reset is not subject to the full flow control). */
     int sink_eof = 0;
     uint64_t wait_start_us = test_now_us();
     while (!(sink_eof && r.closed) && test_now_us() - wait_start_us < 4000000ull) {
@@ -4189,11 +3824,9 @@ TEST(errno_to_status_maps_known_codes)
     ASSERT_EQ(svr_tcp_egress_errno_to_status(EACCES), 502); /* default bucket */
 }
 
-/* Regression: a non-tunnel stream closing on the SAME H3 connection as an
- * established CONNECT-IP tunnel must NOT clear tunnel_established (the
- * hybrid client multiplexes per-flow mqvpn-tcp requests onto the tunnel
- * connection, and 501'd unknown requests close promptly too). Guards the
- * role gate in mqvpn_server.c's cb_request_close. */
+/* A non-tunnel stream closing on the tunnel's connection must not clear
+ * tunnel_established (hybrid clients multiplex mqvpn-tcp requests there).
+ * Guards the role check in cb_request_close (mqvpn_server.c). */
 TEST(non_tunnel_close_keeps_tunnel_established)
 {
     harness_t h;
@@ -4220,9 +3853,8 @@ TEST(non_tunnel_close_keeps_tunnel_established)
     }
     ASSERT_EQ(forwarded, 1);
 
-    /* 3. Bogus request on the SAME connection → 501, fin both ways; wait
-     * for the client-side close of that request, then pump a little more
-     * so the server-side stream close definitely lands too. */
+    /* 3. Bogus request on the same connection: 501 and close; pump a bit
+     * more so the server-side close lands too. */
     p->response_done = 0;
     p->status[0] = '\0';
     p->request_closed = 0;
@@ -4270,10 +3902,8 @@ TEST(connect_ip_v6_address_assign_is_slash_128)
 
 /* ── ACL decision core (pure, no live mqvpn_server_t) ── */
 
-/* Builds a 16-byte network-order address (v4 in [0..3], rest zero) — the
- * same layout svr_tcp_egress_acl_decide's `addr` param and
- * mqvpn_cidr_entry_t.net both use, so no host-order round trip is needed
- * anywhere in these tests. */
+/* 16-byte network-order address, v4 in [0..3] (the layout of acl_decide's
+ * `addr` and mqvpn_cidr_entry_t.net). */
 static void
 ipv4_addr(unsigned a, unsigned b, unsigned c, unsigned d, uint8_t out[16])
 {
@@ -4284,9 +3914,7 @@ ipv4_addr(unsigned a, unsigned b, unsigned c, unsigned d, uint8_t out[16])
     out[3] = (uint8_t)d;
 }
 
-/* TEST-NET-2 (RFC 5737), 198.51.100.0/24: a neutral stand-in tunnel subnet
- * that never overlaps the default-deny ranges or the public/RFC1918 IPs
- * used below — isolates each ACL branch under test from the others. */
+/* TEST-NET-2 (RFC 5737) as a tunnel subnet that overlaps nothing below. */
 static const mqvpn_cidr_entry_t NEUTRAL_TUNNEL = {4, 24, {198, 51, 100}};
 
 TEST(acl_blocks_rfc1918)
@@ -4316,9 +3944,8 @@ TEST(acl_allow_punches_hole)
 
 TEST(acl_blocks_own_tunnel_subnet)
 {
-    /* TEST-NET-3 (RFC 5737) as the tunnel subnet this time — outside every
-     * DEFAULT_DENY_V4 entry, so a deny here can only be the tunnel-subnet
-     * check, not an incidental default-deny match. No egress_deny at all. */
+    /* TEST-NET-3 is outside DEFAULT_DENY_V4, so only the tunnel check can
+     * deny it. */
     mqvpn_cidr_entry_t tunnel = {4, 24, {203, 0, 113}};
     uint8_t addr[16];
     ipv4_addr(203, 0, 113, 5, addr);
@@ -4366,9 +3993,7 @@ TEST(acl_deny_blocks_public_ip)
 
 TEST(acl_allow_beats_deny)
 {
-    /* Precedence pin: the SAME range in both lists resolves to allowed,
-     * because allow is checked before both the default-deny table and the
-     * configured deny list (spec'd order — see acl_decide's docstring). */
+    /* Allow is checked before the default-deny table and the deny list. */
     mqvpn_cidr_entry_t allow[1] = {{4, 32, {8, 8, 8, 8}}};
     mqvpn_cidr_entry_t deny[1] = {{4, 32, {8, 8, 8, 8}}};
     uint8_t addr[16];
@@ -4377,11 +4002,8 @@ TEST(acl_allow_beats_deny)
     ASSERT_EQ(allowed, 1);
 }
 
-/* ── ACL decision core, IPv6 (Task 6.1 — family-aware acl_decide +
- * DEFAULT_DENY_V6) ── */
+/* ── ACL decision core, IPv6 (DEFAULT_DENY_V6) ── */
 
-/* Builds a 16-byte network-order v6 address via inet_pton — the v6
- * counterpart of ipv4_addr() above. */
 static void
 ipv6_addr(const char *literal, uint8_t out[16])
 {
@@ -4390,9 +4012,7 @@ ipv6_addr(const char *literal, uint8_t out[16])
     memcpy(out, a6.s6_addr, 16);
 }
 
-/* RFC 3849 documentation prefix (2001:db8::/32): a neutral stand-in tunnel
- * subnet that never overlaps DEFAULT_DENY_V6 or the public GUAs used below
- * — the v6 counterpart of NEUTRAL_TUNNEL (TEST-NET-2) above. */
+/* 2001:db8::/32 (RFC 3849): the v6 counterpart of NEUTRAL_TUNNEL. */
 static const mqvpn_cidr_entry_t NEUTRAL_TUNNEL_V6 = {6, 32, {0x20, 0x01, 0x0d, 0xb8}};
 
 TEST(acl_v6_blocks_loopback)
@@ -4415,9 +4035,7 @@ TEST(acl_v6_blocks_link_local)
 
 TEST(acl_v6_allows_just_outside_link_local)
 {
-    /* fe80::/10 covers byte[1] in [0x80,0xBF] (top 2 bits == '10'); 0xC0 is
-     * one bit past the boundary and must NOT be denied by this row —
-     * exercises the /10 (non-byte-aligned) mask precisely. */
+    /* fec0:: is just past fe80::/10: pins the non-byte-aligned mask. */
     uint8_t addr[16];
     ipv6_addr("fec0::1", addr);
     int allowed =
@@ -4436,8 +4054,7 @@ TEST(acl_v6_blocks_ula_fc00)
 
 TEST(acl_v6_blocks_ula_fd00)
 {
-    /* fc00::/7 (not /8) must cover BOTH halves RFC 4193 splits ULA into —
-     * pins the /7 width specifically. */
+    /* fc00::/7, not /8: covers both ULA halves (RFC 4193). */
     uint8_t addr[16];
     ipv6_addr("fd00::1", addr);
     int allowed =
@@ -4447,9 +4064,7 @@ TEST(acl_v6_blocks_ula_fd00)
 
 TEST(acl_v6_allows_just_outside_ula)
 {
-    /* fc00::/7's covered top-7-bit pattern is 0xFC/0xFD only; 0xFE is one
-     * bit past the boundary (and doesn't collide with ff00::/8 multicast
-     * either) — must NOT be denied by the ULA row. */
+    /* fe00:: is just past fc00::/7 and not multicast: allowed. */
     uint8_t addr[16];
     ipv6_addr("fe00::1", addr);
     int allowed =
@@ -4486,8 +4101,7 @@ TEST(acl_v6_blocks_v4_mapped)
 
 TEST(acl_v6_allows_just_outside_v4_mapped)
 {
-    /* ::ffff:0:0/96 keys off bytes[10..11] == 0xff,0xff; one byte off (0xfe
-     * instead of 0xff at byte 11) must NOT be denied by this row. */
+    /* One byte off ::ffff:0:0/96: not denied by that row. */
     uint8_t addr[16];
     ipv6_addr("::fffe:1.2.3.4", addr);
     int allowed =
@@ -4497,8 +4111,7 @@ TEST(acl_v6_allows_just_outside_v4_mapped)
 
 TEST(acl_v6_default_allows_public_gua)
 {
-    /* Default-*allow* parity with v4: a public GUA outside every
-     * DEFAULT_DENY_V6 row is reachable with no config at all. */
+    /* A public GUA is allowed with no config, as in v4. */
     uint8_t addr[16];
     ipv6_addr("2606:4700::1", addr); /* Cloudflare GUA */
     int allowed =
@@ -4518,10 +4131,6 @@ TEST(acl_v6_allow_punches_hole)
 
 TEST(acl_v6_blocks_own_tunnel_subnet)
 {
-    /* A distinct docs sub-range (2001:db8:dead::/48), separate from
-     * NEUTRAL_TUNNEL_V6 (2001:db8::/32) — mirrors the v4
-     * acl_blocks_own_tunnel_subnet test's use of a dedicated `tunnel` var
-     * distinct from NEUTRAL_TUNNEL. */
     mqvpn_cidr_entry_t tunnel = {6, 48, {0x20, 0x01, 0x0d, 0xb8, 0xde, 0xad}};
     uint8_t addr[16];
     ipv6_addr("2001:db8:dead::5", addr);
@@ -4531,9 +4140,7 @@ TEST(acl_v6_blocks_own_tunnel_subnet)
 
 TEST(acl_v6_deny_blocks_public_ip)
 {
-    /* egress_deny must be reachable past the default-deny table: a target
-     * OUTSIDE every built-in v6 range is denied only by the configured
-     * list. */
+    /* Outside every built-in v6 range: denied only by the deny list. */
     mqvpn_cidr_entry_t deny[1] = {{6, 32, {0x26, 0x06, 0x47, 0x00}}};
     uint8_t addr[16];
     ipv6_addr("2606:4700::1", addr);
@@ -4544,8 +4151,7 @@ TEST(acl_v6_deny_blocks_public_ip)
 
 TEST(acl_v6_allow_beats_deny)
 {
-    /* Precedence pin (v6): the SAME range in both lists resolves to
-     * allowed, same order as the v4 acl_allow_beats_deny test. */
+    /* Allow beats deny, as in v4. */
     mqvpn_cidr_entry_t allow[1] = {{6, 32, {0x26, 0x06, 0x47, 0x00}}};
     mqvpn_cidr_entry_t deny[1] = {{6, 32, {0x26, 0x06, 0x47, 0x00}}};
     uint8_t addr[16];
@@ -4557,11 +4163,8 @@ TEST(acl_v6_allow_beats_deny)
 
 TEST(acl_v6_tunnel_unset_allows_public_gua)
 {
-    /* The has_v6-gate regression (spec's central concern): when Subnet6 is
-     * unconfigured, svr_get_egress_policy emits tunnels[1] with family == 0
-     * (see mqvpn_server.c). Mirror that EXACT shape here directly against
-     * acl_decide and confirm a v6 GUA egress target is allowed, not
-     * silently denied by an ungated tunnel-match. */
+    /* Without Subnet6, svr_get_egress_policy passes a family == 0 tunnel;
+     * a v6 GUA must still be allowed. */
     mqvpn_cidr_entry_t tunnel_unset;
     memset(&tunnel_unset, 0, sizeof(tunnel_unset)); /* family == 0: unset sentinel */
     uint8_t addr[16];
@@ -4572,12 +4175,8 @@ TEST(acl_v6_tunnel_unset_allows_public_gua)
 
 TEST(acl_v6_ungated_prefix0_would_deny_all_regression)
 {
-    /* Contrast case, kept as a tripwire: if svr_get_egress_policy's "Subnet6
-     * unset" branch ever regressed to emitting {family=6, prefix_len=0}
-     * instead of {family=0}, mqvpn_cidr_match would treat it as ::/0 —
-     * matching EVERY v6 address and silently denying ALL v6 egress. Pinned
-     * here so a future refactor of that branch trips this test instead of a
-     * production incident. */
+    /* Why the unset tunnel must be family 0: {family=6, prefix_len=0} is
+     * ::/0 and would deny all v6 egress. */
     mqvpn_cidr_entry_t bad_tunnel = {6, 0, {0}};
     uint8_t addr[16];
     ipv6_addr("2606:4700::1", addr);
@@ -4791,14 +4390,10 @@ TEST(acl_target_own_address_inside_translated_v4)
               1);
 }
 
-/* ── svr_get_egress_policy — has_v6 gate (Task 6.2) ──
+/* ── svr_egress_dst_is_local, svr_get_egress_policy (has_v6 gate) ──
  *
- * Direct unit tests of the real function (not just a stand-in shape passed
- * to acl_decide above): builds a genuine mqvpn_server_t via the public API
- * and inspects tunnels[1] straight out of svr_get_egress_policy. No socket
- * bind/start/live dispatch needed — this function only reads s->config and
- * s->pool, both fully populated by mqvpn_server_new() alone. Available here
- * because hybrid/tcp_egress.h already pulls in mqvpn_server_internal.h. */
+ * On a real mqvpn_server_t from mqvpn_server_new() alone: these read only
+ * s->config and s->pool, so no transport or start is needed. */
 
 TEST(egress_dst_is_local_null_callback_means_not_local)
 {
@@ -4830,10 +4425,8 @@ TEST(egress_dst_is_local_null_callback_means_not_local)
 
 TEST(get_egress_policy_v6_tunnel_unset_without_subnet6)
 {
-    /* Subnet6 left unconfigured: tunnels[1] must stay family==0 (unset
-     * sentinel), NOT {family=6, prefix_len=0} — the exact shape the
-     * acl_v6_ungated_prefix0_would_deny_all_regression test above shows
-     * would silently deny ALL v6 egress. */
+    /* No Subnet6: tunnels[1] is family 0, not the ::/0 shape that
+     * acl_v6_ungated_prefix0_would_deny_all_regression shows. */
     mqvpn_config_t *cfg = mqvpn_config_new();
     mqvpn_config_set_listen(cfg, "0.0.0.0", 443);
     mqvpn_config_set_subnet(cfg, "10.0.0.0/24");
@@ -5003,8 +4596,7 @@ TEST(parse_path_accepts_valid)
 
 TEST(parse_path_rejects_oversized_host)
 {
-    /* "255.255.255.255" is 15 chars + NUL = exactly fills a 16-byte
-     * buffer; one more digit must not fit (and must not truncate). */
+    /* 16 chars do not fit a 16-byte buffer: rejected, not truncated. */
     const char *path = "/.well-known/mqvpn/tcp/1255.255.255.255/80/";
     char host[16];
     uint16_t port;
@@ -5044,8 +4636,7 @@ TEST(parse_path_rejects_port_out_of_range)
 
 TEST(parse_path_rejects_trailing_bytes)
 {
-    /* The trailing '/' must be the LAST byte — extra segments/bytes after
-     * it break the byte-for-byte template match. */
+    /* The trailing '/' must be the last byte. */
     const char *path = "/.well-known/mqvpn/tcp/1.2.3.4/443/x";
     char host[16];
     uint16_t port;
@@ -5072,12 +4663,7 @@ TEST(parse_path_rejects_empty)
 
 TEST(parse_path_accepts_v6_literal_45_chars)
 {
-    /* Longest textual IPv6 form (the "x:x:x:x:x:x:d.d.d.d" v4-mapped
-     * notation) is exactly 45 chars — pins that an out_host_cap of
-     * INET6_ADDRSTRLEN (46) is enough, unlike the old 16-byte target_host
-     * that rejected every v6 literal outright (host_len >= out_host_cap).
-     * The host/port split itself needs no v6-specific logic: it's a plain
-     * memchr on '/', unaffected by embedded colons. */
+    /* The longest IPv6 text form is 45 chars: INET6_ADDRSTRLEN (46) fits it. */
     const char *host_literal = "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255";
     ASSERT_EQ(strlen(host_literal), 45);
 

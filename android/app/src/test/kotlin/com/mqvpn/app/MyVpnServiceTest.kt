@@ -3,17 +3,17 @@
 
 package com.mqvpn.app
 
+import com.mqvpn.app.service.MyVpnService
 import com.mqvpn.sdk.core.model.MqvpnConfig
 import com.mqvpn.sdk.core.model.TunnelInfo
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Unit tests for MyVpnService config handling and TUN setup logic.
- *
- * VpnService.Builder is Android framework — tested via TunnelInfo / MqvpnConfig
- * assertions that verify the correct data reaches onCreateTun.
+ * MyVpnService config handling and TUN setup, checked through the TunnelInfo /
+ * MqvpnConfig that reach onCreateTun (VpnService.Builder is framework code).
  */
 class MyVpnServiceTest {
 
@@ -24,6 +24,14 @@ class MyVpnServiceTest {
             authKey = "testkey",
         )
         assertEquals(listOf("8.8.8.8", "1.1.1.1"), config.dnsServers)
+    }
+
+    @Test
+    fun `an IPv6 DNS server keeps IPv6 blocked on a tunnel without it`() {
+        val c = MqvpnConfig(serverAddress = "1.2.3.4", authKey = "k")
+        assertFalse(MyVpnService.blocksIpv6(c))
+        assertTrue(MyVpnService.blocksIpv6(c.copy(killSwitch = true)))
+        assertTrue(MyVpnService.blocksIpv6(c.copy(dnsServers = listOf("9.9.9.9", "2620:fe::fe"))))
     }
 
     @Test

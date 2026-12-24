@@ -2,45 +2,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 mp0rta and mqvpn contributors
 #
-# test_e2e_hybrid_h1.sh — Netns end-to-end test for the hybrid-mode ingress
-# classifier + per-lane counters (written at the H1 stage; assertions kept
-# current with the H2 TCP-lane transport).
+# test_e2e_hybrid_h1.sh — Netns e2e test for the hybrid ingress classifier
+# and the client's "lanes tcp/dgram/raw=" [STATUS] counters. Each phase uses
+# a fresh server+client, ping, and a byte-compared TCP transfer.
+#   Phase 1 (Tcp=stream): tcp == 0, raw nonzero. The probe targets the
+#     tunnel subnet, which the classifier keeps on RAW (client_tunnel_subnet)
+#     because the server's egress ACL denies that subnet. The TCP lane
+#     itself is covered by test_e2e_hybrid_h2.sh Test 1.
+#   Phase 2 (Tcp=raw): raw nonzero.
+#   Phase 3 (Enabled=false, the default): lanes read exactly 0/0/0.
 #
-# What this verifies (per phase, fresh server+client each; every phase's
-# TCP transfer compares the received bytes byte-for-byte against what was
-# sent — exit codes alone can mask a transport that delivers nothing):
-#   Phase 1 [Hybrid] Enabled=true / Tcp=stream:
-#     - tunnel establishes and traffic works (ping + byte-identical TCP
-#       transfer).
-#     - the client [STATUS] line (platform_linux.c, fires every 30s in
-#       ESTABLISHED; ends with "lanes tcp/dgram/raw=<n>/<n>/<n>") reports
-#       tcp == 0 and a NONZERO raw count: this phase's TCP probe targets
-#       the tunnel subnet (TUNNEL_SERVER_IP), and the classifier keeps
-#       tunnel-subnet TCP on the RAW lane BY DESIGN (client_tunnel_subnet
-#       in classifier.h — the server's connect-tcp egress ACL denies the
-#       tunnel subnet unconditionally, so laning it could only ever RST).
-#       This phase is the e2e pin of that exclusion; the actual TCP-lane
-#       transport with an out-of-subnet target is test_e2e_hybrid_h2.sh
-#       Test 1's job.
-#   Phase 2 [Hybrid] Enabled=true / Tcp=raw:
-#     - traffic works; NONZERO raw count (TCP now classifies as RAW by
-#       policy). tcp is 0 by construction and deliberately NOT asserted.
-#   Phase 3 [Hybrid] Enabled=false:
-#     - traffic works; the lanes line reads exactly 0/0/0 (classifier is
-#       skipped entirely when hybrid is disabled — the default).
-#
-# TIMING / RACE PIN: the [STATUS] timer is armed at TUN-up with a
-# compile-time 30s interval (STATUS_INTERVAL_SEC — do NOT patch it). A
-# [STATUS] line can legitimately fire BEFORE the phase's traffic ran and
-# report 0, so phases 1-2 wait (40s timeout, covering one full interval
-# plus slack) for a pattern that DEMANDS a nonzero field; counters are
-# cumulative, so once nonzero they stay nonzero.
-#
-# How hybrid is enabled: no CLI flag — [Hybrid] is INI/JSON only
-# (src/config.c SEC_HYBRID). Like tests/test_e2e_reorder.sh, we generate a
-# tiny INI containing ONLY [Hybrid] and pass it via --config alongside the
-# harness's --listen/--server/--path/--auth-key flags (CLI overrides
-# per-field, so the INI adds only the hybrid section).
+# [STATUS] prints every 30s (STATUS_INTERVAL_SEC) and may print 0 before
+# the traffic runs, so phases 1-2 wait 40s for a nonzero field. Counters
+# are cumulative.
+# [Hybrid] has no CLI flag, so it goes in a small --config INI.
 #
 # Requires: root, netns support, netcat-openbsd.
 # Usage:    sudo ./test_e2e_hybrid_h1.sh [mqvpn-binary]
@@ -48,9 +23,8 @@
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-# Pin the build dir explicitly: this branch builds into build-debug, and the
-# harness default (../build/mqvpn) can silently pick up a STALE binary from a
-# different build tree (past e2e lesson). $1 / $MQVPN still override.
+# Default to build-debug; the harness default ../build/mqvpn may be a stale
+# binary. $1 / $MQVPN override.
 MQVPN="${MQVPN:-${SCRIPT_DIR}/../build-debug/mqvpn}"
 # shellcheck source=../benchmarks/bench_env_setup.sh
 source "${SCRIPT_DIR}/../benchmarks/bench_env_setup.sh"
@@ -81,9 +55,7 @@ fail=0
 echo "[hybrid-h1] N=$N_PATHS binary=$MQVPN inner-tcp-port=$INNER_TCP_PORT"
 bench_check_test_deps nc
 
-# ── Phase INIs. Keys cross-checked against src/config.c cfg_keys[]:
-#    [Hybrid] Enabled true|false -> CFG_BOOL (true/false only)
-#    [Hybrid] Tcp stream|raw|auto -> parse_hybrid_tcp_mode
+# ── Phase INIs ──
 cat >"$INI_P1" <<EOF
 [Hybrid]
 Enabled = true
@@ -101,11 +73,10 @@ cat >"$INI_P3" <<EOF
 Enabled = false
 EOF
 
-# ── Topology: single path, no netem — H1 asserts counters, not scheduling ──
+# ── Topology: single path, no netem ──
 bench_setup_netns_n "$N_PATHS"
 bench_add_server_host_routes "$N_PATHS"
 
-# Parameterized wait_for_log: each phase has its own log file.
 # $1 = log file, $2 = grep -E pattern, $3 = timeout seconds (default 40).
 wait_for_log() {
     local logfile="$1"
@@ -122,8 +93,7 @@ wait_for_log() {
     return 1
 }
 
-# Run one full server+client lifecycle with a given INI + log files.
-# $1 = INI path, $2 = server log, $3 = client log
+# Start server + client. $1 = INI path, $2 = server log, $3 = client log
 hybrid_run() {
     local ini="$1" slog="$2" clog="$3"
     bench_start_vpn_server "--control-port ${CTRL_PORT} --config ${ini}" "$slog"
@@ -138,13 +108,8 @@ hybrid_run() {
     bench_wait_tunnel 25
 }
 
-# Traffic: ping (ICMP -> RAW lane) + one inner TCP transfer through the
-# tunnel via netcat-openbsd (already a hard dep for the control API).
-# Listener binds inside NS_SERVER; client pushes a 64KB random payload and
-# closes on EOF (-N). The receiver's bytes are compared byte-for-byte
-# against the payload — nc's exit code alone can read 0 even when nothing
-# was delivered (the sender can't tell), which once masked a Phase 1
-# transport failure entirely.
+# Ping plus a 64KB TCP transfer to the tunnel IP. The received bytes are
+# compared, since nc exits 0 even when nothing was delivered.
 run_inner_traffic() {
     if ! ip netns exec "$NS_CLIENT" ping -c 5 -i 0.2 -W 2 "$TUNNEL_SERVER_IP" \
             >/dev/null 2>&1; then
@@ -173,9 +138,8 @@ run_inner_traffic() {
     return 0
 }
 
-# Parse the LAST client "lanes tcp/dgram/raw=<t>/<d>/<r>" into LANE_TCP /
-# LANE_DGRAM / LANE_RAW (counters are cumulative, so last = max). Returns 1
-# if no lanes line found.
+# Parse the last client "lanes tcp/dgram/raw=<t>/<d>/<r>" into LANE_TCP /
+# LANE_DGRAM / LANE_RAW. Returns 1 if there is none.
 LANE_TCP=0; LANE_DGRAM=0; LANE_RAW=0
 parse_lanes() {
     local clog="$1"
@@ -201,11 +165,7 @@ else
     fail=1
 fi
 
-# RACE PIN: demand a NONZERO raw field — an early [STATUS] tick may
-# legitimately report 0 before the traffic above ran. The TCP probe targets
-# the tunnel subnet, which the classifier keeps on the RAW lane by design
-# (see the header), so under Tcp=stream this phase expects tcp == 0 with
-# every packet (ping AND the TCP transfer) counted raw.
+# Wait for a nonzero raw field (see the header); tcp must stay 0.
 if wait_for_log "$CLIENT_LOG_P1" \
         'lanes tcp/dgram/raw=[0-9]+/[0-9]+/[1-9][0-9]*' 40; then
     parse_lanes "$CLIENT_LOG_P1" || true
@@ -238,7 +198,7 @@ else
     fail=1
 fi
 
-# NONZERO third (raw) field; tcp is 0 by construction and NOT asserted.
+# Nonzero raw field; tcp is not asserted.
 if wait_for_log "$CLIENT_LOG_P2" \
         'lanes tcp/dgram/raw=[0-9]+/[0-9]+/[1-9][0-9]*' 40; then
     parse_lanes "$CLIENT_LOG_P2" || true
@@ -265,8 +225,7 @@ else
     fail=1
 fi
 
-# Any lanes line will do (counters can only ever be 0 here), then assert
-# every observed lanes line reads exactly 0/0/0.
+# Wait for any lanes line, then require every one to read 0/0/0.
 if wait_for_log "$CLIENT_LOG_P3" 'lanes tcp/dgram/raw=' 40; then
     nonzero="$(grep -E 'lanes tcp/dgram/raw=' "$CLIENT_LOG_P3" \
         | grep -vE 'lanes tcp/dgram/raw=0/0/0' || true)"

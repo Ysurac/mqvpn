@@ -4,15 +4,9 @@
 /*
  * netmon_common.c — shared core of the POSIX network-path monitors
  *
- * See netmon_common.h for the layer split and the adapter contract. The
- * monitor functions began as verbatim ports of the previously
- * hand-synchronized twin bodies in netlink_mon.c / route_mon.c: the only
- * changes were the `netmon_` prefix, the log tag becoming a runtime argument
- * (rendered output is byte-identical — e2e scripts grep these lines), and
- * the five platform divergence points becoming adapter calls. Behavioral
- * history and rationale comments travel with the code they explain. The
+ * See netmon_common.h for the layer split and the adapter contract. Also the
  * startup slots (platform_paths_open) and the release tail
- * (release_transport) serve both platforms from here too.
+ * (release_transport) for both platforms.
  */
 
 #include "netmon_common.h"
@@ -68,15 +62,10 @@ platform_read_rx_stats(const platform_path_t *s, uint64_t *receives, uint64_t *d
     *queue_drops = st.rx_queue_drops;
 }
 
-/* A release the library refuses right after this platform's own drop or
- * remove of that path cannot happen: drop and remove move every other
- * lifecycle state to CLOSED_DROPPED/FREE, and nothing runs in between. If it
- * ever does, the library still holds a transport whose socket is already
- * closed — a send would fail, or go out through whatever socket reused the
- * fd number — so the process stops instead of running on: the route the
- * tunnel-setup abort takes, exit 1 (the packaged service restarts on
- * failure). The ctx the library still owns is finalised by client_destroy
- * on the way out. */
+/* A release refused right after our own drop or remove should be impossible.
+ * If it happens, the library holds a transport whose socket is closed (a send
+ * could go out on a reused fd number), so exit 1 as for a failed tunnel
+ * setup; client_destroy finalises the ctx on the way out. */
 static void
 fatal_stop(platform_ctx_t *p)
 {
@@ -84,12 +73,9 @@ fatal_stop(platform_ctx_t *p)
     session_ctl_request_exit(p->sctl); /* closes the session and breaks the loop */
 }
 
-/* Give a library-owned transport back: close the slot's socket, then report
- * the release so the library finalises the ctx (the CLOSED_DROPPED ->
- * CLOSED_FREE cleanup completes once the xquic side also clears). RX
- * telemetry is read BEFORE the release (the ctx dies inside it) and added
- * only once the release succeeded. The one place a drop or rollback hands a
- * transport back. */
+/* The one place a drop or rollback hands a transport back: close the socket,
+ * then report the release so the library finalises the ctx. RX counters are
+ * read before (the ctx dies inside it) and added only on success. */
 static void
 release_transport(platform_ctx_t *p, platform_path_t *s)
 {
@@ -110,13 +96,9 @@ release_transport(platform_ctx_t *p, platform_path_t *s)
     fatal_stop(p);
 }
 
-/* Remove a path because the kernel says it's no longer usable.
- * Four callers: interface-gone (RTM_DELLINK / detach fallback); carrier
- * lost; admin down; and address removed (no usable source address left).
- * All share cleanup; the reason is logged and reported in the public
- * event.
- *
- * Cleans up: library path, libevent, fd. Preserves iface name for re-add. */
+/* Drop a path the kernel says is unusable (interface gone, carrier lost,
+ * admin down, no usable address); the reason goes into the log and the
+ * public event. Keeps the iface name for the re-add. */
 static void
 remove_path_by_slot(platform_ctx_t *p, platform_path_t *s, mqvpn_platform_reason_t reason)
 {
@@ -125,9 +107,7 @@ remove_path_by_slot(platform_ctx_t *p, platform_path_t *s, mqvpn_platform_reason
     LOG_WRN("%s: interface %s %s, closing path %d", netmon_log_tag, s->iface,
             netmon_drop_reason_str(reason), platform_path_index(s));
 
-    /* PR5: emit PLATFORM_DROP via new public API with diagnostic info.
-     * Library transitions slot to CLOSED_DROPPED; the transport release is
-     * reported by release_transport() below. */
+    /* The library moves the slot to CLOSED_DROPPED. */
     mqvpn_platform_path_event_info_t info = {0};
     snprintf(info.iface, sizeof(info.iface), "%s", s->iface);
     info.reason = reason;
@@ -163,8 +143,6 @@ netmon_drop_paths_by_ifname(platform_ctx_t *p, const char *ifname,
     return matched;
 }
 
-/* Check whether `ifname` is admin-up AND has carrier (IFF_UP & IFF_RUNNING).
- * Used by the periodic recovery timer to skip retries on a still-down link. */
 int
 netmon_iface_is_up_and_running(const char *ifname)
 {
@@ -172,8 +150,7 @@ netmon_iface_is_up_and_running(const char *ifname)
     int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (s < 0) return 0;
 #else
-    /* Darwin deviation: no SOCK_CLOEXEC socket() flag — set FD_CLOEXEC
-     * post-hoc via fcntl instead. */
+    /* Darwin has no SOCK_CLOEXEC. */
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s < 0) return 0;
     fcntl(s, F_SETFD, FD_CLOEXEC);
@@ -188,18 +165,13 @@ netmon_iface_is_up_and_running(const char *ifname)
     return ok;
 }
 
-/* Check if the interface has a usable source address for the given
- * family. v4: any address except 169.254/16 link-local. v6: global scope
- * only — a link-local address cannot reach the server, and its presence
- * used to let the re-add gate pass during the v4-less window right after
- * link-up. Binding and challenging from an addressless iface triggers the
- * kernel's assume-on-link output fallback with a source address borrowed
- * from another interface, poisoning the server's view of the path 4-tuple.
+/* Usable source address of family af: IPv4 other than 169.254/16, IPv6 other
+ * than link-local. Challenging from an interface without one makes the
+ * kernel borrow another interface's source address, which poisons the
+ * server's path 4-tuple.
  *
- * Returns 1 = usable address present, 0 = enumerated and found none,
- * -1 = getifaddrs() failed (unknown). Callers must fail safe: the
- * address-removed drop requires a definite 0, the re-add gates a definite
- * 1, so a transient getifaddrs failure never drops or re-adds a path. */
+ * Returns 1 = present, 0 = none, -1 = getifaddrs() failed. The drop needs a
+ * definite 0 and the re-add a definite 1, so a failure does neither. */
 int
 netmon_iface_has_usable_ip(const char *ifname, sa_family_t af)
 {
@@ -218,9 +190,7 @@ netmon_iface_has_usable_ip(const char *ifname, sa_family_t af)
         if (af == AF_INET) {
             const struct sockaddr_in *s4 =
                 (const struct sockaddr_in *)(const void *)ifa->ifa_addr;
-            /* 169.254/16 (IPv4LL): same unusable-source class as v6
-             * link-local — present exactly when DHCP has NOT restored a
-             * real address yet. */
+            /* 169.254/16 (IPv4LL): no DHCP address yet */
             if ((ntohl(s4->sin_addr.s_addr) & 0xFFFF0000UL) == 0xA9FE0000UL) continue;
         }
         found = 1;
@@ -235,13 +205,10 @@ netmon_try_reactivate_by_ifname(platform_ctx_t *p, const char *ifname)
 {
     if (iface_has_route_to_server(ifname, &p->server_addr) == 0) return;
 
-    /* PR5: query lib state instead of platform-tracked path_recoverable[].
-     * The lib accepts a reactivate for DEGRADED, CREATE_WAIT and
-     * CLOSED_RECOVERABLE (reactivate_slot_eligible); publicly those read
-     * DEGRADED, PENDING and CLOSED. Only DEGRADED and CLOSED are tried here:
-     * a PENDING slot is validating or waits for the lib's own retry timer.
-     * The lib's gate rejects bad states with MQVPN_ERR_INVALID_STATE, which
-     * we silently swallow. */
+    /* The library accepts a reactivate for public DEGRADED, PENDING and
+     * CLOSED (reactivate_slot_eligible). Only DEGRADED and CLOSED are tried:
+     * a PENDING path is validating or waits for the library's retry timer.
+     * MQVPN_ERR_INVALID_STATE is ignored. */
     mqvpn_path_info_t pinfo[MQVPN_MAX_PATHS];
     pinfo[0].struct_size = sizeof(pinfo[0]); /* array stride */
     int n = 0;
@@ -268,15 +235,13 @@ netmon_try_reactivate_by_ifname(platform_ctx_t *p, const char *ifname)
         if (!found) continue;
         if (st != MQVPN_PATH_DEGRADED && st != MQVPN_PATH_CLOSED) continue;
 
-        /* Platform hook: Darwin re-applies the iface pin + scoped server pin
-         * here; Linux always proceeds. */
         if (netmon_platform_pre_reactivate(p, s, ifname) < 0) continue;
 
         int ret = mqvpn_client_reactivate_path(p->client, h);
         if (ret == MQVPN_OK) {
             LOG_INF("%s: reactivated path %s", netmon_log_tag, ifname);
         } else if (ret == MQVPN_ERR_INVALID_STATE) {
-            /* slot not in 3-state acceptance window (e.g. already VALIDATING) */
+            /* not in a reactivatable state (e.g. already validating) */
         } else {
             LOG_WRN("%s: reactivate %s failed: %s", netmon_log_tag, ifname,
                     mqvpn_error_string(ret));
@@ -302,10 +267,8 @@ path_socket_open(platform_ctx_t *p, sa_family_t af, int *step)
     return fd;
 }
 
-/* The startup slots: one per configured interface, or one "any" slot when
- * none is configured, each with its socket (readd_open_socket() below is the
- * re-add sibling). The "path_mgr:" lines keep the label of the module these
- * slots replaced: log wording is a compatibility surface. */
+/* The startup slots: one per configured interface, or one "any" slot, each
+ * with its socket. The "path_mgr:" log label is a compatibility surface. */
 int
 platform_paths_open(platform_ctx_t *p, int n_ifaces, const char *const *ifaces,
                     const int *backup)
@@ -346,10 +309,9 @@ platform_paths_open(platform_ctx_t *p, int n_ifaces, const char *const *ifaces,
     return 0;
 }
 
-/* Open the slot's replacement socket, commit it to the slot, and pin it to
- * ifname (pin AFTER bind, matching startup order). Socket buffers are set by
- * the transport ctx (7 MiB). 0, or -1 (already logged; a committed socket is
- * closed again). The transport ctx (GRO/GSO policy) is built by the caller. */
+/* Open the slot's replacement socket, commit it to the slot and pin it to
+ * ifname (after bind, as at startup). 0, or -1 (logged; the socket is closed
+ * again). The caller builds the transport ctx. */
 static int
 readd_open_socket(platform_ctx_t *p, platform_path_t *s, const char *ifname)
 {
@@ -381,11 +343,8 @@ readd_open_socket(platform_ctx_t *p, platform_path_t *s, const char *ifname)
     return 0;
 }
 
-/* Register a freshly-created transport ctx with the library and capture the
- * synchronous activation outcome. Returns the new handle and writes *outcome
- * (MQVPN_ADD_PATH_OK / TRANSIENT / PERMANENT); returns -1 on
- * handle-allocation failure (already logged), in which case the ctx stays
- * caller-owned and the slot keeps its previous handle. */
+/* add_path for a new transport ctx. Returns the handle and *outcome, or -1
+ * (logged): the ctx stays caller-owned and the slot keeps its old handle. */
 static mqvpn_path_handle_t
 recovery_register_with_lib(platform_ctx_t *p, platform_path_t *s, void *tctx,
                            const char *ifname, mqvpn_add_path_outcome_t *outcome)
@@ -406,17 +365,10 @@ recovery_register_with_lib(platform_ctx_t *p, platform_path_t *s, void *tctx,
     return handle;
 }
 
-/* Roll back a failed re-add so the next attempt starts from a clean slate.
- *
- * Safe ordering: remove_path() first, then close the socket, then notify
- * the lib the transport is released (release_transport()). remove_path()
- * moves the slot to CLOSED_DROPPED; the CLOSED_DROPPED -> CLOSED_FREE lazy
- * gate only fires once the lib sees the transport released, so the release
- * report is required — without it the slot parks in CLOSED_DROPPED and never
- * becomes reusable via the FREE path. After an activation failure the core
- * slot's xquic_path_live is 0 (the lifecycle machine clears it), so
- * remove_path() emits no PATH_ABANDON (path_xquic_abandon_due() is false)
- * and xquic never touches this socket during the teardown. */
+/* Roll back a failed re-add: remove_path() (to CLOSED_DROPPED), close the
+ * socket, report the release; without the release the slot never reaches
+ * CLOSED_FREE. After a failed activation xquic_path_live is 0, so no
+ * PATH_ABANDON is sent and xquic never touches the socket. */
 static void
 recovery_rollback(platform_ctx_t *p, platform_path_t *s, mqvpn_add_path_outcome_t outcome)
 {
@@ -426,8 +378,7 @@ recovery_rollback(platform_ctx_t *p, platform_path_t *s, mqvpn_add_path_outcome_
     release_transport(p, s);
 
     if (outcome == MQVPN_ADD_PATH_PERMANENT_FAIL) {
-        /* Saturate the per-slot counter — recover_dropped_paths_cb will
-         * skip this slot until a fresh Level-2 reconnect resets the limit. */
+        /* The timer skips the slot until a reconnect resets the counter. */
         s->recover_failures = PATH_RECOVER_FAILURE_LIMIT;
         LOG_WRN("%s: path %s recovery abandoned (xquic budget exhausted; "
                 "reconnect required)",
@@ -435,8 +386,7 @@ recovery_rollback(platform_ctx_t *p, platform_path_t *s, mqvpn_add_path_outcome_
         return;
     }
 
-    /* Transient failure. Bump the consecutive-failure counter so the 3s
-     * recovery timer eventually gives up and waits for reconnect. */
+    /* Transient: after enough in a row the timer waits for a reconnect. */
     s->recover_failures++;
     if (s->recover_failures >= PATH_RECOVER_FAILURE_LIMIT) {
         LOG_WRN("%s: path %s recovery abandoned after %d consecutive "
@@ -448,29 +398,15 @@ recovery_rollback(platform_ctx_t *p, platform_path_t *s, mqvpn_add_path_outcome_
     }
 }
 
-/* Re-add slots on ifname that have no socket and whose previous library
- * incarnation is gone — CLOSED (DROPPED or FREE), or no longer listed
- * because another path's re-add recycled its library slot (the shared
- * decision in path_readd.h, which the recovery timer uses too). Slots that
- * still own a socket are reactivate's. The re-add does not necessarily reuse
- * this path's old library slot: add_path reuses the first fully released
- * (CLOSED_FREE) slot, or appends one while a CLOSED_DROPPED slot still waits
- * for its xquic side to drain — so the library's slot count grows under
- * rapid flapping and self-heals; the re-add fails (-1) only if
- * MQVPN_MAX_PATHS is reached before stale slots drain. */
+/* Re-add the slots on ifname that path_readd_candidate() accepts. add_path
+ * takes the first CLOSED_FREE library slot or appends one, so under rapid
+ * flapping the library's slot count grows until drained slots free up; the
+ * re-add fails only at MQVPN_MAX_PATHS. */
 int
 netmon_try_readd_removed_path(platform_ctx_t *p, const char *ifname)
 {
-    /* Never re-add on a down/no-carrier link, or while the interface lacks
-     * a usable source address of the server's family (see
-     * netmon_iface_has_usable_ip). An address-gained event for the right
-     * family, or the recovery timer, will retry once both hold.
-     *
-     * Note: the link-event handlers / recover_dropped_paths_cb already
-     * check both conditions before calling in here — that's intentionally
-     * redundant. This function is also reachable via the address-gained
-     * handler, which must not be allowed to bypass the gate on an
-     * admin-down or carrier-less iface. */
+    /* Never on a down link or without a usable address. Most callers check
+     * this already; the address-gained handler does not. */
     if (!netmon_iface_is_up_and_running(ifname)) return 0;
     if (netmon_iface_has_usable_ip(ifname, p->server_addr.ss_family) != 1) return 0;
 
@@ -489,15 +425,10 @@ netmon_try_readd_removed_path(platform_ctx_t *p, const char *ifname)
                                   PATH_RECOVER_FAILURE_LIMIT, s->handle, pinfo, n))
             continue;
 
-        /* Definite "no FIB route to the server via this iface": re-adding
-         * now would pin the challenge into the kernel's assume-on-link ARP
-         * blackhole (sendto succeeds, nothing on the wire). The 3s
-         * recovery timer retries once a route exists.
-         * -1 (probe unavailable) intentionally passes — fail open. */
+        /* No route: the challenge would vanish into the assume-on-link
+         * blackhole (see iface_has_route_to_server); the timer retries. */
         if (iface_has_route_to_server(ifname, &p->server_addr) == 0) return 0;
 
-        /* Platform hook: Darwin restores the scoped server pin (#F1)
-         * before the add-path below fires the first PATH_CHALLENGE. */
         netmon_platform_pre_readd(p, ifname);
 
         if (readd_open_socket(p, s, ifname) < 0) return 0;
@@ -522,9 +453,7 @@ netmon_try_readd_removed_path(platform_ctx_t *p, const char *ifname)
             return 0;
         }
 
-        /* Activation confirmed — arm the read event so packets are read
-         * from the new socket. If that fails, the path would live in the
-         * library with no RX: give it back like a failed activation. */
+        /* Without a read event the path would have no RX: give it back. */
         if (platform_path_arm(s) < 0) {
             LOG_WRN("%s: read event setup failed on %s; path rolled back", netmon_log_tag,
                     ifname);
@@ -542,15 +471,11 @@ netmon_try_readd_removed_path(platform_ctx_t *p, const char *ifname)
     return 0;
 }
 
-/* Shared decision tail of the DELADDR handlers (event parsing stays with
- * the platform): drop as ADDR_REMOVED only when tracked, still
- * up-and-running, and definitely address-less. */
+/* Contract in netmon_common.h. */
 void
 netmon_on_addr_removed(platform_ctx_t *p, const char *ifname, sa_family_t af)
 {
-    /* Cheap tracked-path match before the getifaddrs() enumeration: on
-     * hosts with container/veth churn every unrelated DELADDR would
-     * otherwise pay a full address-table walk inside the event loop. */
+    /* Cheap match first: container/veth churn sends many unrelated DELADDRs. */
     int tracked = 0;
     for (int i = 0; i < p->n_paths; i++) {
         if (strcmp(p->paths[i].iface, ifname) == 0) {
@@ -565,30 +490,14 @@ netmon_on_addr_removed(platform_ctx_t *p, const char *ifname, sa_family_t af)
     netmon_drop_paths_by_ifname(p, ifname, MQVPN_PLATFORM_REASON_ADDR_REMOVED);
 }
 
-/* Periodically re-add platform slots whose previous library incarnation is
- * CLOSED or no longer listed (path_readd.h) once their interface is up;
- * slots that still own a socket and read CLOSED are reactivated instead.
- * Fires every RECOVER_INTERVAL_SEC.
+/* Every RECOVER_INTERVAL_SEC: re-add the slots path_readd_candidate()
+ * accepts once their interface is up, and retry reactivating CLOSED slots
+ * that still own a socket. Holds no lifecycle state: it reads the library's
+ * path list each time; recover_failures only bounds retries.
  *
- * Spec sec 3.4 "Stateless Platforms" compliance: this handler holds NO
- * lifecycle state — it queries the library via mqvpn_client_get_paths()
- * each tick and acts on the public path list. A slot's recover_failures is pure
- * backpressure to bound the busy-loop on transient xquic errors — not a
- * state mirror.
- *
- * Why this timer is necessary: on carrier loss/restore the kernel emits
- * a single link event with the running flag toggled — IP/admin state
- * don't change, so no address event follows. If the one-shot
- * netmon_try_readd_removed_path() driven by that single event fails
- * synchronously (e.g. the interface has no route to the server yet, or
- * the previous CLOSED_DROPPED slot hasn't drained xquic-side fields),
- * there is no further event to retry on. The library's
- * tick_drive_retry_timer only services CREATE_WAIT/DEGRADED, not
- * CLOSED_DROPPED — so a platform-side periodic poll is the only way
- * to recover.
- *
- * Pre-filters on link state + IP so we don't burn syscalls
- * (socket/bind/pin) when the interface is still down. */
+ * Needed because carrier restore is a single link event: if the re-add it
+ * triggers fails (no route yet, old slot not drained), nothing retries, and
+ * the library's retry timer does not service CLOSED_DROPPED. */
 void
 recover_dropped_paths_cb(evutil_socket_t fd, short what, void *arg)
 {
@@ -596,10 +505,7 @@ recover_dropped_paths_cb(evutil_socket_t fd, short what, void *arg)
     (void)what;
     platform_ctx_t *p = (platform_ctx_t *)arg;
 
-    /* Platform hook: Darwin runs its drop-capable route_resync here (xnu's
-     * routing socket has no overflow signal, so the reconcile can only be
-     * timer-driven, and drops must land before the scan below re-evaluates
-     * library state). Returns nonzero when it may have queued work. */
+    /* Darwin's resync may drop paths; it must land before the scan below. */
     int pre_scan_dropped = netmon_platform_pre_scan(p);
 
     mqvpn_path_info_t pinfo[MQVPN_MAX_PATHS];
@@ -607,10 +513,7 @@ recover_dropped_paths_cb(evutil_socket_t fd, short what, void *arg)
     pinfo[0].struct_size = sizeof(pinfo[0]); /* array stride */
     int n = 0;
     if (mqvpn_client_get_paths(p->client, pinfo, MQVPN_MAX_PATHS, &n) != MQVPN_OK) {
-        /* If the pre-scan may have dropped paths (queuing PATH_ABANDON
-         * inside xquic), drive the engine before re-arming so those frames
-         * don't wait for an unrelated timer. A bare re-arm is safe only
-         * when no pre-scan work happened (the Linux case). */
+        /* Send the PATH_ABANDONs the pre-scan may have queued. */
         if (pre_scan_dropped) {
             mqvpn_client_tick(p->client);
             schedule_next_tick(p);
@@ -623,13 +526,9 @@ recover_dropped_paths_cb(evutil_socket_t fd, short what, void *arg)
         if (s->removed) continue; /* removed through the control API */
         if (s->recover_failures >= PATH_RECOVER_FAILURE_LIMIT) continue;
         if (s->fd >= 0) {
-            /* CLOSED_RECOVERABLE slots (with a socket) are normally
-             * reactivated by one-shot address/link events. A route appearing
-             * emits neither, and the route gate may have swallowed the
-             * original event — so the timer must also retry reactivate.
-             * netmon_try_reactivate_by_ifname re-checks lib state and the
-             * lib rejects wrong states with INVALID_STATE, so this is
-             * idempotent. */
+            /* A CLOSED slot with a socket is normally reactivated by an
+             * address or link event, but a new route emits neither and the
+             * route gate may have eaten the event, so retry here too. */
             for (int j = 0; j < n; j++) {
                 if (pinfo[j].handle == s->handle &&
                     pinfo[j].status == MQVPN_PATH_CLOSED) {
@@ -645,9 +544,6 @@ recover_dropped_paths_cb(evutil_socket_t fd, short what, void *arg)
             continue;
         }
 
-        /* The event path's re-add decision (path_readd.h): a handle the
-         * library no longer lists was recycled for another path and is a
-         * candidate too. */
         if (!path_readd_candidate(0, s->recover_failures, PATH_RECOVER_FAILURE_LIMIT,
                                   s->handle, pinfo, n))
             continue;
@@ -656,13 +552,9 @@ recover_dropped_paths_cb(evutil_socket_t fd, short what, void *arg)
         if (!netmon_iface_is_up_and_running(ifname)) continue;
         if (netmon_iface_has_usable_ip(ifname, p->server_addr.ss_family) != 1) continue;
         if (iface_has_route_to_server(ifname, &p->server_addr) == 0) {
-            /* First block + every 10th (≈30s at the 3s poll). The message
-             * wording is grepped by scripts/ci_e2e/run_route_gate_test.sh and
-             * run_readd_recycled_slot_test.sh. Each needs the first block's
-             * line within its 15s / 10s wait and fails without it, so
-             * rewording the line, or not logging the first block, fails both
-             * e2es. Their GATE_PATTERNs hardcode the "netlink:" prefix, so
-             * only the Linux rendering is covered today. */
+            /* First block, then every 10th (about 30 s). e2e marker:
+             * run_route_gate_test.sh and run_readd_recycled_slot_test.sh
+             * need the first block's line (Linux "netlink:" rendering). */
             if (s->route_gate_blocked++ % 10 == 0)
                 LOG_WRN("%s: %s has a usable address but no route to "
                         "the server — re-add deferred until a route appears",
@@ -671,25 +563,15 @@ recover_dropped_paths_cb(evutil_socket_t fd, short what, void *arg)
         }
         s->route_gate_blocked = 0;
 
-        /* netmon_try_readd_removed_path scans by ifname, finds this slot
-         * through the same decision, and either succeeds (resets the
-         * counter) or fails. Only failures after add_path() has returned a
-         * handle count toward the limit: a failed activation goes through
-         * recovery_rollback (transient bumps the counter, permanent
-         * saturates it), and a failed read-event arm bumps it directly.
-         * Every earlier exit (the gates, get_paths, socket open, iface pin,
-         * transport ctx, add_path() < 0) leaves it untouched, so those never
-         * exhaust the budget. Multiple slots sharing one ifname are handled
-         * by try_readd's internal loop. */
+        /* Only failures after add_path() returned a handle count toward the
+         * limit (recovery_rollback, a failed read-event arm); earlier exits
+         * never exhaust it. */
         if (netmon_try_readd_removed_path(p, ifname))
             LOG_INF("%s: timer re-added path %s after carrier-up failure", netmon_log_tag,
                     ifname);
     }
 
-    /* The re-add above may have created a path (queuing a PATH_CHALLENGE
-     * inside xquic) — drive the engine and re-arm the tick from the
-     * engine's new wakeup request, exactly as on_socket_read does.
-     * Without this the queued frames wait for an unrelated timer. */
+    /* A re-add queues a PATH_CHALLENGE: tick now, as on_socket_read does. */
     mqvpn_client_tick(p->client);
     schedule_next_tick(p);
 

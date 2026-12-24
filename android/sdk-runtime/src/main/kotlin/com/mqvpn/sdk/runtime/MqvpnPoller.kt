@@ -9,30 +9,21 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /**
- * tick()-driven [MqvpnExecutor] on ONE dedicated thread — the engine thread
- * libmqvpn's tick-thread contract needs (a coroutine on a shared dispatcher
- * gives mutual exclusion, not thread affinity).
+ * [MqvpnExecutor] on one dedicated engine thread: libmqvpn needs thread
+ * affinity, which a coroutine on a shared dispatcher does not give.
  *
- * Each loop iteration:
- *   1. Drain the task queue — every enqueued API call, in order
- *   2. Call [tickFn] (clientTick)
- *   3. Call [interestFn] → [nextTimerMs, isIdle] (whether the TUN may be
- *      read, the native reactor asks the library itself, inside the wait)
- *   4. [Waiter.await] until nextTimerMs, I/O or a wake — path receive and
- *      the TUN read happen inside, on this thread
- *   5. Report every bad fd the waiter found to [onBadFd]
+ * Each iteration: run the queued tasks, [tickFn], [interestFn] →
+ * [nextTimerMs, isIdle], [Waiter.await] (path and TUN receive happen inside),
+ * then report the waiter's bad fds to [onBadFd]. Idle waits are capped at 25 s.
  *
- * Idle: the wait extends to at most 25 s (power saving).
+ * [stop] is atomic with the queue: the finalizer is the last task, later
+ * tasks are refused, and the thread frees the waiter itself after the loop,
+ * so a timed-out join cannot cause a use-after-free.
  *
- * Shutdown ([stop]) is atomic with the queue: the finalizer is the last task,
- * later tasks are refused, and the thread frees the waiter itself after the
- * loop, so a bounded join can never leave a use-after-free behind.
- *
- * If the engine thread dies from an uncaught Throwable, calls already queued
- * are not resumed, later calls are refused, a later [stop] runs no finalizer,
- * and the waiter is left open (a reactor still holding a session's paths must
- * not be freed); on Android an uncaught throwable on any thread ends the
- * process (the default handler), as it did with the old coroutine poller.
+ * If the thread dies from an uncaught Throwable, queued calls are not
+ * resumed, later calls are refused, [stop] runs no finalizer, and the waiter
+ * stays open (its reactor may still hold paths). On Android the default
+ * handler then ends the process.
  */
 class MqvpnPoller(
     private val waiter: Waiter,
@@ -154,11 +145,8 @@ class MqvpnPoller(
             })
             thread
         }
-        // Until the finalizer has run the loop keeps the waiter open, so this
-        // wake reaches it. If the thread already ran it and exited, the waiter
-        // is closed and the wake is a no-op (the Waiter contract;
-        // NativeReactorWaiter's wake takes the lock its close() takes). If the
-        // thread died instead, the waiter was left open and nobody hears the wake.
+        // The waiter is open until the finalizer has run; after the thread
+        // closed it, wake is a no-op (Waiter contract).
         waiter.wake()
         if (t != null && t !== Thread.currentThread()) {
             t.join(JOIN_TIMEOUT_MS)

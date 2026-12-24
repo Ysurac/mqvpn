@@ -504,7 +504,7 @@ run_trace(int t)
         }
         if (rec.tunnel_ready) tunnel_seen = 1;
 
-        /* ── Checks (§6.5.3) ── */
+        /* ── Checks ── */
         const int probe = st->op >= MBT_PROBE_TICK;
         const path_entry_t *p = NULL;
         if (c) {
@@ -618,7 +618,7 @@ run_trace(int t)
     }
 
     g_step = NULL;
-    if (c) mqvpn_client_destroy(c); /* clean-up, not checked (§6.5.4) */
+    if (c) mqvpn_client_destroy(c); /* clean-up, not checked */
     g_c = NULL;
     return (int)fails;
 }

@@ -154,7 +154,7 @@ let hyParsed = HybridSettings(providerConfiguration: hyBool)!
 check(hyParsed.enabled == false, "int-backed enabled rejected (isBool strict)")
 check(hyParsed.tcpMode == 2, "bool-backed mode clamps to auto")
 
-// ── TunnelSessionCoordinator (spec D6) ──────────────────────────────────
+// ── TunnelSessionCoordinator ────────────────────────────────────────────
 // Reason codes pinned here: -10 CLOSED / -6 PROTOCOL transient; -4 TLS /
 // -5 AUTH / anything else terminal.
 typealias TC = TunnelSessionCoordinator<Int>
@@ -263,8 +263,8 @@ check(c17.handle(.closed(reason: -10)) == [], "terminal: closed inert")
 check(c17.handle(.startFailed(code: -3)) == [], "terminal: startFailed inert")
 check(c17.handle(.stopRequested) == [], "terminal: stop inert")
 
-// ── SystemTrust (spec D9): rejection paths only; acceptance of a real CA
-// chain is the on-device gate G-t1 ──────────────────────────────────────
+// ── SystemTrust: rejection paths only; accepting a real CA chain is
+// checked on device ─────────────────────────────────────────────────────
 check(SystemTrust.evaluate(chain: [], hostname: "example.com") == false,
       "empty chain rejected")
 check(SystemTrust.evaluate(chain: [Data([0x30, 0x00])], hostname: "example.com") == false,
@@ -280,7 +280,7 @@ let tdDER = Data(base64Encoded: tdB64)!
 check(SystemTrust.evaluate(chain: [tdDER], hostname: "mqvpn-test") == false,
       "self-signed leaf rejected")
 
-// ── Insecure defaults OFF (spec D10) ────────────────────────────────────
+// ── Insecure defaults OFF ───────────────────────────────────────────────
 check(ServerSettings.emptyDraft.insecure == false, "emptyDraft defaults to Insecure OFF")
 
 // ── EventLog: a transient stale CLOSED path must not fabricate churn ──────

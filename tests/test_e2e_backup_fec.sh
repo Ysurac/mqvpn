@@ -6,11 +6,11 @@
 # Verifies:
 #   1. mqvpn server + client both start with Scheduler=backup_fec, connection
 #      establishes, ping succeeds.
-#   2. Compatibility scenario: client=backup_fec / server=wlb still connects
-#      (FEC negotiation just disables silently — see plan Open Items).
+#   2. Compatibility: client=backup_fec / server=wlb still connects
+#      (FEC is not negotiated and stays off).
 #
-# Requires: root (TUN + netns). Not added to CI; use perf-weekly.yml for
-# automated bench coverage instead.
+# Requires: root (TUN + netns). Not in CI; perf-weekly.yml runs
+# scripts/ci_benchmarks/ci_bench_backup_fec.sh instead.
 #
 # Run manually:
 #   sudo bash tests/test_e2e_backup_fec.sh [path/to/mqvpn]
@@ -106,13 +106,11 @@ test_backup_fec_emits_repairs() {
     bench_setup_netns
     BENCH_SCHEDULER="backup_fec"
 
-    # bench_start_vpn_server takes no log-path argument; it redirects to the
-    # shell's stdout.  We call it to generate the PSK and TLS cert/key in
-    # _BENCH_WORK_DIR, then kill the server it started and restart it with
-    # explicit log capture so we can grep fec_send= afterwards.
+    # bench_start_vpn_server is used only to create the PSK and cert in
+    # _BENCH_WORK_DIR; the server is then restarted with its log captured so
+    # fec_send= can be grepped.
     bench_start_vpn_server
 
-    # Kill the server spawned by the helper and re-launch with log capture.
     kill "$_BENCH_SERVER_PID" 2>/dev/null || true
     wait "$_BENCH_SERVER_PID" 2>/dev/null || true
 
@@ -148,9 +146,8 @@ test_backup_fec_emits_repairs() {
         ip netns exec "$NS_CLIENT" ping -c 200 -i 0.02 "$TUNNEL_SERVER_IP" >/dev/null 2>&1 || true
     fi
 
-    # Trigger graceful close on the client so the server flushes conn stats
-    # (svr_log_conn_stats is only called from cb_h3_conn_close or the loss
-    # checkpoint; see cb_h3_conn_close / cb_dgram_lost in mqvpn_server.c).
+    # Close the client gracefully so the server logs svr_log_conn_stats
+    # (called from cb_h3_conn_close and cb_dgram_lost).
     if [[ -n "$_BENCH_CLIENT_PID" ]]; then
         kill -TERM "$_BENCH_CLIENT_PID" 2>/dev/null || true
         # Give xquic time to send CONNECTION_CLOSE and the server to log stats

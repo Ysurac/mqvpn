@@ -20,10 +20,8 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * DataStore-Preferences-backed persistence for [DemoSettings]. Each field
- * maps to its own preference key; a missing key falls back to that field's
- * [DemoSettings] default, so partial or never-written stores still produce a
- * fully-populated model.
+ * DataStore persistence for [DemoSettings], one preference key per field. A
+ * missing key reads as that field's default.
  */
 @Singleton
 class SettingsRepository @Inject constructor(
@@ -54,6 +52,7 @@ class SettingsRepository @Inject constructor(
         val BACKUP_PATHS = stringSetPreferencesKey("backup_paths")
         val SERVER_PIN = stringPreferencesKey("server_pin")
         val PMTUD = booleanPreferencesKey("pmtud")
+        val DNS_SERVERS = stringPreferencesKey("dns_servers")
         val SCHEMA = intPreferencesKey("settings_schema_version")
     }
 
@@ -61,11 +60,9 @@ class SettingsRepository @Inject constructor(
         private const val SCHEMA_VERSION = 1
 
         /**
-         * v0 -> v1: builds up to 0.16.0 shipped with the Insecure toggle ON
-         * by default, so every saved store carries insecure=true even when
-         * the user never touched the toggle. Drop the key once so those
-         * stores fall back to the secure default; the version stamp makes a
-         * later explicit opt-in stick.
+         * v0 -> v1: builds up to 0.16.0 defaulted Insecure to ON, so old
+         * stores carry insecure=true. Drop the key once to fall back to the
+         * secure default; the version stamp keeps a later opt-in.
          */
         val MIGRATIONS: List<DataMigration<Preferences>> = listOf(
             object : DataMigration<Preferences> {
@@ -111,6 +108,7 @@ class SettingsRepository @Inject constructor(
                 backupPaths = prefs[Keys.BACKUP_PATHS] ?: defaults.backupPaths,
                 serverPin = prefs[Keys.SERVER_PIN] ?: defaults.serverPin,
                 pmtud = prefs[Keys.PMTUD] ?: defaults.pmtud,
+                dnsServers = prefs[Keys.DNS_SERVERS] ?: defaults.dnsServers,
             )
         }
 
@@ -138,6 +136,7 @@ class SettingsRepository @Inject constructor(
             prefs[Keys.SCHEDULER] = newSettings.scheduler
             prefs[Keys.BACKUP_PATHS] = newSettings.backupPaths
             prefs[Keys.PMTUD] = newSettings.pmtud
+            prefs[Keys.DNS_SERVERS] = newSettings.dnsServers
         }
     }
 }

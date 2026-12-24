@@ -6,12 +6,9 @@
 # executed): `source "$(dirname "$0")/e2e_lib.sh"` — same idiom as
 # sanitizer_check.sh.
 #
-# Consumers are the ci_e2e drivers whose wait helpers were byte-identical
-# copies (one pair had already drifted cosmetically before extraction).
-# Deliberate NON-consumers, left with their local definitions:
-#   - run_dellink_test.sh: case-insensitive grep (-qiE) variant;
-#   - tests/test_e2e_*.sh: a different default timeout (40s).
-# Fold those in only by preserving their exact semantics.
+# Not used by run_dellink_test.sh (case-insensitive -qiE grep) or
+# tests/test_e2e_*.sh (40s default timeout); fold them in only by keeping
+# those semantics.
 
 # wait_for_log <log_file> <extended-regex> [timeout_sec=15]
 # Polls once per second until the pattern appears anywhere in the file.
@@ -30,14 +27,11 @@ wait_for_log() {
 }
 
 # wait_for_log_after <log_file> <extended-regex> <start_line> [timeout_sec=15]
-# Like wait_for_log, but only matches in lines AFTER line number
-# <start_line> — for asserting that an event re-occurs after a marker
-# (e.g. a second re-add after a second flap) rather than matching the
-# first occurrence again.
-# G19 note: `tail | grep -q` is safe here because no consumer runs under
-# `set -o pipefail` (they use set -e/-eu); under pipefail an early-exiting
-# grep can SIGPIPE the writer and turn a match into a spurious timeout —
-# if a pipefail script ever adopts this lib, rework the pipe first.
+# Like wait_for_log, but only matches lines after <start_line>, to see an
+# event recur after a marker rather than re-matching the first one.
+# `tail | grep -q` is safe only because no consumer sets pipefail: under it,
+# an early-exiting grep can SIGPIPE the writer and turn a match into a
+# timeout. Rework the pipe before a pipefail script sources this.
 wait_for_log_after() {
     local log_file="$1" pattern="$2" start_line="$3" timeout="${4:-15}"
     local elapsed=0

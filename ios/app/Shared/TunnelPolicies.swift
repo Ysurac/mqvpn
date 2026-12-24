@@ -2,6 +2,11 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 /// One group of keys in NETunnelProviderProtocol.providerConfiguration. The
 /// container merges every section into one dict, so a new section is one
@@ -167,6 +172,54 @@ struct PacketSizeSettings: Equatable, ProviderConfigSection {
 
     func merged(into dict: inout [String: Any]) {
         dict[Key.pmtud] = NSNumber(value: pmtud)
+    }
+}
+
+/// The resolvers the tunnel hands to iOS; [] = `defaults`.
+struct TunnelDNSSettings: Equatable, ProviderConfigSection {
+    static let defaults = ["1.1.1.1", "8.8.8.8"]
+    static let maxServers = 4             // MQVPN_CONFIG_MAX_DNS
+
+    var servers: [String] = []
+
+    /// What the tunnel uses.
+    var effective: [String] { servers.isEmpty ? Self.defaults : servers }
+
+    private enum Key {
+        static let servers = "dnsServers"
+    }
+
+    init(servers: [String] = []) { self.servers = servers }
+
+    init(providerConfiguration dict: [String: Any]?) {
+        self.init(servers: dict?[Key.servers] as? [String] ?? [])
+    }
+
+    func merged(into dict: inout [String: Any]) {
+        dict[Key.servers] = servers
+    }
+
+    /// Comma-separated addresses in order, empty items skipped as in the config
+    /// file's `DNS =`; nil when any item is not usable.
+    static func parse(_ text: String) -> [String]? {
+        let items = text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        return items.count <= maxServers && items.allSatisfy(isUsable) ? items : nil
+    }
+
+    /// An IPv4 or IPv6 literal, not a loopback or unspecified one (Android's
+    /// VpnService refuses those too).
+    private static func isUsable(_ s: String) -> Bool {
+        // Darwin's inet_pton takes a zone, and it stops at a NUL.
+        if s.contains("%") || s.utf8.contains(0) { return false }
+        var b = [UInt8](repeating: 0, count: 16)
+        if inet_pton(AF_INET, s, &b) == 1 { return usableV4(b[0..<4]) }
+        guard inet_pton(AF_INET6, s, &b) == 1 else { return false }
+        if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xff && b[11] == 0xff { return usableV4(b[12..<16]) }
+        return !(b[0..<15].allSatisfy { $0 == 0 } && b[15] <= 1)
+    }
+
+    private static func usableV4(_ b: ArraySlice<UInt8>) -> Bool {
+        b.first != 127 && !b.allSatisfy { $0 == 0 }
     }
 }
 

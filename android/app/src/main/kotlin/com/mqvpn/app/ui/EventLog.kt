@@ -8,11 +8,10 @@ import com.mqvpn.sdk.core.model.PathInfo
 import kotlin.reflect.KClass
 
 /**
- * One sparse, info-level event derived from a state/path snapshot diff.
- * Path/status fields stay raw (ints, not display strings) so coloring is the
- * view's job; [Kind.CoreState.label] carries the state subclass's simple
- * name, which the demo UI renders directly. Keeping the event free of any
- * Android/Compose dependency lets the diff logic be exercised in isolation.
+ * One event derived from a state/path snapshot diff. Status fields stay raw
+ * ints so coloring is the view's job; [Kind.CoreState.label] is the state
+ * subclass's simple name. No Android/Compose dependency, so the diff logic
+ * is testable on the JVM.
  */
 data class LogEvent(val time: Long, val kind: Kind) {
     sealed interface Kind {
@@ -40,22 +39,16 @@ internal fun eventText(kind: LogEvent.Kind): String = when (kind) {
 }
 
 /**
- * View-independent event log: diffs consecutive [MqvpnState]/[PathInfo]
- * snapshots into the sparse event classes the dashboard shows (core-state
- * change, path add/remove/status-change, error, reconnect) and keeps a
- * fixed newest-first ring buffer.
+ * Diffs consecutive [MqvpnState]/[PathInfo] snapshots into the events the
+ * dashboard shows and keeps a newest-first ring buffer of [capacity].
  *
- * Core-state rows are deduplicated by *kind* (`state::class`), not instance
- * equality, so repeated emissions of the same state subtype (e.g. two
- * [MqvpnState.Connected] snapshots with different payloads) log once.
- * [MqvpnState.Error] and [MqvpnState.Reconnecting] additionally emit a
- * payload event on every ingestion, independent of that dedup.
+ * Core-state rows are deduplicated by kind (`state::class`), so two
+ * [MqvpnState.Connected] with different payloads log once. [MqvpnState.Error]
+ * and [MqvpnState.Reconnecting] also log their payload on every ingestion.
  *
- * While the most recently ingested state kind is [MqvpnState.Disconnected]
- * or [MqvpnState.Error], [ingestPaths] is a no-op: this gates against
- * phantom path re-adds during async teardown, when the platform may still
- * deliver a stale path snapshot after the core has already reported the
- * tunnel down.
+ * While the last state kind is [MqvpnState.Disconnected] or
+ * [MqvpnState.Error], [ingestPaths] is a no-op: a stale path snapshot after
+ * teardown must not re-add paths.
  */
 class EventLog(private val capacity: Int = 20) {
 
@@ -68,9 +61,7 @@ class EventLog(private val capacity: Int = 20) {
     val events: List<LogEvent>
         get() = _events.toList()
 
-    // Seeded with Disconnected: a fresh log starts in the same "gated,
-    // nothing to say yet" posture as an explicit initial Disconnected state,
-    // so the very first ingestState(Disconnected) is a no-op.
+    // Seeded with Disconnected, so a first ingestState(Disconnected) is a no-op.
     private var lastStateKind: KClass<out MqvpnState> = MqvpnState.Disconnected::class
 
     private val pathBaseline = mutableMapOf<Long, PathSnapshot>()

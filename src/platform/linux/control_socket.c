@@ -82,19 +82,7 @@
 #include "log.h"
 
 #include <event2/event.h>
-#include "mqvpn_internal.h" /* mqvpn_server_scheduler_label,
-                               mqvpn_path_state_label,
-                               mqvpn_internal_fec_stats_t (carries mp_state_label),
-                               mqvpn_server_get_client_fec_stats,
-                               mqvpn_server_get_all_fec_stats,
-                               mqvpn_server_get_reorder_stats,
-                               mqvpn_reorder_stats_t (via reorder.h),
-                               mqvpn_internal_client_reinject_t,
-                               mqvpn_server_get_client_reinject,
-                               mqvpn_internal_client_sched_t,
-                               mqvpn_server_get_client_sched,
-                               mqvpn_internal_client_dedup_t,
-                               mqvpn_server_get_client_dedup */
+#include "mqvpn_internal.h" /* the server's internal stats getters and labels */
 
 #include <stdlib.h>
 #include <string.h>
@@ -484,13 +472,9 @@ ctrl_cmd_get_stats(yyjson_val *req, char *resp, size_t resp_len, ctrl_socket_t *
     ok &= yyjson_mut_obj_add_uint(doc, root, "dgram_lost", st.dgram_lost);
     ok &= yyjson_mut_obj_add_uint(doc, root, "dgram_acked", st.dgram_acked);
     ok &= json_stats_add_hybrid(doc, root, &st);
-    /* udp_tx_* from the library (it issues those sends); udp_rx_* from the
-     * platform's transport getter (RX offload never crosses the library
-     * ABI). datagrams/sends and datagrams/receives are the achieved
-     * batching and coalescing factors — 1.0 means every datagram cost
-     * its own syscall, which the one-shot "udp-gso:"/"udp-gro:" startup
-     * markers cannot distinguish because they only report the kernel
-     * capability probe. */
+    /* udp_tx_* from the library, udp_rx_* from the transport getter.
+     * datagrams/sends and datagrams/receives are the achieved batching and
+     * coalescing factors (the startup markers only report the capability). */
     ok &= json_stats_add_udp_tx(doc, root, &st);
     ok &= yyjson_mut_obj_add_uint(doc, root, "udp_rx_receives", rx_receives);
     ok &= yyjson_mut_obj_add_uint(doc, root, "udp_rx_datagrams", rx_datagrams);
@@ -606,9 +590,7 @@ ctrl_cmd_get_status(yyjson_val *req, char *resp, size_t resp_len, ctrl_socket_t 
         for (int p = 0; p < ci->n_paths; p++) {
             mqvpn_path_stats_t *ps = &ci->paths[p];
 
-            /* Emit 0 on mismatch/absence (index out of range, or no path_id
-             * match within reinj[i]) rather than skipping the field — every
-             * path object keeps the same shape. */
+            /* 0 when there is no match: every path object keeps one shape. */
             uint64_t reinject_tx_bytes = 0;
             if (i < n_reinj) {
                 mqvpn_internal_client_reinject_t *re = &reinj[i];
@@ -748,10 +730,7 @@ ctrl_cmd_get_all_fec_stats(yyjson_val *req, char *resp, size_t resp_len,
     mqvpn_server_t *server = cs->server;
     platform_ctx_t *cli_ctx = cs->cli_ctx;
     (void)req;
-    /* Bulk variant collapsing the per-user N+1 RPC pattern in scrapers
-     * (Prometheus exporter) to a single call. Same XQC_ENABLE_FEC guard
-     * as get_fec_stats — we surface "fec not built" so the consumer can
-     * stop probing for the rest of the scrape. */
+    /* get_fec_stats for every client in one call (for scrapers). */
     mqvpn_internal_fec_entry_t entries[MQVPN_ADDR_POOL_MAX];
     int n;
 
@@ -776,9 +755,8 @@ ctrl_cmd_get_all_fec_stats(yyjson_val *req, char *resp, size_t resp_len,
         if (n < 0) return ctrl_error(resp, resp_len, "fec not built");
     }
 
-    /* Field name parity with get_status: "n_clients" + "clients[]". A
-     * connected user IS a client in mqvpn nomenclature; "users" is used
-     * by list_users for the registered auth-table users (a superset). */
+    /* "n_clients" + "clients[]" as in get_status; "users" (list_users) means
+     * the configured users. */
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);

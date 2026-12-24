@@ -183,7 +183,17 @@ struct SettingsScreen: View {
                                   onOpen: { onNavigate(.hybrid) })
                         ToggleRow(title: "Adjust packet size automatically",
                                   caption: "For networks that drop large packets. The server must have PMTUD on too.",
-                                  isOn: form.binding(\.packetSize.pmtud), enabled: editable, last: true)
+                                  isOn: form.binding(\.packetSize.pmtud), enabled: editable)
+                        FieldBox(label: "DNS servers",
+                                 note: errors[.dnsServers] ?? "IPv4 or IPv6 addresses, comma-separated. Leave empty for the default.",
+                                 noteIsError: errors[.dnsServers] != nil) {
+                            CommitField(label: "DNS servers",
+                                        placeholder: TunnelDNSSettings.defaults.joined(separator: ", "),
+                                        value: s.dnsServersText, epoch: form.inputEpoch, enabled: editable,
+                                        keyboard: .numbersAndPunctuation) { t, at in
+                                form.update(inputAt: at) { $0.dnsServersText = t }
+                            }
+                        }.padding(.vertical, 8)
                     }
                 }
             }

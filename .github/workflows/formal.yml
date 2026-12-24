@@ -1,23 +1,19 @@
 name: Formal
 
-# The TLA+ models, the transition oracle generated from them, and the CBMC
-# harnesses (formal/README.md). The exhaustive oracle test itself
-# (test_path_slot_oracle) is a unit test and runs with ctest in ci.yml's
-# build, sanitizer, msan and hybrid-egress-off jobs, as is the client-glue
-# test (test_path_slot_mbt); this workflow checks the models and catches an
-# oracle or a trace table that was not regenerated after a model change.
-# Path-filtered: never make it a required check (it stays pending on PRs that
-# do not touch these paths).
+# The TLA+ models, the oracle generated from them, and the CBMC harnesses
+# (formal/README.md). The oracle, mbt and path table sequence unit tests run
+# with ctest in ci.yml; this checks the models and catches an oracle or trace
+# table not regenerated after a model change. Of the path table model it
+# checks only the small configurations in run_tlc.sh all; the larger ones
+# (table, table-live, table-deep) are run by hand. Path-filtered: never make
+# it a required check.
 
 on:
   push:
     branches: [main, dev]
-    # src/path_state_machine.c, tests/test_path_slot_oracle.c, formal/** and
-    # this file, plus every header under src/ and include/: an
-    # over-approximation of the include closure of the FSM, the CBMC harness
-    # and the unit test, so a newly included header under src/, include/ or
-    # formal/ cannot escape the filter. The push and pull_request lists must
-    # stay identical (no YAML anchors).
+    # Every header under src/ and include/ over-approximates the include
+    # closure of the FSM, the harness and the test. Keep the push and
+    # pull_request lists identical (no YAML anchors).
     paths:
       - 'formal/**'
       - 'src/path_state_machine.c'
@@ -81,7 +77,7 @@ jobs:
             exit 1
           fi
 
-      - name: TLC (parse, safety, liveness, oracle, client-glue traces)
+      - name: TLC (parse, safety, liveness, oracle, client-glue traces, small path table)
         env:
           TLA2TOOLS_JAR: ${{ runner.temp }}/tla2tools.jar
         run: formal/run_tlc.sh all

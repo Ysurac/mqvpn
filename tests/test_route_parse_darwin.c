@@ -2,24 +2,17 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 /*
- * test_route_parse_darwin.c — canned-output unit tests for
- * mqvpn_parse_route_get_output() (src/platform/darwin/routing.c).
+ * test_route_parse_darwin.c — mqvpn_parse_route_get_output()
+ * (src/platform/darwin/routing.c) on canned `route -n get` text; no route(8)
+ * run, no network I/O.
  *
- * Runs unprivileged: the parser is a pure string-to-string function, fed
- * canned `route -n get` text — no `route(8)` invocation, no network I/O.
+ * Case (a) is real output from macOS 26.5 (arm64); (b)-(l) are synthetic
+ * cases for the gateway IP-vs-non-IP classification (link#N, lladdr, zoned
+ * v6, length guards).
  *
- * Case (a) is REAL `route -n get <server>` output captured on macOS 26.5
- * (arm64); the remaining cases (b)-(l) are synthetic edge cases probing the
- * gateway IP-vs-non-IP classification (link#N / lladdr / zoned v6 / length
- * guards), which is independent of exact route(8) framing. See the block
- * comment above mqvpn_parse_route_get_output() in routing.c.
- *
- * Assertions are discriminating (which vector, actual vs expected) on
- * purpose: the darwin CI job is the ONLY executor of this test, so an
- * ambiguous failure costs a full CI round trip to diagnose. The gw/ifc
- * output buffers are re-poisoned before every parser call so each vector
- * discriminates independently of case ordering (a stale-buffer bug in the
- * parser can't be masked by a previous vector's output).
+ * Only the darwin CI job runs this test, so each failure names the vector and
+ * the actual vs expected value. The output buffers are re-poisoned before
+ * every call so a stale-buffer bug cannot hide behind the previous vector.
  */
 #include "platform_internal.h" /* mqvpn_parse_route_get_output — real
                                 * prototype, so a signature change in
@@ -67,12 +60,9 @@ main(void)
     char ifc[IFNAMSIZ];
     int rc;
 
-    /* (a) v4 gateway + interface, REAL `route -n get <server_ip>` output
-     * captured on macOS 26.5 (arm64) — an off-link server reached via the
-     * default route: note the extra "mask:" line and the trailing
-     * recvpipe/sendpipe metrics table (a header row + a values row, both
-     * colon-free so the parser skips them). Verifies the parser tolerates
-     * real route(8) framing, not just the minimal shape. */
+    /* (a) v4 gateway + interface, real output for an off-link server via the
+     * default route: an extra "mask:" line and a trailing recvpipe/sendpipe
+     * table (two colon-free rows the parser skips). */
     {
         const char *in = "   route to: 160.251.143.149\n"
                          "destination: default\n"

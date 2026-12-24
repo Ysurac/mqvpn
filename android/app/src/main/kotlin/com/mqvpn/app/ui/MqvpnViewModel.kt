@@ -38,17 +38,10 @@ class MqvpnViewModel(
     private val nanoClock: () -> Long,
 ) : ViewModel() {
 
-    // Primary constructor takes clock/nanoClock as immutable vals so they
-    // are set before init{} launches the collectors below — a `var`
-    // mutated by a secondary constructor's body runs AFTER init{} on the
-    // primary constructor, which happened to work only because
-    // StandardTestDispatcher queues launched coroutines instead of running
-    // them inline; an UnconfinedTestDispatcher would start the collectors
-    // synchronously and silently observe the wall clock instead. Hilt only
-    // sees this @Inject-annotated secondary constructor, so DI is
-    // unaffected; tests use the primary constructor directly with fixed
-    // clocks. See G6: injectable-clock is a pre-approved exception, not a
-    // test-only production flag.
+    // The clocks are primary-constructor vals so they are set before init{}
+    // launches the collectors (a secondary constructor body runs after
+    // init{}). Hilt uses this constructor; tests pass fixed clocks to the
+    // primary one.
     @Inject constructor(
         manager: MqvpnManager,
         transportAvailability: TransportAvailability,

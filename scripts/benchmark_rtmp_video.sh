@@ -27,8 +27,7 @@ MQVPN="$(readlink -f "$MQVPN")"
 # sourced before preflight so it can use the common lib's constants
 # (both common files are side-effect-free at source time)
 # shellcheck source=benchmark_rtmp_common.sh
-# (run `shellcheck -x` from scripts/ cwd, per the task's verify recipe, so
-# this relative directive resolves)
+# (run `shellcheck -x` from scripts/ so this relative directive resolves)
 . "$(dirname "$0")/benchmark_rtmp_common.sh"
 
 CLIP_DIR="${RTMP_BENCH_CLIP_DIR:-$HOME/workspace/oss-speedify-proj/tools/clips}"
@@ -52,16 +51,14 @@ if command -v ffmpeg >/dev/null 2>&1; then
         ffmpeg -hide_banner -filters 2>/dev/null | awk -v f="$filt" '$0 ~ f {ok=1} END{exit !ok}' \
             || missing+=("ffmpeg ${filt} filter")
     done
-    # field-match (not substring): -encoders output's 2nd column is the
-    # exact codec name, so a substring match like /aac/ would also pass on
-    # an unrelated encoder whose name merely contains "aac".
+    # Exact match on -encoders' 2nd column: /aac/ would match any encoder
+    # whose name contains "aac".
     ffmpeg -hide_banner -encoders 2>/dev/null | awk '$2=="libx264"{f=1} END{exit !f}' \
         || missing+=("ffmpeg libx264 encoder")
     ffmpeg -hide_banner -encoders 2>/dev/null | awk '$2=="aac"{f=1} END{exit !f}' \
         || missing+=("ffmpeg aac encoder")
-    # drawtext needs either fontconfig defaults or an explicit fontfile; a
-    # missing font must fail HERE, not 40 minutes into the matrix inside
-    # compose_timeline/render_sbs.
+    # drawtext needs fontconfig defaults or an explicit fontfile; fail here,
+    # not 40 minutes in.
     if ! ffmpeg -nostdin -hide_banner -loglevel error \
             -f lavfi -i "color=c=black:s=64x64:r=1:d=0.1" \
             -vf "drawtext=text=x" -frames:v 1 -f null - >/dev/null 2>&1; then
@@ -81,14 +78,9 @@ if command -v ffmpeg >/dev/null 2>&1; then
     fi
 fi
 
-# Clip geometry/audio: compose_timeline re-encodes every session FLV and
-# slate to IDENTICAL codec params (x264/yuv420p/30fps/aac-48k-stereo) but
-# does NOT scale or synthesize audio — it trusts the clip matches the
-# 1920x1080 slates already. A non-1080p or audio-less clip would still
-# concat successfully (uniform codec params is all `-f concat` checks) and
-# silently produce a squashed/misaligned or audio-drifting timeline. Assert
-# both here, with the actual probed values, instead of discovering it in a
-# finished artifact.
+# compose_timeline neither scales nor synthesizes audio, and concat would
+# accept a wrong clip silently, so require 1920x1080 (as the slates) with
+# audio here.
 if [ -f "$CLIP" ] && command -v ffprobe >/dev/null 2>&1; then
     clip_wh=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height \
         -of csv=s=x:p=0 "$CLIP" 2>/dev/null || true)
@@ -112,10 +104,8 @@ OUT_DIR="${RTMP_BENCH_OUT:-bench_results/rtmp/tier2_$(date +%Y%m%d_%H%M%S)}"
 WORK_DIR="$(mktemp -d /tmp/rtmp-bench-video.XXXXXX)"
 PSK="rtmp-bench-video-psk"
 
-# compose_timeline's concat list uses `file '<path>'` quoting (ffmpeg concat
-# demuxer syntax): a single-quote inside OUT_DIR/WORK_DIR (e.g. an operator
-# passing RTMP_BENCH_OUT="/tmp/joe's-run") would break that quoting and
-# either fail ffmpeg or, worse, get silently misparsed. Reject it up front.
+# compose_timeline's concat list quotes paths as `file '<path>'`, so a
+# single quote in OUT_DIR/WORK_DIR would break it. Reject one up front.
 case "$OUT_DIR$WORK_DIR" in
     *"'"*)
         echo "error: OUT_DIR/WORK_DIR must not contain a single-quote (concat list uses file '<path>' quoting): OUT_DIR=$OUT_DIR WORK_DIR=$WORK_DIR"
@@ -146,8 +136,7 @@ trap cleanup EXIT
 ARMS=(direct-a mqvpn-hybrid)
 
 # cond | rate_a | netem_a | rate_b | netem_b | duration_s | flap(down:up|empty)
-# Same shaping/durations as the tier-1 driver's R1/R3 rows; R2 (burst loss)
-# and mqvpn-datagram are tier-1/internal-only and out of scope here.
+# Same shaping and durations as tier 1's R1/R3 rows.
 CONDS=(
   "R1|6mbit|delay 20ms limit 70|6mbit|delay 20ms limit 70|60|"
   "R3|12mbit|delay 10ms limit 200|12mbit|delay 30ms limit 300|120|30:60"
@@ -160,22 +149,16 @@ done
 # ---- gap + timeline composition -----------------------------------------
 
 # compute_gaps <flv-samples-csv> <name=duration-1> [<name=duration-2> ...]
-# Args after the csv are FLV basenames with their ffprobe'd MEDIA duration
-# (seconds), chronological order. Prints one inter-session gap per
-# consecutive pair on stdout; derivation to stderr (the values it derived,
-# per G19).
+# Args after the csv are FLV basenames with their ffprobe'd media duration
+# (seconds), in order. Prints one inter-session gap per consecutive pair on
+# stdout and the derived values on stderr.
 #
 # gap[i] = first_growth(next) - (first_growth(this) + media_duration(this))
 #
-# Deliberately NOT last-growth based: nginx's record module buffers writes
-# and flushes the tail when the SESSION CLOSES, and a publisher that dies
-# behind a downed link only closes when the link returns — so the file's
-# last byte growth lands at link-restore, not when media stopped (observed:
-# 28.6s of media, last growth 32s later, which collapsed a 33s dead-air
-# slate to 0.77s). first_growth + media duration marks where the media
-# actually ended on the wall clock. A growth sample is a row whose
-# total_bytes increased AND whose "newest" column names this basename
-# (record_unique grows one file at a time).
+# Not last-growth based: nginx's record module flushes the tail when the
+# session closes, which behind a downed link is only at link restore. A
+# growth sample is a row whose total_bytes increased and whose "newest"
+# column names this basename (record_unique grows one file at a time).
 compute_gaps() {
     local samples="$1"; shift
     python3 - "$samples" "$@" <<'PYEOF'
@@ -232,10 +215,9 @@ PYEOF
 }
 
 # compose_timeline <cell-dir> <out.mp4>
-# Stitches the cell's DVR FLVs (one per publish session, record_unique on)
-# into one continuous timeline, with an explicit black+silence
-# "signal lost" slate filling every inter-session gap — dead air must be
-# visible in the artifact, never silently concatenated away.
+# Stitches the cell's DVR FLVs (one per publish session) into one timeline,
+# with a black, silent "signal lost" slate filling every gap so dead air
+# stays visible.
 compose_timeline() {
     local cell="$1" out="$2"
     local dvr="$cell/dvr"
@@ -247,17 +229,10 @@ compose_timeline() {
     mapfile -t flvs < <(find "$dvr" -maxdepth 1 -name '*.flv' -printf '%T@\t%p\n' 2>/dev/null \
         | sort -n -k1,1 | cut -f2-)
 
-    # Drop stub FLVs that never received media. nginx's record module opens
-    # the file at publish START, so a reconnect attempt that connects but
-    # dies before any media arrives leaves a 0-byte FLV with no qualifying
-    # session (observed in R3: the retry landing 0.4s after flap-up races
-    # the lingering previous publisher and is rejected). Filter by SIZE,
-    # not by growth-sample ownership: at link restore three events coincide
-    # (previous session's close-flush grows total_bytes, the stub is
-    # created = newest by mtime, the next session starts), so the sampler
-    # can attribute the flush growth to the stub — observed: a 0-byte FLV
-    # owning 2 growth samples. A real session is >=0.5s of 8 Mbps
-    # (~500 KB), so a <4 KB file is unambiguously a stub.
+    # Drop stub FLVs: nginx opens the file at publish start, so a reconnect
+    # rejected before any media leaves an empty FLV. Filter by size, not by
+    # growth samples, which at link restore can be attributed to the stub. A
+    # real session is >=0.5s of 8 Mbps (~500 KB), so <4 KB is a stub.
     local kept=() f sz
     for f in "${flvs[@]}"; do
         sz=$(stat -c %s "$f")
@@ -270,16 +245,10 @@ compose_timeline() {
     flvs=("${kept[@]}")
     local flv_count=${#flvs[@]}
 
-    # "sessions that sent bytes": a session counts only if its lag.N.csv
-    # shows out_time_us advance past 0 (same "started" test rtmp_analyze.py's
-    # session_lags() uses). Chosen because it is the one signal that is
-    # unambiguously per-session (flv_samples.csv is a GLOBAL byte counter,
-    # not per-file) and directly reflects "ffmpeg actually produced encoded
-    # output for this session" rather than merely "connected". With stub
-    # FLVs filtered above, the two counts are expected to agree; a
-    # disagreement means the two data sources disagree about what happened
-    # and the cell is not trustworthy — hence the hard fail below rather
-    # than a guess.
+    # A session counts if its lag.N.csv shows out_time_us past 0 (the test
+    # rtmp_analyze.py's session_lags() uses); flv_samples.csv is a global
+    # counter, not per session. With stubs dropped the counts must agree;
+    # if not, the cell is not trustworthy and fails.
     local qualifying=0 n=1
     while [ -f "$cell/lag.$n.csv" ]; do
         if awk -F, 'NR>1 && $2+0>0 {f=1} END{exit !f}' "$cell/lag.$n.csv"; then
@@ -300,8 +269,7 @@ compose_timeline() {
     local basenames=() f
     for f in "${flvs[@]}"; do basenames+=("$(basename "$f")"); done
 
-    # media duration per FLV — the wallclock anchor for gap math (see the
-    # compute_gaps comment for why last-growth timestamps cannot be used)
+    # Media duration per FLV, the anchor for the gap math (see compute_gaps).
     local durspecs=() d
     for f in "${flvs[@]}"; do
         if ! d=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$f"); then
@@ -326,14 +294,9 @@ compose_timeline() {
         fi
     fi
 
-    # Re-encode every session FLV and every slate to IDENTICAL codec params
-    # (x264 veryfast, yuv420p, 30fps, aac 48kHz stereo) — the concat
-    # demuxer requires uniform params across segments; stream-copying the
-    # source FLVs (variable fps/keyframes/audio) into one concat would not
-    # produce a clean timeline.mp4, so re-encoding here is required. Source
-    # geometry (1920x1080, matching the slates) is asserted in preflight,
-    # not normalized here — no -vf scale is applied, so a clip that somehow
-    # bypassed preflight would still concat "successfully" at the wrong size.
+    # Re-encode every FLV and slate to the same codec params (x264 veryfast,
+    # yuv420p, 30fps, aac 48kHz stereo): the concat demuxer needs uniform
+    # segments. Geometry is checked in preflight, not scaled here.
     local list="$work/concat.txt"
     : >"$list"
     local i=0
@@ -382,16 +345,10 @@ compose_timeline() {
     return 0
 }
 
-# run_freezedetect <timeline.mp4> — prints freeze seconds (slates count as
-# freeze intentionally: a viewer experiences dead air as a freeze). The
-# ffmpeg call is wrapped with `|| true` so a decode error still lets awk
-# read to EOF and print whatever partial sum it saw, instead of tripping
-# pipefail on the assignment at the call site. Note: freezedetect only
-# emits freeze_duration on THAW, so a freeze still in progress at EOF is
-# undercounted (missing from the sum entirely). This is bounded, not
-# unbounded, because the timeline's last segment is always a session
-# (compose_timeline never ends on a slate), so any freeze open at EOF is at
-# most that last session's own trailing freeze, not an entire missed gap.
+# run_freezedetect <timeline.mp4> — prints freeze seconds (slates count: dead
+# air is a freeze to a viewer). `|| true` lets a decode error still print the
+# partial sum. freezedetect reports a freeze only when it ends, so one open
+# at EOF is missed; the timeline always ends on a session, which bounds it.
 run_freezedetect() {
     local timeline="$1"
     { ffmpeg -nostdin -hide_banner -i "$timeline" \
@@ -400,10 +357,8 @@ run_freezedetect() {
 }
 
 # render_sbs <left.mp4> <right.mp4> <out.mp4> — hstack, each side scaled to
-# 960x540, labelled. Audio: both arms publish the SAME looped source clip,
-# so left's (direct-a's) audio track stands in for the pair rather than
-# mixing two near-duplicate tracks (which would just phase/echo); `0:a?`
-# keeps this optional so a left segment with no audio doesn't hard-fail.
+# 960x540, labelled. Both arms publish the same clip, so only the left
+# audio is kept (`0:a?`: optional).
 render_sbs() {
     local left="$1" right="$2" out="$3"
     local ft=""
@@ -498,10 +453,8 @@ for spec in "${CONDS[@]}"; do
     done
 
     sbs="$OUT_DIR/${cond}_sbs.mp4"
-    # Clear any stale sbs (and its log) up front — a reused RTMP_BENCH_OUT
-    # must not let a PRIOR run's side-by-side masquerade as this run's,
-    # whether this run regenerates it below or skips it because an arm
-    # FAILED.
+    # Clear a stale sbs and its log first, so a reused RTMP_BENCH_OUT never
+    # shows an earlier run's video.
     rm -f "$sbs" "${sbs}.log"
     if [ "${ROW_TIMELINE[$cond,direct-a]:--}" != "-" ] && [ "${ROW_TIMELINE[$cond,mqvpn-hybrid]:--}" != "-" ]; then
         if render_sbs "${ROW_TIMELINE[$cond,direct-a]}" "${ROW_TIMELINE[$cond,mqvpn-hybrid]}" "$sbs"; then

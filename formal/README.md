@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <!-- Copyright (c) 2026 mp0rta and mqvpn contributors -->
 
-# Formal verification of the path-slot lifecycle
+# Formal verification of the path slots and the path table
 
 A *path slot* is one entry of the client's path table (`path_entry_t`): the
 lifecycle state of one network path, its binding to an xquic path and its
@@ -20,20 +20,31 @@ transport. This directory checks the slot's state machine
    `ctest` of `ci.yml`; the `Formal` workflow regenerates the traces and
    fails when the committed ones are stale.
 
-The TLA+ transition operator is written once (`PathSlotFsm.tla`); the
-transition relation is never translated into C by hand. Four kinds of
-change fail CI:
+A second TLA+ model, `MqvpnPathTable.tla`, checks the table as a whole:
+several slots in one environment, the primary slot and its rotation on
+reconnect, the delivery of xquic's path-removed notification by path id,
+and the waiting for path ids across slots. TLC checks it in configurations
+of growing size: the `Formal` workflow runs the two small ones, and the
+others are run by hand. Hand-written C sequences over several slots
+(`test_path_table_seq`) check the client code on chosen cases. See
+[The path table model](#the-path-table-model-mqvpnpathtabletla).
+
+The TLA+ transition operator is written once (`PathSlotFsm.tla`), and both
+models use it; the transition relation is never translated into C by hand.
+Five kinds of change fail CI:
 
 - a C change that disagrees with the model on the canonical slots fails the
-  unit test, which runs with ctest in the `build`, `sanitizer`, `msan` and
-  `hybrid-egress-off` jobs of `ci.yml`;
+  unit test, which runs with ctest in the `build`, `sanitizer`, `msan`,
+  `armhf` and `hybrid-egress-off` jobs of `ci.yml`;
 - a C change that disagrees only on other concrete slots fails the CBMC
   proof, which the `Formal` workflow runs on every change to the FSM
   sources;
 - a model change that is not propagated to the generated table or to the
   committed client-glue traces fails the `Formal` workflow too;
 - a C change that makes the client glue disagree with the model on a
-  generated trace fails the replay test in the `ctest` of `ci.yml`.
+  generated trace fails the replay test in the `ctest` of `ci.yml`;
+- a C change that breaks one of the hand-written path-table sequences
+  fails `test_path_table_seq`, in the same `ctest` runs.
 
 The `Formal` workflow is path-filtered: it runs only when `formal/`,
 `src/path_state_machine.c`, any header under `src/` or `include/`, the unit
@@ -49,8 +60,13 @@ If a check failed on your change, see
 | File | Role |
 |------|------|
 | `PathSlotFsm.tla` | `Step(slot, event, ctx)`: the FSM as one functional operator — `path_on_event()` and `path_fsm_tick_confirm_stable()`, with their observable calls and how each timer and the retry counter is updated |
-| `MqvpnPathSlot.tla` | One slot inside its environment; safety and liveness properties |
+| `MqvpnPathSlot.tla` | One slot inside its environment; safety and liveness properties. The client-glue traces are generated from it |
 | `MqvpnPathSlot.cfg`, `MqvpnPathSlot_live.cfg` | TLC configurations (safety; liveness under the fairness assumptions) |
+| `MqvpnPathTable.tla` | The path table: `NSlots` slots, each running `Step`, in the environment of `MqvpnPathSlot.tla` widened to the table; safety and liveness properties |
+| `MqvpnPathTable_rotate.cfg`, `MqvpnPathTable_standby.cfg` | The two small safety configurations (`run_tlc.sh small`, part of `all`) |
+| `MqvpnPathTable_wait.cfg`, `MqvpnPathTable_reuse.cfg`, `MqvpnPathTable_backup.cfg` | The other safety configurations (`run_tlc.sh table`, by hand) |
+| `MqvpnPathTable_rotate_live.cfg`, `MqvpnPathTable_standby_live.cfg` | Liveness, with the constants of `rotate` and `standby` (`run_tlc.sh table-live`, by hand) |
+| `MqvpnPathTable_wait_live.cfg`, `MqvpnPathTable_deep.cfg`, `MqvpnPathTable_wait_backup.cfg` | Liveness on three slots, and two wide safety configurations (`run_tlc.sh table-deep`, by hand, hours) |
 | `oracle/PathSlotOracle.tla`, `.cfg` | Enumerates `Step` over every legal abstract pre-state and event/context class |
 | `oracle/gen_oracle.py` | TLC state dump → `path_slot_oracle.inc` |
 | `oracle/path_slot_oracle.inc` | The generated table (committed) |
@@ -63,7 +79,8 @@ If a check failed on your change, see
 | `run_tlc.sh` | TLC runs and oracle and trace regeneration (local and CI) |
 | `../tests/test_path_slot_oracle.c` | The exhaustive oracle test (a normal unit test) |
 | `../tests/test_path_slot_mbt.c` | The client-glue replay driver (a normal unit test) |
-| `../tests/mbt_client_tu.[ch]`, `../tests/fake_xquic.[ch]`, `../tests/fake_xquic_redirect.h` | The private copy of `src/mqvpn_client.c` the driver runs, and the scripted xquic it runs against |
+| `../tests/test_path_table_seq.c` | Hand-written sequences over several path slots (a normal unit test) |
+| `../tests/mbt_client_tu.[ch]`, `../tests/fake_xquic.[ch]`, `../tests/fake_xquic_redirect.h` | The private copy of `src/mqvpn_client.c` that both of these tests run, and the scripted xquic they run against |
 
 ## How to run
 
@@ -75,22 +92,69 @@ dump, whose format is not a stable interface.
 ```bash
 curl -fsSL -o ~/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
 export TLA2TOOLS_JAR=~/tla2tools.jar
-formal/run_tlc.sh all        # sany, safety, live, oracle, mbt (about 5-10 minutes)
+formal/run_tlc.sh all        # sany, safety, live, oracle, mbt, small (about 12 minutes with 4 CPUs)
 git diff --exit-code formal/oracle/path_slot_oracle.inc   # the regenerated table must equal the committed one
 git status --porcelain formal/mbt/                        # likewise the client-glue traces: empty output
 python3 -B -m unittest discover -s formal/mbt -p 'test_*.py'
-ctest --test-dir build -R test_path_slot_mbt --output-on-failure   # replay the traces (a Debug or sanitizer build)
+ctest --test-dir build -R 'test_path_slot_mbt|test_path_table_seq' --output-on-failure   # a Debug or sanitizer build
 formal/cbmc/run.sh           # cbmc on PATH (Ubuntu 24.04: apt install cbmc)
 ```
 
 `run_tlc.sh all` first runs SANY, the TLA+ parser and semantic checker in
-`tla2tools.jar`, on every module, then the safety run, the liveness run and
-the oracle generation and the trace generation (`mbt`; `run_tlc.sh mbt`
-runs it alone). The `mbt` run writes the whole state graph (about 4 GB of
-DOT) into a temporary directory, takes about 5 minutes, and needs about 4 GB
-of Java heap (`-Xmx4g` works; the process peaks near 2.7 GB resident).
-`test_path_slot_oracle` and `test_path_slot_mbt` build and run with the other
+`tla2tools.jar`, on every module, then the safety run, the liveness run,
+the oracle generation, the trace generation (`mbt`; `run_tlc.sh mbt` runs
+it alone) and last `small`, the path table's two small safety
+configurations (`run_tlc.sh small` runs them alone). The `mbt` run writes
+the whole state graph (about 4 GB of DOT) into a temporary directory, takes
+about 5 minutes, and needs about 4 GB of Java heap (`-Xmx4g` works; the
+process peaks near 2.7 GB resident). `test_path_slot_oracle`,
+`test_path_slot_mbt` and `test_path_table_seq` build and run with the other
 unit tests (`ctest`).
+
+The rest of the path table model is checked by hand: the `Formal` workflow
+runs only `all`. Run these after a change to `MqvpnPathTable.tla`, to its
+configurations, or to `Step` in `PathSlotFsm.tla`, which every slot of the
+table runs:
+
+```bash
+formal/run_tlc.sh table        # small, then wait, reuse and backup (about 22 minutes with 32 workers)
+formal/run_tlc.sh table-live   # liveness: standby_live, rotate_live (about 21 minutes with 32 workers)
+formal/run_tlc.sh table-deep   # wait_live, deep, wait_backup (about 16 hours with 32 workers, see below)
+```
+
+`table-deep` is part of no other subcommand. It ran with 32 workers and
+
+```bash
+export JAVA_TOOL_OPTIONS='-Xmx8g -XX:MaxDirectMemorySize=16g -Dtlc2.tool.fp.FPSet.impl=tlc2.tool.fp.OffHeapDiskFPSet'
+```
+
+which gives TLC 24 GB and keeps its set of seen states off the Java heap,
+and it used up to 49 GB of temporary disk (`TMPDIR`) on the model before
+`EnvIdWatchdog` (the current model's run was not sampled; allow more). TLC stores a 64-bit
+fingerprint of each state, not the state: two states with the same
+fingerprint are taken for one, and the second one's successors are never
+explored. At the end of a run TLC prints two collision estimates: one
+calculated from the state counts, which it calls optimistic and which can
+exceed 1 (so it is not a probability), and one from the actual
+fingerprints. For `deep` they were 1.7 and 0.13, for `wait_backup` 0.36
+and 0.023: a state may have been skipped. To strengthen a clean result,
+run TLC again with another fingerprint function. TLC picks one at random
+and prints its number at the start (`with fp N`); `-fp` chooses one. The
+recorded runs used 31 for `wait_live`, 56 for `deep` and 92 for
+`wait_backup` (on the model before `EnvIdWatchdog`: 126, 85 and 95, also
+without error). `run_tlc.sh` takes no TLC options, so run TLC directly, as
+`run_tlc.sh` runs it (less `-coverage 60`, which only the vacuity gate
+reads) but with an `-fp` other than the first run's, for example:
+
+```bash
+cd formal && java -XX:+UseParallelGC -DTLA-Library="$PWD" -cp "$TLA2TOOLS_JAR" \
+    tlc2.TLC -deadlock -workers auto -checkpoint 0 -metadir "$(mktemp -d)" -fp 7 \
+    -config MqvpnPathTable_deep.cfg MqvpnPathTable.tla
+```
+
+If both runs find the same number of distinct states, a collision in both
+is far less likely than in one; if the numbers differ, at least one of the
+runs had a collision.
 
 CBMC is tested with 5.95.1, Ubuntu 24.04's package; the `Formal` workflow
 pins its runner to that release and checks the version. CBMC 6 documents
@@ -101,17 +165,26 @@ Both scripts also fail in cases where the tools themselves would pass:
 - `run_tlc.sh` fails:
   - on any TLC `Warning:` line (TLC only warns, and passes, when an EXCEPT
     names a record field that does not exist, i.e. a misspelled field);
-  - when the safety and liveness configurations differ outside their
-    SPECIFICATION, INVARIANT and PROPERTY sections (the two runs must check
-    the same model);
-  - in the safety run, when an action of `MqvpnPathSlot` never takes a step
-    (the vacuity gate: a dead action passes every property unnoticed). The
-    gate works per action, on TLC's coverage report, which counts steps per
-    line of the model. `ApiDrop` and `ApiRemove` are both written as
-    `DropLike`, so they share one line and the gate sees them as one: a
-    guard inside `DropLike` that made only one of them dead goes unnoticed
-    (a guard written in `ApiRemove` itself gets a line of its own and is
-    caught).
+  - when a safety configuration and its liveness configuration differ
+    outside their SPECIFICATION, INVARIANT and PROPERTY sections (the two
+    runs must check the same model): `MqvpnPathSlot.cfg` and
+    `MqvpnPathSlot_live.cfg`, and the path table's `rotate`, `standby` and
+    `wait` and their `_live` configurations, each compared before the runs
+    that use it;
+  - in each safety run, when an action never takes a step (the vacuity
+    gate: a dead action passes every property unnoticed), unless the run
+    lists it as allowed dead because the configuration's bounds rule it
+    out (`ApiAddReuse` where no slot may be used twice, for example; the
+    lists, with the bound behind each entry, are in `run_tlc.sh`). An
+    allowed-dead action that takes a step, or a listed name that is not an
+    action of the module, fails the gate too, so a list cannot go stale.
+    The gate works per action, on TLC's coverage report, which counts
+    steps per line of the model, so a dead branch inside an action is not
+    caught. Both models write `ApiDrop` and `ApiRemove` as `DropLike`, so
+    they share one line and the gate sees them as one: a guard inside
+    `DropLike` that made only one of them dead goes unnoticed (a guard
+    written in `ApiRemove` itself gets a line of its own and is caught).
+    The liveness runs have no gate.
 - `cbmc/run.sh`:
   - accepts no extra argument but `--trace`: any other cbmc option could
     select or weaken the proof obligations (`--property`, `--unwind`, …)
@@ -140,9 +213,33 @@ Last verified (TLC 2.19, CBMC 5.95.1):
   illegal and rejected by `path_invariant_check()`; canary OK (the
   policy-constant check passes silently)
 - CBMC `harness` and `harness_null_ctx`: `VERIFICATION SUCCESSFUL`,
-  0 of 1981 properties failed in each, 42 of them `path_invariant_check()`
+  0 of 2060 properties failed in each, 42 of them `path_invariant_check()`
   assertions (about one minute, nearly all of it `harness`;
   `harness_null_ctx` takes about a second)
+- the path table, every run without error, and every safety run's gate
+  passed with exactly its allowed-dead actions dead (32 workers; with 4,
+  `small` takes about 4 minutes). Distinct states, the depth of the
+  search (it can differ by one between runs with several workers), the
+  time and TLC's optimistic collision estimate (for `table-deep` also the
+  one from the actual fingerprints):
+
+  | Subcommand | Configuration | Distinct states | Depth | Time | Collision estimate |
+  |---|---|---|---|---|---|
+  | `small` | `rotate` | 1,827,297 | 37 | 30 s | 1.6E-6 |
+  | `small` | `standby` | 1,646,832 | 31 | 30 s | 1.5E-6 |
+  | `table` | `wait` | 3,329,715 | 36 | 4 min 20 s | 3.3E-5 |
+  | `table` | `reuse` | 14,137,477 | 40 | 4 min 39 s | 1.4E-4 |
+  | `table` | `backup` | 36,382,814 | 40 | 11 min 43 s | 8.5E-4 |
+  | `table-live` | `standby_live` | 1,646,832 (9,880,992 nodes of the behaviour graph) | 31 | 8 min 17 s | 1.5E-6 |
+  | `table-live` | `rotate_live` | 1,827,297 (14,618,376 nodes of the behaviour graph) | 36 | 12 min 50 s | 1.6E-6 |
+  | `table-deep` | `wait_live` | 3,329,715 (19,978,290 nodes of the behaviour graph) | 35 | 1 h 0 min | 3.3E-5, 1.1E-7 |
+  | `table-deep` | `deep` | 1,651,668,160 | 44 | 7 h 58 min | 1.7, 0.13 |
+  | `table-deep` | `wait_backup` | 397,858,794 | 36 | 6 h 37 min | 0.36, 0.023 |
+
+  The `deep` estimates are the highest of any run: a skipped state is
+  possible there. The three configurations also ran without error on the
+  model before `EnvIdWatchdog` with other fingerprint functions, but that
+  model has fewer behaviours, so the two runs are not one check repeated.
 
 ## Changing the FSM and reading failures
 
@@ -150,9 +247,15 @@ To change the FSM's behaviour on purpose:
 
 1. Change `src/path_state_machine.c`.
 2. Change `formal/PathSlotFsm.tla` to match.
-3. Run `formal/run_tlc.sh all`: it rechecks both models and regenerates the
-   table.
-4. Commit `formal/oracle/path_slot_oracle.inc` with the change.
+3. Run `formal/run_tlc.sh all`: it rechecks the slot model and the path
+   table's two small configurations, and regenerates the table and the
+   client-glue traces.
+4. Commit `formal/oracle/path_slot_oracle.inc`, and
+   `formal/mbt/path_slot_traces.inc` if it changed, with the change.
+
+Every slot of the path table model runs `Step`, so also run
+`formal/run_tlc.sh table`, `table-live` and `table-deep` by hand (see
+[How to run](#how-to-run)).
 
 If `PATH_RECREATE_MAX_RETRIES` changes, set `MaxRetries` in
 `formal/oracle/PathSlotOracle.cfg` to the same value before step 3: the unit
@@ -194,23 +297,35 @@ The common failures print one of these messages:
   from the unit test: the FSM was compiled with `NDEBUG`, so the invariant
   is not checked.
 - TLC's `Error:` report, then `run_tlc.sh: TLC (safety) exited with …` (or
-  `live`, `oracle`): an invariant or property is violated, the most likely
-  failure after a model edit. The log holds the counterexample, one state
-  per step, each named after its action.
+  `live`, `oracle`, `mbt`, or a path table run such as `table_rotate`): an
+  invariant or property is violated, the most likely failure after a model
+  edit. The log holds the counterexample, one state per step, each named
+  after its action.
 - `run_tlc.sh: SANY reported errors`, or SANY's own parse error: a module
   does not parse or has a semantic error.
-- `printed warnings`, `configurations differ`, `is not tlaplus v1.7.4` (from
-  `run_tlc.sh`) or `cbmc is '…', not 5.95.1` (from the `Formal` workflow):
-  see [How to run](#how-to-run).
+- `printed warnings`, `differ outside SPECIFICATION, INVARIANT and
+  PROPERTY`, `is not tlaplus v1.7.4` (from `run_tlc.sh`) or
+  `cbmc is '…', not 5.95.1` (from the `Formal` workflow): see
+  [How to run](#how-to-run).
 - `path_slot_oracle.inc is stale`, from the `Formal` workflow: the model
   changed but the table did not. Run `formal/run_tlc.sh oracle` and commit
   the table. The same step prints `is not tracked` when the table is not
   committed at all, and `left modified or untracked files in
   formal/oracle/` when `run_tlc.sh all` changed or created another file
   there.
-- `vacuity gate: an action never takes a step`, from `run_tlc.sh`, after
-  the coverage lines of the dead actions: an action of `MqvpnPathSlot`
-  became dead (its guard never holds). Find the change that made it so.
+- `run_tlc.sh: vacuity gate failed for <module> in run <run>`, after one
+  line per problem:
+  - `never takes a step:` and the action's coverage line: the action became
+    dead (its guard never holds). Find the change that made it so;
+  - `allowed dead, but takes N steps:` and an action the run lists as ruled
+    out by its bounds: the action is alive now. If that is intended, remove
+    it from the run's list in `run_tlc.sh`;
+  - `allowed dead, but no such action:` and a listed name: the action was
+    renamed or removed. Correct the list.
+- `vacuity gate: run <run> has no coverage report of <module>'s actions`,
+  from `run_tlc.sh`: the run's log holds no coverage lines for that
+  module's actions, for example because `-coverage` was removed from the
+  run's TLC options or the module was renamed.
 - `called a function without a body`, from `cbmc/run.sh`:
   `path_state_machine.c` calls a new function. Stub it in
   `formal/cbmc/harness_path_on_event.c`; the unit test has its own stubs in
@@ -236,14 +351,14 @@ The common failures print one of these messages:
 
 Citations from here on: a bare `:NNNN` is in `src/mqvpn_client.c`;
 `path_state_machine.c` is in `src/`; `xqc_*.c` files are in
-`third_party/xquic/src/transport/` at the pinned commit. Line numbers are as
-of the last edit of this file; the function named first is the stable
-reference.
+`third_party/xquic/src/transport/` at the pinned commit. Line numbers drift
+as the code changes; the function named first is the stable reference.
+The sections on the path table cite functions only.
 
 ### Terms used below
 
 - **incarnation**: one life of a slot. It starts when
-  `mqvpn_client_add_path` fills the slot with a new handle (`:3824`) and
+  `mqvpn_client_add_path` fills the slot with a new handle (`:4060`) and
   ends when the next `mqvpn_client_add_path` reuses it. The model counts
   incarnations (`inc`, the slot's handle).
 - **xquic-ACTIVE**: xquic's own state for a path that passed validation,
@@ -252,7 +367,7 @@ reference.
 - **release call**: the platform's call to
   `mqvpn_client_on_platform_path_released`, made after it stopped a dropped
   path's I/O and closed its socket.
-- **finalize**: what `client_finalize_transport` (`:1033-1050`) does: it
+- **finalize**: what `client_finalize_transport` (`:1065-1082`) does: it
   clears the slot's ops and ctx, collects the transport's statistics and
   calls the optional `ops.release`. A release call finalizes; so does
   `mqvpn_client_destroy`, for a slot not yet released.
@@ -421,16 +536,16 @@ proved without them. Item 9 holds for every event a slot receives after the
 ADD that creates it:
 
 - `path_entry_init` zeroes the stamp (only in `mqvpn_client_add_path`,
-  `:3822`);
+  `:4057`);
 - that ADD is a real transition (CLOSED_FREE → PENDING), stamped with
   `client_now_us()`;
 - no later write zeroes the stamp: the only other write is the same stamp
   on each state change (`set_path_state_with_log`,
-  `path_state_machine.c:325`).
+  `path_state_machine.c:328`).
 
 This assumes the injectable clock (`mqvpn_config_set_clock`) never returns
 0, the same assumption as item 7; the API does not enforce it
-(`client_now_us` returns the clock's value unchecked, `:388`). The CBMC
+(`client_now_us` returns the clock's value unchecked, `:397`). The CBMC
 proof makes the same assumption of its accessor clock: `client_now_us()`
 returns an arbitrary nonzero value in each run. No test reaches the
 first-entry branch of
@@ -445,13 +560,13 @@ Two events are checked with the caller prefix in front, exactly where the
 only caller issues them:
 
 - ADD: `mqvpn_client_add_path()` installs the platform's transport on a
-  CLOSED_FREE slot before ADD (`:3825-3826`). The unit test installs a
+  CLOSED_FREE slot before ADD (`:4061-4062`). The unit test installs a
   canonical transport, CBMC an arbitrary one with a non-NULL `send`. The
   `path_entry_init` before it yields a legal CLOSED_FREE pre-state, one of
   the table's.
 - TRANSPORT_RELEASED: `mqvpn_client_on_platform_path_released()` finalizes
-  a CLOSED_DROPPED slot that still owes a release (`:1033-1050`,
-  `:3928-3951`).
+  a CLOSED_DROPPED slot that still owes a release (`:1065-1082`,
+  `:4167-4190`).
 
 Every other row is the handler on its own. `CallerPrefix` is emitted per
 row and checked against `oracle_prefix_applies` on every row. The abstract
@@ -473,20 +588,30 @@ and ctx.
 
 ## The environment model (`MqvpnPathSlot.tla`)
 
+This module remains only because the generated client-glue traces replay
+it (`test_path_slot_mbt`); the path table model, which replaces its
+approximations (below), has no generated traces. So the environment
+actions are written twice for now, here for one slot and in
+`MqvpnPathTable.tla` for the table, and a change to an environment rule
+belongs in both. `MqvpnPathTable.tla` leaves out the comments that would
+repeat this module's per-slot reasoning and points here for it. The module
+goes away when the model-based tests move to the table model, and that
+reasoning moves with them.
+
 One slot, always the primary path. Each action is an as-is transcription of
 its caller, guards included, with three deliberate exceptions, all
 over-approximations:
 
 1. A PATH_ABANDON may succeed on the slot's xquic-ACTIVE path, although
    xquic refuses to abandon the only ACTIVE path
-   (`xqc_multipath.c:1376-1382`). The success stands for a slot among
+   (`xqc_multipath.c:1445-1451`). The success stands for a slot among
    several, with another path active. It is the only way the slot is
    reused on a live connection: requiring the path not to be xquic-ACTIVE
    there makes activation, CREATE_WAIT and DEGRADED unreachable while TLC
    still reports no error, which the vacuity gate catches.
 2. The validation poll chooses its target (ACTIVE or STANDBY) at each poll,
    where the code derives it from the scheduler and the path's backup flag
-   (`client_path_is_backup`, `:2733-2739`, called at `:4670-4672`).
+   (`client_path_is_backup`, `:2892-2898`, called at `:4748-4750`).
 3. xquic may remove the slot's xquic-ACTIVE path (`EnvXqcRemoveActive`):
    the peer abandons it, or the path idle timeout closes it while another
    path is active. Like the first exception, it stands for a connection on
@@ -518,25 +643,25 @@ Every action of the model's `Next` has a row below.
 
 | Action | Code |
 |--------|------|
-| `ApiConnect` | `mqvpn_client_connect` from IDLE: no reset; `cli_start_connection` refuses a primary that is not attached (`:3203-3210`); the primary bootstrap writes id 0, live, VALIDATING (`:3306-3310`), and xquic creates the initial path ACTIVE (`xqc_path_init`, `xqc_multipath.c:748-750`); `cli_masque_start_tunnel` sets `hold` when `reqSched` (the handshake is folded into the connect: C sets it after the handshake, and the excluded run, where `cli_masque_start_tunnel` fails first, sends no CONNECT-IP request and only closes; `mpReady` cannot precede the handshake) |
-| `EnvMpReady` | `cb_ready_to_create_path` (`:2897-2908`), only on a multipath connection once a path id is available (`xqc_engine.c:786-802`, `xqc_conn.c:6152-6175`); may precede ESTABLISHED; while `hold` is set it only records readiness (`:2904`), and `client_release_path_hold` activates later |
-| `EnvTunnelReady`, `EnvEstablish` | `cli_connect_ip_on_body`, once the address is assigned: the primary, if still VALIDATING, attached and on the bootstrap path (`xqc_path_id == 0`), gets its handshake VALIDATION_OK (`:2358-2377`; a replacement path in the slot waits for the validation poll instead), then TUNNEL_READY (`:2379`), then `client_release_path_hold` clears `hold` (`:2391`; when multipath is ready its `activate_pending_paths` is the next `EnvActivate` step); `mqvpn_client_set_tun_active` → ESTABLISHED (`:4028-4039`) |
-| `EnvConnClose` | `cb_h3_conn_close` (`:1533-1562`): slot untouched, RECONNECTING or CLOSED; xquic destroys its paths without notifying, so in-flight removals are dropped |
-| `EnvReconnect` | `tick_reconnect` (`:4703-4735`) / `mqvpn_client_connect` from RECONNECTING (`:3584-3674`): CONN_RESET to the slot, then start; the reset runs whether or not the start succeeds; success needs an attached primary, failure re-arms the timer. The reset clears `hold` (`client_reset_paths_for_reconnect`, `:1109`); a successful start sets it again when `reqSched` |
-| `ApiDisconnectWhileReconnecting` | `mqvpn_client_disconnect` from RECONNECTING (`:3677-3722`): no connection exists then, so the client just goes CLOSED, which cancels the pending retry (`tick_reconnect` runs only while RECONNECTING, `:4705`). A disconnect of a live connection is one of the closes `EnvConnClose` stands for |
-| `EnvActivate` | `activate_pending_paths` (`:2840-2848`) once multipath is ready on a live connection and `hold` is clear (`:3852`, `:2904`). When xquic has no path id for the slot yet (`-XQC_EMP_NO_AVAIL_PATH_ID`), `client_activate_path` dispatches no event and the slot stays PENDING until the next `cb_ready_to_create_path`, which xquic sends once a path id is usable: a stutter here, and a later `EnvActivate` |
-| `EnvRetryFire`, `EnvValidationPoll`, `EnvStableConfirm` | `tick_path_recovery` (`:4686-4698`), which needs multipath ready and ESTABLISHED: `tick_drive_retry_timer` (`:4597-4620`), `tick_check_all_validations` (`:4634-4679`; validates a VALIDATING slot whose path is xquic-ACTIVE) and `path_fsm_tick_confirm_stable` |
-| `ApiManualReactivate` | `mqvpn_client_reactivate_path` and `reactivate_slot_eligible` (`:3965-4010`) |
-| `ApiDrop`, `ApiRemove` | `mqvpn_client_on_platform_path_dropped` / `mqvpn_client_remove_path` (`:3872-3925`): PATH_ABANDON for a live path when a connection exists; it can fail (`xqc_conn_close_path`, `xqc_multipath.c:1346-1382`) and the result is ignored. xquic refuses to abandon the only ACTIVE path (`xqc_multipath.c:1376-1382`). The model departs from the code here (first exception above) |
-| `EnvXqcValidate` | xquic validates the slot's path: a matching PATH_RESPONSE (`xqc_process_path_response_frame`, `xqc_frame.c:2552`) moves a validating path to xquic-ACTIVE (`xqc_path_validate`, `xqc_multipath.c:2184-2190`); not fair (a black-holed path never validates) |
-| `EnvXqcSpontaneousAbandon` | a validation timeout (`xqc_timer_path_idle_timeout`, `xqc_timer.c:205-210`) of a path that is not xquic-ACTIVE; bounded, not fair |
-| `EnvXqcRemoveActive` | xquic removes the slot's xquic-ACTIVE path: a PATH_ABANDON from the peer, or the path idle timeout while another path is active (`xqc_timer_path_idle_timeout`, `xqc_timer.c:168-216`); multipath and `mpReady` only (third exception above); shares the `AbandonCap` bound, not fair |
-| `DeliverRemoval` | `cb_path_removed` → `find_path_by_xqc_id` (`:3092-3109`, `:552-559`), whose lookup matches only a live slot with the same id. This one-slot model does not exercise that guard: every pending removal is the live slot's own (see `RemovalsBelongToCurrentIncarnation`), so the lookup always matches |
-| `EnvPathIdleReap`, `EnvConnIdleTimeout` | an orphan is closed by the path idle timeout only with multipath and when it is not the only xquic-ACTIVE path (`xqc_timer.c:168-181`; the model takes the slot's xquic-ACTIVE path to be the only one); otherwise the connection idles out |
-| `ApiAdd` | `mqvpn_client_add_path` (`:3776-3857`): reuses only a CLOSED_FREE slot; its own activation is skipped while `hold` is set (`:3852`, expressed by `EnvActivate`'s `~hold`) |
-| `PlatformRelease` | the platform's side of the drop contract: after a drop or remove it stops its I/O, closes its socket and makes the release call (`include/libmqvpn.h:1023-1025`, `include/libmqvpn.h:1047-1049`); no library code runs until that call arrives (`DeliverRelease`) |
-| `DeliverRelease`, `PlatformDupRelease` | `mqvpn_client_on_platform_path_released` (`:3928-3951`), its guards in order; late and duplicated calls for any handle ever issued |
-| `EnvDestroy` | `mqvpn_client_destroy` (`:3535-3581`): finalizes a slot that still owes a release; nothing happens afterwards |
+| `ApiConnect` | `mqvpn_client_connect` from IDLE: no reset; `cli_start_connection` refuses a primary that is not attached (`:3434-3441`; it checks only when there is a path at all, and with none it starts without a primary, which neither model has); the primary bootstrap writes id 0, live, VALIDATING (`:3539-3543`), and xquic creates the initial path ACTIVE (`xqc_path_init`, `xqc_multipath.c:815-817`); `cli_masque_start_tunnel` sets `hold` when `reqSched` (the handshake is folded into the connect: C sets it after the handshake, and the excluded run, where `cli_masque_start_tunnel` fails first, sends no CONNECT-IP request and only closes; `mpReady` cannot precede the handshake) |
+| `EnvMpReady` | `cb_ready_to_create_path` (`:3106-3122`), only on a multipath connection once a path id is available (`xqc_engine.c:793-809`, `xqc_conn.c:6217-6240`); may precede ESTABLISHED; it first clears the path ID watchdog's record of a refusal (`:3115-3117`, not modelled), and while `hold` is set it does nothing more (`:3118`); `client_release_path_hold` activates later |
+| `EnvTunnelReady`, `EnvEstablish` | `cli_connect_ip_on_body`, once the address is assigned: the primary, if still VALIDATING, attached and on the bootstrap path (`xqc_path_id == 0`), gets its handshake VALIDATION_OK (`:2508-2527`; a replacement path in the slot waits for the validation poll instead), then TUNNEL_READY (`:2529`), then `client_release_path_hold` clears `hold` (`:2541`; when multipath is ready its `activate_pending_paths` is the next `EnvActivate` step); `mqvpn_client_set_tun_active` → ESTABLISHED (`:4267-4278`) |
+| `EnvConnClose` | `cb_h3_conn_close` (`:1621-1650`): slot untouched, RECONNECTING or CLOSED; xquic destroys its paths without notifying, so in-flight removals are dropped |
+| `EnvReconnect` | `tick_reconnect` (`:4781-4813`) / `mqvpn_client_connect` from RECONNECTING (`:3819-3909`): CONN_RESET to the slot, then start; the reset runs whether or not the start succeeds; success needs an attached primary, failure re-arms the timer. The reset clears `hold` (`client_reset_paths_for_reconnect`, `:1141`); a successful start sets it again when `reqSched` |
+| `ApiDisconnectWhileReconnecting` | `mqvpn_client_disconnect` from RECONNECTING (`:3912-3957`): no connection exists then, so the client just goes CLOSED, which cancels the pending retry (`tick_reconnect` runs only while RECONNECTING, `:4783`). A disconnect of a live connection is one of the closes `EnvConnClose` stands for |
+| `EnvActivate` | `activate_pending_paths` (`:3049-3057`) once multipath is ready on a live connection and `hold` is clear (`:4088`, `:3118`, and the path ID watchdog's one retry, `tick_path_id_watchdog`, `:4919-4925`). When xquic has no path id for the slot yet (`-XQC_EMP_NO_AVAIL_PATH_ID`), `client_activate_path` dispatches no event and the slot stays PENDING until the next `cb_ready_to_create_path`, which xquic sends once a path id is usable, or the watchdog's retry: a stutter here, and a later `EnvActivate`. If the server grants none, the watchdog closes the connection when reconnect is on (`:4941-4947`, an `EnvConnClose`) and otherwise leaves the slot PENDING |
+| `EnvRetryFire`, `EnvValidationPoll`, `EnvStableConfirm` | `tick_path_recovery` (`:4764-4776`), which needs multipath ready and ESTABLISHED: `tick_drive_retry_timer` (`:4675-4698`), `tick_check_all_validations` (`:4712-4757`; validates a VALIDATING slot whose path is xquic-ACTIVE) and `path_fsm_tick_confirm_stable` |
+| `ApiManualReactivate` | `mqvpn_client_reactivate_path` and `reactivate_slot_eligible` (`:4204-4249`) |
+| `ApiDrop`, `ApiRemove` | `mqvpn_client_on_platform_path_dropped` / `mqvpn_client_remove_path` (`:4108-4164`): PATH_ABANDON for a live path when a connection exists; it can fail (`xqc_conn_close_path`, `xqc_multipath.c:1413-1451`) and the result is ignored. xquic refuses to abandon the only ACTIVE path (`xqc_multipath.c:1445-1451`). The model departs from the code here (first exception above) |
+| `EnvXqcValidate` | xquic validates the slot's path: a matching PATH_RESPONSE (`xqc_process_path_response_frame`, `xqc_frame.c:2662`) moves a validating path to xquic-ACTIVE (`xqc_path_validate`, `xqc_multipath.c:2270-2276`); not fair (a black-holed path never validates) |
+| `EnvXqcSpontaneousAbandon` | a validation timeout (`xqc_timer_path_idle_timeout`, `xqc_timer.c:214-219`) of a path that is not xquic-ACTIVE; bounded, not fair |
+| `EnvXqcRemoveActive` | xquic removes the slot's xquic-ACTIVE path: a PATH_ABANDON from the peer, or the path idle timeout while another path is active (`xqc_timer_path_idle_timeout`, `xqc_timer.c:176-224`); multipath and `mpReady` only (third exception above); shares the `AbandonCap` bound, not fair |
+| `DeliverRemoval` | `cb_path_removed` → `find_path_by_xqc_id` (`:3318-3335`, `:547-554`), whose lookup matches only a live slot with the same id. This one-slot model does not exercise that guard: every pending removal is the live slot's own (see `RemovalsBelongToCurrentIncarnation`), so the lookup always matches |
+| `EnvPathIdleReap`, `EnvConnIdleTimeout` | an orphan is closed by the path idle timeout only with multipath and when it is not the only xquic-ACTIVE path (`xqc_timer.c:182-188`; the model takes the slot's xquic-ACTIVE path to be the only one); otherwise the connection idles out |
+| `ApiAdd` | `mqvpn_client_add_path` (`:4011-4093`): reuses only a CLOSED_FREE slot; its own activation is skipped while `hold` is set (`:4088`, expressed by `EnvActivate`'s `~hold`) |
+| `PlatformRelease` | the platform's side of the drop contract: after a drop or remove it stops its I/O, closes its socket and makes the release call (`include/libmqvpn.h:1038-1040`, `include/libmqvpn.h:1062-1064`); no library code runs until that call arrives (`DeliverRelease`) |
+| `DeliverRelease`, `PlatformDupRelease` | `mqvpn_client_on_platform_path_released` (`:4167-4190`), its guards in order; late and duplicated calls for any handle ever issued |
+| `EnvDestroy` | `mqvpn_client_destroy` (`:3770-3816`): finalizes a slot that still owes a release; nothing happens afterwards |
 
 ### Properties
 
@@ -544,18 +669,18 @@ The Code column names the code each property is about, function first.
 
 | Property | Kind | Meaning | Code |
 |----------|------|---------|------|
-| `InvPerState` | invariant | `path_invariant_check()` holds in every reachable state | `path_invariant_check` (`path_state_machine.c:140-230`), which `path_on_event` runs after every handler (`path_state_machine.c:433`) |
-| `HoldNotAfterTunnelReady` | invariant | `hold` is set only while connecting, reconnecting or closed, never once the tunnel is ready; so the tick-driven activations (`EnvRetryFire`, `ApiManualReactivate`), which need ESTABLISHED, need no `~hold`. A close leaves `hold` set, hence the weaker form of "only while connecting" | `client_release_path_hold` (`:2391`), `cb_h3_conn_close` leaves it alone |
-| `OpsConsistent` | invariant | while not destroyed, a transport is installed exactly while a release is owed | `mqvpn_client_add_path` installs the transport (`:3825-3826`) and `path_on_add` clears the release flag (`path_state_machine.c:636-637`); `client_finalize_transport` removes it (`:1041-1042`) and `path_on_transport_released` sets the flag (`path_state_machine.c:672-673`) |
-| `ReleaseAtMostOnce` | invariant | each incarnation's transport is finalized at most once. The release counts here count finalizations (`client_finalize_transport`), which call `ops.release` only when the platform supplied it (it is optional) | `mqvpn_client_on_platform_path_released` refuses a slot already released, then finalizes (`:3941-3949`); `client_finalize_transport` clears the ops before calling out (`:1033-1050`); `mqvpn_client_destroy` finalizes only a slot not yet released (`:3576-3579`) |
-| `EarlierIncarnationsReleased` | invariant | a slot is reused only after its previous transport was finalized | `mqvpn_client_add_path` reuses only a CLOSED_FREE slot (`:3805-3815`); `maybe_transition_dropped_to_free` enters CLOSED_FREE only once the release happened (`path_state_machine.c:678-686`) |
-| `ReleasedMeansFinalized` | invariant | while not destroyed, the slot's release flag matches the ghost count of finalizations | `mqvpn_client_on_platform_path_released` finalizes, then dispatches TRANSPORT_RELEASED (`:3947-3949`), whose handler `path_on_transport_released` sets the flag (`path_state_machine.c:672-673`); `client_finalize_transport` (`:1033-1050`) |
-| `NoLeakAtDestroy` | invariant | after destroy, every installed transport was finalized (exactly once) | `mqvpn_client_destroy` finalizes every slot not yet released (`:3576-3579`) |
-| `RemovalsBelongToCurrentIncarnation` | invariant | no removal notification outlives its incarnation | `cb_path_removed` → `find_path_by_xqc_id` (`:3098`, `:552-559`), the id-keyed lookup this protects; `mqvpn_client_add_path` reuses only a CLOSED_FREE slot (`:3805-3815`) |
-| `StaleEventHarmless` | action | a delayed event of an earlier incarnation never changes the slot. API calls are modelled with the current handle only, so what this checks is the handle guard of release delivery: a late release call for an earlier handle changes nothing. The removal channel is closed structurally (`RemovalsBelongToCurrentIncarnation`) | `mqvpn_client_on_platform_path_released`'s guards (`:3932-3934`): `find_path_by_handle` (`:563-569`) finds no slot for an old handle, and a late duplicate on CLOSED_FREE is ignored |
-| `FreeQuiescent` | action | CLOSED_FREE is left only by reuse | `path_on_add` (`path_state_machine.c:627-639`), the only handler that leaves CLOSED_FREE, dispatched only by `mqvpn_client_add_path` (`:3849`) |
-| `DroppedLeadsToFree` | liveness | a dropped slot reaches CLOSED_FREE, unless destroyed or the connection is closed for good | `maybe_transition_dropped_to_free` (`path_state_machine.c:678-686`), re-evaluated on removal (`path_on_xquic_removed`, `path_state_machine.c:536-539`), on release (`path_on_transport_released`, `path_state_machine.c:672-674`) and on reset (`path_on_conn_reset`, `path_state_machine.c:654-656`) |
-| `RetryEscapes` | liveness | CREATE_WAIT / DEGRADED always escape, unless destroyed or the connection is closed for good: to VALIDATING (a retry succeeds), CLOSED_RECOVERABLE (the retry cap or a permanent failure), CLOSED_DROPPED (drop or remove) or PENDING (the reset of a reconnect) | `path_on_retry_timer` (`path_state_machine.c:470-501`) and `apply_failure_with_retry_check` (`path_state_machine.c:366-382`), driven by `tick_drive_retry_timer` (`:4597-4620`) |
+| `InvPerState` | invariant | `path_invariant_check()` holds in every reachable state | `path_invariant_check` (`path_state_machine.c:140-230`), which `path_on_event` runs after every handler (`path_state_machine.c:436`) |
+| `HoldNotAfterTunnelReady` | invariant | `hold` is set only while connecting, reconnecting or closed, never once the tunnel is ready; so the tick-driven activations (`EnvRetryFire`, `ApiManualReactivate`), which need ESTABLISHED, need no `~hold`. A close leaves `hold` set, hence the weaker form of "only while connecting" | `client_release_path_hold` (`:2541`), `cb_h3_conn_close` leaves it alone |
+| `OpsConsistent` | invariant | while not destroyed, a transport is installed exactly while a release is owed | `mqvpn_client_add_path` installs the transport (`:4061-4062`) and `path_on_add` clears the release flag (`path_state_machine.c:639-640`); `client_finalize_transport` removes it (`:1073-1074`) and `path_on_transport_released` sets the flag (`path_state_machine.c:675-676`) |
+| `ReleaseAtMostOnce` | invariant | each incarnation's transport is finalized at most once. The release counts here count finalizations (`client_finalize_transport`), which call `ops.release` only when the platform supplied it (it is optional) | `mqvpn_client_on_platform_path_released` refuses a slot already released, then finalizes (`:4180-4188`); `client_finalize_transport` clears the ops before calling out (`:1065-1082`); `mqvpn_client_destroy` finalizes only a slot not yet released (`:3811-3814`) |
+| `EarlierIncarnationsReleased` | invariant | a slot is reused only after its previous transport was finalized | `mqvpn_client_add_path` reuses only a CLOSED_FREE slot (`:4040-4050`); `maybe_transition_dropped_to_free` enters CLOSED_FREE only once the release happened (`path_state_machine.c:681-689`) |
+| `ReleasedMeansFinalized` | invariant | while not destroyed, the slot's release flag matches the ghost count of finalizations | `mqvpn_client_on_platform_path_released` finalizes, then dispatches TRANSPORT_RELEASED (`:4186-4188`), whose handler `path_on_transport_released` sets the flag (`path_state_machine.c:675-676`); `client_finalize_transport` (`:1065-1082`) |
+| `NoLeakAtDestroy` | invariant | after destroy, every installed transport was finalized (exactly once) | `mqvpn_client_destroy` finalizes every slot not yet released (`:3811-3814`) |
+| `RemovalsBelongToCurrentIncarnation` | invariant | no removal notification outlives its incarnation | `cb_path_removed` → `find_path_by_xqc_id` (`:3324`, `:547-554`), the id-keyed lookup this protects; `mqvpn_client_add_path` reuses only a CLOSED_FREE slot (`:4040-4050`) |
+| `StaleEventHarmless` | action | a delayed event of an earlier incarnation never changes the slot. API calls are modelled with the current handle only, so what this checks is the handle guard of release delivery: a late release call for an earlier handle changes nothing. The removal channel is closed structurally (`RemovalsBelongToCurrentIncarnation`) | `mqvpn_client_on_platform_path_released`'s guards (`:4171-4173`): `find_path_by_handle` (`:558-564`) finds no slot for an old handle, and a late duplicate on CLOSED_FREE is ignored |
+| `FreeQuiescent` | action | CLOSED_FREE is left only by reuse | `path_on_add` (`path_state_machine.c:630-642`), the only handler that leaves CLOSED_FREE, dispatched only by `mqvpn_client_add_path` (`:4085`) |
+| `DroppedLeadsToFree` | liveness | a dropped slot reaches CLOSED_FREE, unless destroyed or the connection is closed for good | `maybe_transition_dropped_to_free` (`path_state_machine.c:681-689`), re-evaluated on removal (`path_on_xquic_removed`, `path_state_machine.c:539-542`), on release (`path_on_transport_released`, `path_state_machine.c:675-677`) and on reset (`path_on_conn_reset`, `path_state_machine.c:657-659`) |
+| `RetryEscapes` | liveness | CREATE_WAIT / DEGRADED always escape, unless destroyed or the connection is closed for good: to VALIDATING (a retry succeeds), CLOSED_RECOVERABLE (the retry cap or a permanent failure), CLOSED_DROPPED (drop or remove) or PENDING (the reset of a reconnect) | `path_on_retry_timer` (`path_state_machine.c:473-504`) and `apply_failure_with_retry_check` (`path_state_machine.c:369-385`), driven by `tick_drive_retry_timer` (`:4675-4698`) |
 
 ### Fairness: the environment assumptions
 
@@ -611,13 +736,13 @@ path to validate (a black-holed path never does).
   the slot (CLOSED_FREE) as the path idle timeout would, if the release
   already happened; otherwise the later release does
   (`maybe_transition_dropped_to_free` needs `transport_released`,
-  `path_state_machine.c:682`). With reconnect off, the connection idle
+  `path_state_machine.c:685`). With reconnect off, the connection idle
   timeout leaves the live binding of finding 2, which `DroppedLeadsToFree`
   exempts.
 - **Spontaneous xquic abandons** are bounded and hit only a path that is not
   xquic-ACTIVE. That follows from xquic, not from the one-slot reading: the
   validation timeout behind them (`xqc_timer_path_idle_timeout`) acts only
-  on a path that is still validating (`xqc_timer.c:205`).
+  on a path that is still validating (`xqc_timer.c:214`).
 - **Multipath readiness.** `multipath_ready` is set once per connection and
   cleared by the reconnect reset, as in the code. `mp` stands for a
   negotiated multipath connection and `mpCredit` for a peer that grants
@@ -652,6 +777,60 @@ path to validate (a black-holed path never does).
   cross-connection collision has no observable effect. `MaxXqcIds` limits
   no action: a run that uses up the ids fails `TypeOK`, which only the
   safety run checks.
+- **A drop and the engine pass inside it** are one step, in both models.
+  When `xqc_conn_close_path` accepts the abandon, it runs the connection's
+  engine pass at once (`xqc_engine_conn_logic`; nothing runs when the call
+  comes from inside a callback, since the engine is then already running).
+  That happens before `mqvpn_client_remove_path` and
+  `mqvpn_client_on_platform_path_dropped` dispatch the slot's event, and
+  neither function touches `c->conn` after the call. The pass can deliver:
+  - `cb_ready_to_create_path`, whose passes try other slots only (the
+    dropped slot is live, so it is neither PENDING nor waiting);
+  - `cb_path_removed` for a path whose draining time is over: another
+    slot's, or the dropped slot's own when xquic was already closing its
+    path (`xqc_path_abandon` then returns at once, and the pass still
+    runs; in the models such a drop queues no second removal);
+  - `cb_path_removed` for another path whose idle timer expires in the
+    pass: `xqc_timer_path_idle_timeout` closes an ACTIVE path that is not
+    a quiet standby and delivers its removal in the same call
+    (`xqc_path_immediate_close`, then `xqc_path_closed`), with no
+    draining time;
+  - the tunnel response (`cli_connect_ip_on_body`), which may validate the
+    bootstrap path of the primary slot, the dropped slot included, and
+    release the hold; its standby mark of a bootstrap path that is being
+    abandoned applies or fails, both outcomes the table model has
+    (`EnvTunnelReadyMarked`, `EnvTunnelReadyMarkFails`; the one-slot model
+    has no standby status);
+  - `cb_conn_closing`, which only sets the client's `closing` flag, and the
+    handshake callback, which moves the client to AUTHENTICATING and sends
+    the tunnel request: neither changes a slot;
+  - callbacks that change no slot: sends through the transports
+    (`cb_write_socket_ex`), datagrams, the datagram MSS, the stream
+    callbacks of the data plane, session tickets and the event timer.
+
+  `cb_h3_conn_close` never comes from this pass: only
+  `xqc_engine_main_logic` destroys a connection. Each callback that changes
+  a slot sees the slot as it was before the drop, so its outcome is that of
+  its action taken just before the drop: `EnvIdReady`, `DeliverRemoval`
+  and `EnvTunnelReady` in the table model, `EnvMpReady`, `DeliverRemoval`
+  and `EnvTunnelReady` in the one-slot model. Two decisions xquic makes in
+  the pass read state that the abandon changed: the standby mark above,
+  and the idle timeout, which reads the count of ACTIVE paths and whether
+  the path is a quiet standby. The abandon has taken the dropped path out
+  of that count, so the timeout closes another ACTIVE path only when a
+  third one is ACTIVE. That close, before the drop, is
+  `EnvXqcRemoveActive` for a live slot, and `EnvPathIdleReap` or
+  `EnvPathIdleReapSiblingFailing` for an orphan (the model has both,
+  whatever the quiet-standby status), each followed by `DeliverRemoval`;
+  the drop after it is still allowed to abandon, since the third path is
+  still ACTIVE. The removal and the drop's event change different slots,
+  so the table ends the same. The rest of what xquic changes alone in the
+  pass reaches the client only through later callbacks: a validation
+  timeout (`xqc_path_request_abandon`) and a send error
+  (`xqc_conn_should_close`, through `xqc_path_immediate_close`) start a
+  draining time, and the connection idle timeout closes the connection,
+  which the client learns from a later `cb_h3_conn_close`. Those count as
+  coming after the drop.
 
 ## The client glue, model-based
 
@@ -729,38 +908,537 @@ state, no command, no callback.
   also fails its build (`_Static_assert`) if the traces were generated for
   another `PATH_RECREATE_MAX_RETRIES`.
 
+## The path table model (`MqvpnPathTable.tla`)
+
+The client's path table: `NSlots` slots, each the FSM of `PathSlotFsm.tla`
+(its `Step` unchanged), in the environment of `MqvpnPathSlot.tla` widened
+to the table. Each action is a transcription of its caller, as in the
+one-slot model; the module's header maps every action to its handler.
+What the table adds:
+
+- the primary slot and its rotation on reconnect: every slot is reset
+  (`client_reset_paths_for_reconnect`), then `client_next_primary_idx`
+  picks the first slot after the old primary, in cyclic order, that is
+  attached and whose public status is not CLOSED (the old primary if no
+  other is);
+- the delivery of a removal by path id: `cb_path_removed` →
+  `find_path_by_xqc_id`, the lowest-index live slot with that id;
+- the waiting for path ids across slots (`wait_path_id_mask`), xquic's
+  ready notification and the retry of the path ID watchdog
+  (`tick_path_id_watchdog`);
+- backup classification, the status xquic records for each path, and the
+  quiet-standby rule of xquic's path idle timeout;
+- the window in which xquic is already closing the connection and the
+  client has not been told yet (`closing`).
+
+TLC checks it; nothing is generated from it (no oracle, no traces).
+
+### State
+
+Per slot: the abstract `path_entry_t` (`slot`), whether a transport is
+installed (`opsSet`), the incarnation ghosts (`inc`, `lastInc`,
+`releaseCount`), whether xquic has the slot's path ACTIVE
+(`xqcSideActive`), the slot's `MQVPN_PATH_FLAG_BACKUP` (`backupFlag`) and
+whether xquic records the path's status as STANDBY (`xqcStandby`). For the
+connection: `primary` (`primary_path_idx`), the stage (`conn`), multipath
+readiness, negotiation and the peer's path-id credit (`mpReady`, `mp`,
+`mpCredit`), `closing`, the scheduler (`sched`: failover, backup_fec or any
+other) and `backupFlagSeen`, and the hold as in the one-slot model. For
+xquic: the removals not yet delivered, the next fresh path id, and the
+orphans whose path idle timer expired with nothing left to re-arm it
+(`idleSpent`). For path ids: `idAvail`, `notifyArmed`, the wait mask
+(`waitMask`) and two ghosts that `WaitMaskJustified` reads. And the
+platform's release obligations and calls, as in the one-slot model. The
+path ID watchdog's record of refusals (`path_id_blocked_since_us`,
+`path_id_refused_mask`, `path_id_retried`, `path_ids_exhausted`) is left
+out; "Path ids and the ready notification" below says what that costs.
+
+Path ids are numbered per connection, as xquic numbers them: the bootstrap
+path is 0, later paths take 1, 2, … and the count restarts with each
+connection (`ConnDown`). The one-slot model draws ids from one allocator
+across connections instead (see its Abstractions). With the restart,
+`UniqueLiveIds` also catches a slot that keeps a dead connection's id
+across a reconnect, once the new connection hands that id out again.
+
+### What the table states that one slot only approximates
+
+Two rules depend on the other slots, so the one-slot model approximates
+them (its exceptions above). The table states them:
+
+1. **xquic never closes the only xquic-ACTIVE path of a connection that
+   stays up.** `xqc_conn_close_path` refuses it
+   (`-XQC_EMP_NO_ACTIVE_PATH`), the path idle timeout leaves it alone, and
+   the peer's abandon of it closes the connection. `Closable(i)` says that
+   slot `i`'s path can go: multipath, and the path is not xquic-ACTIVE or
+   another slot's path is. A drop or remove abandons only a closable path
+   (otherwise the slot is CLOSED_DROPPED with its xquic path still live,
+   an orphan), the path idle timeout reaps only a closable orphan, and
+   xquic removes an xquic-ACTIVE path (`EnvXqcRemoveActive`) only while
+   another one is ACTIVE. `UpHasXqcActive` checks the outcome: a connection
+   that is up always has an xquic-ACTIVE path.
+2. **The validation target is not a free choice.** The poll
+   (`tick_check_all_validations`) confirms a slot ACTIVE or STANDBY by
+   `client_path_is_backup(c, p, p->xqc_path_id == 0)` at that moment: the
+   scheduler, the slot's flag, `backup_flag_seen` (set by the first add
+   with the flag, never cleared, not even by a reconnect) and whether the
+   path is the bootstrap one. xquic records the path's own status earlier:
+   STANDBY when `create_xquic_path` finds the path a backup at its
+   creation, or when the tunnel-ready handler marks a backup bootstrap path
+   with `xqc_conn_mark_path_standby`. If that mark fails (it always does
+   without multipath), the client confirms the path ACTIVE instead.
+   `StandbyAgrees` compares the two.
+
+### One pass is one step
+
+`activate_pending_paths` (the PENDING slots) and `reactivate_waiting_paths`
+(the slots in the wait mask) walk the slots in index order inside one call
+and stop at the first attempt xquic refuses for want of a path id. The
+model runs such a pass as one action: it threads a record through the
+attempts (`Attempt`, `PendFrom`, `WaitFrom`) and writes it back once
+(`Commit`). `EnvIdReady` (`cb_ready_to_create_path`) runs the pending pass,
+then the waiting pass only if the pending pass did not stop, and so does
+`EnvIdWatchdog`, the path ID watchdog's retry; an add and the hold release
+(in `EnvTunnelReady`) run the pending pass only. Per-slot steps would do
+for safety but get liveness wrong both ways: fairness per slot could not
+rule out an earlier slot using up every path id, and it would hide a
+client whose pass stops too early. The tick's own work per slot (retry,
+validation poll, stable confirmation) stays one step per slot: a retry
+without a path id fails TRANSIENT and goes on, so the order changes
+nothing there.
+
+Each attempt follows its caller. Refused for want of a path id, a pending
+attempt leaves the slot PENDING, a retry fails TRANSIENT, a manual
+reactivation sets the slot's wait bit (and fires its event with TRANSIENT,
+a no-op), and the waiting pass keeps the bit and fires nothing. Any other
+outcome clears the bit (the pending pass writes none). A success takes the
+next fresh id; a PERMANENT failure may use the id up too (`xqc_path_init`
+can fail after the id's connection ids were marked used). While xquic is
+closing, every attempt fails `-XQC_CLOSING`, which arms nothing: the client
+fires the attempt's event with TRANSIENT, clears the slot's wait bit if it
+has one, and the pass goes on.
+
+### Path ids and the ready notification
+
+`idAvail` says that `xqc_conn_get_available_path_id` would succeed: the
+next path id is under the peer's limit and has a connection id from the
+peer and one of ours that the peer has acknowledged. The peer makes one
+usable (`EnvIdGrant`), or retires the connection id of ours that made it
+usable (`EnvIdRevoke`); a creation that succeeds, or fails PERMANENT, may
+use it up, and the model chooses whether another one is left.
+
+`notifyArmed` is xquic's `XQC_CONN_FLAG_MP_WAIT_MP_READY`. xquic sets it
+when a multipath connection starts (`xqc_conn_try_to_enable_multipath`) and
+when `xqc_conn_create_path` refuses for want of a path id. It calls
+`ready_to_create_path_notify` once, when the flag is set and a path id is
+usable, and clears the flag (`xqc_engine_process_conn`), and it never calls
+it once it is closing the connection. So `EnvIdReady` needs both, and a
+path id that becomes usable while the flag is clear brings no notification:
+the waiting slots then wait for the next refusal to set it again.
+
+The path ID watchdog (`tick_path_id_watchdog`, which every
+`mqvpn_client_tick` runs before xquic's main logic) is there for a server
+that grants no more path ids. `create_xquic_path` records when xquic first
+refused a path for want of a path id and which slots it refused that way.
+Its time and flags are cleared by a creation that succeeds, by
+`cb_ready_to_create_path`, and when no refused slot waits any more
+(`client_waits_for_path_id`); a slot's bit in the mask is cleared only by
+that slot's own attempt with another outcome, and by
+`mqvpn_client_add_path` for the slot it fills. 15 s
+(`PATH_ID_GRANT_TIMEOUT_US`) after the first refusal, once per wait, the
+watchdog runs the two passes of `cb_ready_to_create_path`, without the
+notification, when multipath is ready and no hold is set; it skips this
+retry when a refusal at or past that time has already come. A refusal 15 s
+or more after the first one, from the retry or from a later retry-timer or
+manual attempt, is taken to mean that the server will not grant on this
+connection. The watchdog then runs xquic's main logic once, so that a
+notification already due can still cancel the close, and closes the
+connection when reconnect is on, so that the paths join a new one, or logs
+once when it is off.
+
+While the record is set, xquic's notification is armed:
+`xqc_conn_create_path` sets the flag before each `-XQC_EMP_NO_AVAIL_PATH_ID`
+it returns, and `xqc_engine_process_conn` clears it only to deliver the
+notification, whose callback clears the record.
+
+`EnvIdWatchdog` is the retry. The model keeps none of the record, so the
+retry may run at any moment of a connection that is up, with multipath
+ready, no hold and the notification armed (`notifyArmed`), any number of
+times, also while xquic is closing (the
+tick does not ask): a superset of the code's retries that costs no
+variable. That is sound for the safety properties. For the liveness ones
+it adds behaviours and no fairness, so it can add counterexamples (each to
+be checked against the once-per-wait rule) but never remove one, and no
+liveness result rests on the retry. The close is one of the arbitrary
+closes, `EnvConnClose`, of which a run has at most `ConnCloseCap` (none in
+the configurations with a cap of 0); the log with reconnect off changes no
+modelled state. The one-slot model covers both the same way: the retry is
+a later `EnvActivate` and the close an `EnvConnClose`.
+
+### Quiet standby and the one-shot path idle timer
+
+xquic's path idle timeout does not close a quiet standby
+(`xqc_path_is_quiet_standby`): a path that is xquic-ACTIVE and STANDBY
+while another path works (`xqc_path_has_working_primary`). mqvpn leaves
+standby probing off, so the rule applies. `QuietStandby(i)` says the same
+in the model's terms: slot `i`'s path is xquic-ACTIVE and STANDBY, and
+another slot's path is xquic-ACTIVE and not STANDBY. Whether that sibling
+still works (no run of PTOs, no socket error) is left open: the reap of an
+orphan that is not a quiet standby (`EnvPathIdleReap`) is fair, and the
+reap of one whose sibling stopped working (`EnvPathIdleReapSiblingFailing`)
+may or may not happen.
+
+The path idle timer is one-shot. When it expires while the path is the
+only xquic-ACTIVE one, `xqc_timer_path_idle_timeout` returns without
+closing the path, and the timer stays unset until something arms it again.
+`EnvPathIdleSpend` (not fair) is such an expiry, for an orphan beside a
+live sibling that keeps the connection up: it marks the path's id in
+`idleSpent`, and `EnvPathIdleReap` then leaves the orphan alone.
+`EnvQuietRearm` (fair) is `xqc_conn_wake_quiet_standby`, which re-arms the
+timer of a path whose quiet window ends; the model clears the mark during
+the window instead, since nothing reads it meanwhile. That leaves two gaps
+of timing against xquic, both needing three slots and a backup scheduler:
+`EnvQuietRearm`'s comment gives them, and `wait_backup` reaches both.
+
+### Properties
+
+| Property | Kind | Meaning | Listed in |
+|----------|------|---------|-----------|
+| `TypeOK` | invariant | every variable in its range | every safety configuration |
+| `InvPerState`, `HoldNotAfterTunnelReady`, `OpsConsistent`, `ReleaseAtMostOnce`, `EarlierIncarnationsReleased`, `ReleasedMeansFinalized`, `NoLeakAtDestroy` | invariant | the one-slot model's, for every slot (`HoldNotAfterTunnelReady` for the connection) | every safety configuration |
+| `StaleEventHarmless`, `FreeQuiescent` | action | the one-slot model's, for every slot | every safety configuration |
+| `UniqueLiveIds` | invariant | no two live slots hold the same xquic path id, so `find_path_by_xqc_id` is unambiguous | every safety configuration |
+| `RemovalsMatch` | invariant | a pending removal names the live path of the slot and incarnation that raised it (the one-slot model's `RemovalsBelongToCurrentIncarnation`, per slot) | every safety configuration |
+| `XqcActiveIsLive` | invariant | a slot whose path xquic has ACTIVE is live | every safety configuration |
+| `UpHasXqcActive` | invariant | a connection that is up has an xquic-ACTIVE path (xquic closes the connection with its last one, `xqc_conn_should_close`) | every safety configuration |
+| `RemovalRecipient` | action | the delivery of a removal changes only the slot, and the incarnation, that raised it. While `DeliverRemoval` looks the slot up as `find_path_by_xqc_id` does, it follows from `RemovalsMatch` and `UniqueLiveIds`; it guards later edits of `DeliverRemoval` | every safety configuration |
+| `WaitMaskJustified` | action | a wait bit changes only in a step entitled to change it (an attempt on the slot, a reset, a reuse by an add, or the waiting pass finding the slot no longer eligible), and is set only by a manual reactivation refused for want of a path id | every safety configuration |
+| `StandbyAgrees` | invariant | a slot the client has ACTIVE or STANDBY is STANDBY exactly when xquic records its path as STANDBY | `standby`; also `rotate`, `wait` and `reuse`, where it holds trivially (no path is a backup under their scheduler). Left out of `backup`, `deep` and `wait_backup`, where it fails (finding 8), which leaves failover unchecked there too. So with a backup scheduler it is checked only on two slots without reuse (`standby`), and once by hand with `backup`'s constants under failover alone, where it held; failover on three slots is unchecked |
+| `RetryEscapes` | liveness | the one-slot model's, for every slot | `rotate_live` (the retry cap of 1 in `standby_live` and `wait_live` leaves no slot waiting in CREATE_WAIT or DEGRADED) |
+| `PendingEventuallyTried` | liveness | a PENDING slot on an established multipath connection with no hold leaves PENDING (it is tried with a path id; a refused attempt leaves it PENDING), unless the connection leaves that stage or the client is destroyed | every liveness configuration |
+| `WaitingEventuallyTried` | liveness | a slot waiting for a path id is eventually tried or loses its bit, unless the connection goes down or the client is destroyed, if the operator calls manual reactivation only finitely often | every liveness configuration |
+| `ValidatedEventuallyConfirmed` | liveness | a path xquic has validated is confirmed ACTIVE or STANDBY (by the tick's validation poll, or by the tunnel response for the path the connection starts on), unless it leaves VALIDATING otherwise or stops being xquic-ACTIVE | `standby_live`, `rotate_live` |
+| `DroppedLeadsToFree` | liveness | the one-slot model's, for every slot | none: it fails in every liveness configuration (finding 9). It stays in the module, to be listed again with the fix |
+
+No liveness property rests on the path ID watchdog: its retry is not fair
+(see below), and its close is an `EnvConnClose`, which is not fair either.
+
+### Fairness: the environment assumptions
+
+The liveness results hold under these assumptions and the bounds of each
+configuration, and no others. From the one-slot model:
+
+- a removal, once due, is delivered (`DeliverRemoval`), and the platform
+  releases a dropped slot's transport and reports it (`PlatformRelease`,
+  then the delivery of the release call, current or stale, as one action,
+  the one-slot model's `DeliverRelease`);
+- a connection in progress gets its tunnel response (`EnvTunnelReady`),
+  and the platform reports the tunnel up (`EnvEstablish`);
+- while RECONNECTING, the reconnect timer fires (`EnvReconnectSame`,
+  `EnvReconnectForward` and `EnvReconnectWrap` as one action);
+- an orphan that cannot be reaped idles the connection out
+  (`EnvConnIdleTimeout`);
+- armed retry timers fire (`EnvRetryFire`, per slot).
+
+The table adds:
+
+- the close that ends a closing window comes (`EnvConnCloseClosing`); the
+  other closes may or may not;
+- the tick polls a VALIDATING slot whose path xquic has validated
+  (`EnvValidationPoll`, per slot): the tick runs on every established
+  multipath connection;
+- the path idle timeout reaps an orphan that is not a quiet standby and
+  whose timer is not spent (`EnvPathIdleReap`, per slot; the one-slot
+  model has this action fair too, and the table adds the two conditions);
+- the end of a quiet window re-arms a spent timer (`EnvQuietRearm`, per
+  slot): xquic's send rounds keep coming (the keep-alive PING keeps the
+  engine running), and the fairness forces the step only in a window that
+  never ends, where nothing reads the mark;
+- the peer keeps granting path ids (`EnvIdGrant`); with `EnvIdReady`
+  below, this replaces the one-slot model's fair `EnvMpReady`. The mqvpn
+  server stops at 255 (see Scope), far above the 6 that the configurations
+  use. Runs where the peer grants none are explored too (`mpCredit`
+  false). A server that stops granting part way leads, with reconnect on,
+  to the path ID watchdog's close, once a refusal comes 15 s or more after
+  the first; that close
+  is an `EnvConnClose`, not fair, so the liveness results do not cover
+  such a server: they assume the grants;
+- an armed notification is delivered if a path id keeps becoming usable
+  (strong fairness on `EnvIdReady`, the one strong assumption). Weak
+  fairness would not do: in the model a usable path id can be taken away
+  again before the notification, by the peer's revoke or by one of the
+  client's own creations (an add, a manual reactivation, a retry), so
+  `EnvIdReady` can be enabled and disabled forever. This is an assumption
+  about the environment, and xquic meets it on its ordinary receive path:
+  the ready check runs in the same engine pass as the packet that makes a
+  path id usable (the packet asks for a pass, `xqc_engine_packet_process`
+  runs it before it returns, and `xqc_engine_process_conn` delivers the
+  armed notification), so no client call comes between. Reading the code
+  finds three exceptions (none was reproduced in a run) in which the
+  notification waits for a later pass and a client call can take the path
+  id first:
+  - a packet that xquic drops as tolerable (`-XQC_EIGNORE_PKT`, for
+    example for a STREAM frame over the fork's reassembly cap) after an
+    ACK or connection-id frame in it was already applied asks for no
+    pass;
+  - after a spurious loss, a connection id of ours can first be marked
+    acknowledged indirectly, in the send phase, after that pass's check;
+  - a receive made while the engine runs, from inside a callback, gets no
+    pass of its own, so in the send phase it misses the check.
+    `include/libmqvpn.h` rules this out only in part: the transport ops,
+    `tunnel_closed` and the certificate verifier must not re-enter the
+    library, but `reconnect_scheduled` and `state_changed` may call
+    connect or disconnect, and the header says nothing about a receive
+    from the other callbacks.
+
+Deliberately absent:
+
+- fairness on xquic's validation of a path (`EnvXqcValidate`): an
+  unreachable path is never validated, and no property needs one to be;
+- any step that delivers the ready notification while it is not armed:
+  `EnvIdReady` requires `notifyArmed`. A notification xquic does not send
+  would rescue a waiting pass that stopped too early, the error that
+  `WaitingEventuallyTried` is there to catch;
+- fairness on the path ID watchdog's retry (`EnvIdWatchdog`). The code
+  does retry once per wait, but no property needs it (the fair grant and
+  the strongly fair notification already offer every waiting slot a path
+  id), and the model's retry may run at any moment, so a fair one would
+  rescue a pass that stopped too early just as an unarmed notification
+  would.
+
+Every other action may or may not happen: the peer's revoke
+(`EnvIdRevoke`), the path ID watchdog's retry (`EnvIdWatchdog`), the
+spending of an orphan's idle timer (`EnvPathIdleSpend`), the reap of a
+quiet standby whose sibling fails
+(`EnvPathIdleReapSiblingFailing`), xquic's spontaneous abandons and
+removals of a path, the other closes, the stable confirmation, duplicated
+release calls, destroy, and the operator's calls (connect, add, drop,
+remove, manual reactivation, disconnect).
+
+`WaitingEventuallyTried` carries one more assumption, inside the property
+itself: that the operator calls manual reactivation only finitely often.
+Without it the property fails on three slots (with the constants of
+`wait`). The part of TLC's counterexample that xquic's ordering allows is
+a cycle: between two grants the operator reactivates an earlier slot,
+which is refused for want of a path id and joins the wait mask; the next
+grant's notification runs the waiting pass, which goes in index order and
+tries that slot first; its creation fails PERMANENT after using up the
+path id (`xqc_path_init` can fail once the id's connection ids are marked
+used), so the later waiting slot is refused again. The trace's other
+steps are incidental: grants while the notification is armed, which
+xquic would deliver in the same pass, and a revoke by the peer. It is a
+witness in the model, not a realistic outage: starving the slot for good
+needs `xqc_path_init` to fail on every round and more grants than the
+server gives. On two slots the property holds without the assumption
+(with the constants of `rotate_live`): the slot reactivated over and over
+and the waiting slot are then both not live, and no path would be left to
+keep the connection up.
+
+`PendingEventuallyTried` needs no assumption about manual reactivation
+beyond the strong fairness on the ready notification:
+`cb_ready_to_create_path` runs the pending pass first, so every
+notification offers its path id to the PENDING slots before any waiting
+one. Its result has a bound of its own, though. No liveness configuration
+adds a path to a slot twice (`MaxIncarnations` 1, `MaxReuses` 0), while
+`mqvpn_client_add_path` puts a new path in the lowest CLOSED_FREE slot.
+So no run covers a lower slot that is removed and added again over and
+over: the pending pass also goes in index order, so that slot would take
+each path id ahead of a later PENDING slot.
+
+### Configurations, and how each shows it reached its target
+
+Each safety configuration is sized for one target, and its vacuity gate
+shows that the target was reached. Some actions are split by outcome so
+that the coverage report shows it, at no cost in states: `ApiAddFresh` and
+`ApiAddReuse` (a new slot or a used one), `EnvReconnectSame`,
+`EnvReconnectForward` and `EnvReconnectWrap` (how the primary moves),
+`DeliverReleaseCurrent` and `DeliverReleaseStale` (whether the handle is
+the slot's current one), `EnvTunnelReadyMarked`, `EnvTunnelReadyMarkFails`
+and `EnvTunnelReadyPlain` (the mark of a backup bootstrap path),
+`EnvValidationPollActive` and `EnvValidationPollStandby` (the target),
+`EnvConnClose` and `EnvConnCloseClosing` (whether a refused abandon found
+xquic closing), and `EnvPathIdleReap` and `EnvPathIdleReapSiblingFailing`
+(whether the path is a quiet standby). Every action must take a step
+except the run's allowed-dead ones, which `run_tlc.sh` lists with the
+bound that rules each one out.
+
+| Configuration | Target | What its gate shows |
+|---------------|--------|---------------------|
+| `rotate` | closes and reconnects (two closes, a retry cap of 2, one abandon), no backup scheduler | the primary moving forward and wrapping around (`EnvReconnectForward`, `EnvReconnectWrap`), and the close that ends a closing window (`EnvConnCloseClosing`). Not that the second close matters: one close and a failed start reach the wrap |
+| `standby` | `StandbyAgrees` under failover and backup_fec, adds with and without the flag | a backup bootstrap path marked standby and the mark failing (`EnvTunnelReadyMarked`, `EnvTunnelReadyMarkFails`), a slot polled STANDBY (`EnvValidationPollStandby`), and a quiet standby's timer re-armed (`EnvQuietRearm`) and the standby reaped as its sibling fails (`EnvPathIdleReapSiblingFailing`) |
+| `wait` | three slots, so that a slot waits for a path id or stays PENDING while another is tried | every action its bounds allow; the cases across slots happen inside one action, so the reach checks below show them |
+| `reuse` | one add into a used slot, and a duplicated or late release call | `ApiAddReuse`, `DeliverReleaseStale` (a release for the slot's previous handle) and `PlatformDupRelease` |
+| `backup` | `standby`'s schedulers and flags with one add into a used slot | `ApiAddReuse` and `DeliverReleaseStale` together with the backup splits |
+| `deep` | the bounds of the two-slot configurations at once, every scheduler | every action, none allowed dead |
+| `wait_backup` | three slots with the backup schedulers and one close | every action its bounds allow; the reach checks show the gaps of `EnvQuietRearm` |
+
+The liveness runs have no gate. These one-off reach checks, each an
+invariant or action property that TLC had to find violated, show that the
+properties' situations occur (they are not part of `run_tlc.sh`):
+
+- a wait bit, and a PENDING slot inside `PendingEventuallyTried`'s
+  antecedent, occur with the constants of `standby` and of `rotate`; the
+  closing window with those of `rotate`;
+- with two slots, at most one slot ever waits for a path id, and at most
+  one is PENDING on an established connection (both invariants hold on the
+  whole state spaces of `standby` and `rotate`); with three (`wait`), two
+  slots wait at once, and two are PENDING at once inside
+  `PendingEventuallyTried`'s antecedent. Hence the three-slot liveness run
+  `wait_live`;
+- an attempt while xquic is closing and no path id is usable occurs with
+  the constants of `rotate`;
+- a retry of the path ID watchdog that changes a slot while xquic is
+  closing occurs with the constants of `wait_backup` (an add refused for
+  want of a path id, then a sibling's drop refused while xquic closes);
+  with the constants of `rotate` it never occurs (an action property that
+  holds on the whole state space);
+- both gaps of `EnvQuietRearm` occur with the constants of `wait_backup`.
+
+No configuration reaches a waiting pass that stops before a later waiting
+slot: that needs four slots (one that takes the last id, a waiting slot
+refused, and a later one, none of them live, beside the path that keeps the
+connection up).
+
+### The C sequences (`test_path_table_seq`)
+
+`tests/test_path_table_seq.c` runs 18 hand-written sequences against the
+same private copy of `src/mqvpn_client.c` and the same scripted fake xquic
+as the client-glue replay. At checkpoints, mostly after each external
+operation and sometimes after a short group of them (the connection
+start in `bring_up`, two adds in a row), a sequence compares the whole
+path table: the number of slots in use, then for each
+slot its state, whether its xquic path is live, its xquic path id, whether
+its transport is attached, and its handle, then the primary index, the
+wait mask, multipath readiness and the hold. So an operation that touches
+a slot it should not is caught at the next checkpoint. The sequences check the
+implementation on the cases they choose; nothing ties them to the model,
+from which no traces are generated.
+
+They cover:
+
+- a removal delivered by path id reaching only the slot that owns it, and
+  a freed slot reused with a new handle (`seq_removal_delayed_and_reuse`,
+  `seq_reuse_third_slot_while_two_live`);
+- path-id waiting, served one id per notification or two in one
+  (`seq_path_id_one_at_a_time`, `seq_path_id_two_in_one_notification`);
+- the two passes kept apart: an add runs only the pending pass, even with
+  path ids usable for the waiting slots
+  (`seq_add_runs_only_the_pending_pass`), and a notification whose pending
+  pass is refused does not run the waiting pass
+  (`seq_pending_refusal_skips_the_waiting_pass`);
+- the path ID watchdog's retry: path ids usable but no notification
+  delivered, a PENDING slot and a waiting slot are left alone 1 µs before
+  `PATH_ID_GRANT_TIMEOUT_US` and tried at it, the PENDING slot first
+  (`seq_path_id_watchdog_retries_both_passes`; the waiting slot is removed
+  late enough that its retry timer is not due yet), and a retry whose
+  pending pass is refused does not run the waiting pass
+  (`seq_path_id_watchdog_pending_refusal_skips_waiting`);
+- reconnects that move the primary and reset every slot, the wait mask and
+  readiness (`seq_reconnect_rotates_and_resets`,
+  `seq_handshake_watchdog_rotates`, and
+  `seq_rotation_three_slots_skips_unusable`, where a dropped slot is
+  skipped until it is released and reused);
+- the validation poll confirming a slot whatever its position, past a
+  sibling still validating or one xquic is closing, and confirming nothing
+  for a path no slot owns (the four `seq_validation_not_blocked_*`
+  sequences);
+- the status a path is created with under backup_fec, and the standby mark
+  of a backup bootstrap path under failover, accepted or refused
+  (`seq_backup_fec_secondary_created_standby`,
+  `seq_bootstrap_backup_marked_standby`,
+  `seq_bootstrap_backup_mark_standby_fails`).
+
+Ten of them use three slots, the three that keep the passes apart use four,
+the others one or two. The fake's `xqc_conn_close_path` succeeds unless a
+sequence scripts a refusal, and the fake has no path idle timer and no
+quiet-standby rule, so no sequence can show the stall of finding 9.
+
+**Reading a failure.** `FAIL <step>: slot <n> <field> got=<x> want=<y>`,
+or `FAIL <step>: <field> got=<x> want=<y>` for a field of the whole table
+(`n_paths`, `primary`, `wait mask`, `multipath_ready`, `hold`), where
+`<step>` is the operation's label in the sequence. The table as the code
+has it and the client's last log lines follow, and the test aborts. An
+`Assertion … failed` comes from a sequence's own check of a call or a
+count, for example that the ready notification is armed again
+(`fake_xqc_notify_armed()`).
+
 ## Scope
 
 - Checked against the C code: `path_on_event()` and
   `path_fsm_tick_confirm_stable()`, with the two caller prefixes above.
 - Checked against the client glue by replay (`test_path_slot_mbt`): the
   environment actions, API entry points, tick dispatch, connection lifecycle
-  and destroy, for the classes and probes above.
+  and destroy, for the classes and probes above, on one slot.
+- Checked on chosen sequences over several slots (`test_path_table_seq`):
+  the implementation on those sequences, not its conformance to a model.
+- Modelled for several slots (`MqvpnPathTable.tla`, checked by TLC only):
+  primary rotation, the id-keyed lookup of removals, path-id waiting
+  across slots and the path ID watchdog's retry, backup classification
+  and the status xquic records for a path, the quiet standby and the
+  one-shot path idle timer, and xquic's closing window where the drop of
+  a path xquic could otherwise close finds it (its abandon refused). Three
+  slots are checked by the `wait`, `wait_live` and `wait_backup`
+  configurations and by ten of the C sequences (three more use four).
 - Transcribed but not checked against the code: what remains of the
   environment actions that the replay cannot reach, i.e. xquic's own
   behaviour (the fake scripts it), the handshake watchdog and the data
-  plane. Liveness is checked on the model only; time is abstracted (the
-  driver advances the clock past each deadline and checks the boundary
-  only for the retry timer).
+  plane; and all of `MqvpnPathTable.tla`, whose behaviour nothing replays.
+  The `Formal` workflow does not run when only `src/mqvpn_client.c`
+  changes, so a change to the client's rules for several slots needs the
+  matching model change, and a `table` run, by hand. Liveness is checked on
+  the models only; time is abstracted (the driver advances the clock past
+  each deadline and checks the boundary only for the retry timer).
 - Not modelled:
-  - several slots;
-  - primary rotation and cross-slot id lookups;
-  - the scheduler;
+  - the scheduler's choice of a path for each packet (the table model reads
+    the scheduler only to classify backup paths);
   - reinjection;
   - `connect()` with no path at all (`cli_start_connection` then starts
-    without a primary; the model's slot is always the primary);
-  - the draining window after a disconnect.
+    without a primary; in both models the connect needs an attached
+    primary);
+  - every closing window of the connection that no drop observes, the
+    draining window after a disconnect among them: such a close is one
+    step (`EnvConnClose`);
+  - a closing window that only a drop xquic would refuse anyway finds.
+    `xqc_conn_close_path` checks for a closing connection before anything
+    else, so while xquic is closing it refuses every abandon with
+    `-XQC_CLOSING`, also that of the only xquic-ACTIVE path, of a path
+    whose removal is pending, and on a connection without multipath. The
+    model enters the window only through the drop of a path xquic could
+    otherwise close; the others are refused without it, so what follows
+    in such a window is not explored. For example: the only xquic-ACTIVE
+    path is dropped after xquic started to close, and a PENDING slot's
+    next attempt then fails with `-XQC_CLOSING` (TRANSIENT, nothing
+    armed), which the model does not reach that way;
+  - the peer's PATH_STATUS frames, which also set the status xquic records
+    for a path (the mqvpn server sends none);
+  - the peer's retirement of a connection id that is in use;
+  - the path ID watchdog's record and its timing: its retry may come at
+    any moment the notification is armed, any number of times
+    (`EnvIdWatchdog`), and its close
+    is one of the arbitrary closes (`EnvConnClose`);
+  - the server's limit on path ids. The model's peer grants them without
+    end (`EnvIdGrant` is fair), but the mqvpn server raises the limit 8 at
+    a time, when the client reports itself blocked (PATHS_BLOCKED, at most
+    once per PTO), and stops at 255 (`MQVPN_MAX_PATH_ID_GRANT`, set in
+    `mqvpn_build_conn_settings`). A connection never uses a path id twice,
+    so once its paths have used every id up to 255, it can create no path
+    until a reconnect, which the path ID watchdog starts on a refusal
+    `PATH_ID_GRANT_TIMEOUT_US` (15 s) or more after the first one when
+    reconnect is on. The configurations allow 6 ids per connection and
+    never come near it.
 
 The draining window: `mqvpn_client_disconnect` sets the client CLOSED while
-`c->conn` still drains (`:3715-3720`: `xqc_conn_close` only moves the
+`c->conn` still drains (`:3950-3955`: `xqc_conn_close` only moves the
 connection to CLOSING; `cb_h3_conn_close` clears `c->conn` later). On a
 multipath-ready connection, an `add_path` in that window runs
-`activate_pending_paths` (`:3852-3853`), whose `-XQC_CLOSING`
-(`xqc_multipath.c:1251-1252`) is classified TRANSIENT (`:2753-2758`). The
+`activate_pending_paths` (`:4088-4089`), whose `-XQC_CLOSING`
+(`xqc_multipath.c:1318-1319`) is classified TRANSIENT (`:2962-2967`). The
 new slot goes PENDING → CREATE_WAIT
-with the client CLOSED, and no tick retries it. The model closes a
-connection in one step (`EnvConnClose`); no checked property is affected
-(`RetryEscapes` exempts a client whose connection is closed for good).
+with the client CLOSED, and no tick retries it. Both models close a
+connection in one step (`EnvConnClose`; the table model's closing window
+is only the one that the refused abandon of a path xquic could otherwise
+close runs into); no checked property is
+affected (`RetryEscapes` exempts a client whose connection is closed for
+good).
 
 ## Findings
 
@@ -778,7 +1456,7 @@ connection in one step (`EnvConnClose`); no checked property is affected
    PATH_ABANDON could not be sent or failed, or it succeeded but the removal
    was still pending when the connection closed: xquic then destroys its
    paths without notifying (`xqc_conn_destroy_paths_list`,
-   `xqc_multipath.c:1417-1431`). Nothing resets the slot once the connection
+   `xqc_multipath.c:1498-1512`). Nothing resets the slot once the connection
    is gone for good. It holds no transport (the release call still happens)
    and add_path appends rather than reusing it, so this costs a table slot,
    nothing more.
@@ -788,23 +1466,23 @@ connection in one step (`EnvConnClose`); no checked property is affected
    domain covers every value below `INT_MAX`; a saturating increment would
    remove the last caveat.
 4. **A new path id is trusted to be nonzero.** `activate_via_xquic_classify`
-   forwards xquic's id unchecked (`:2772-2782`); the guarantee is
-   `xqc_conn_get_available_path_id`'s (`xqc_conn.c:6152-6175`).
+   forwards xquic's id unchecked (`:2981-2991`); the guarantee is
+   `xqc_conn_get_available_path_id`'s (`xqc_conn.c:6217-6240`).
 5. **A Debug build asserts on a close before the TUN is up.** Fixed by
    #416 (`f8810ac1`): the transition table now has TUNNEL_READY →
    RECONNECTING.
 6. **The tunnel-ready dispatch could mark a re-added primary ACTIVE too
    early.** Fixed: `cli_connect_ip_on_body` dispatched VALIDATION_OK to the
-   primary slot whenever it was attached and VALIDATING (`:2358-2377`),
+   primary slot whenever it was attached and VALIDATING (`:2508-2527`),
    without checking that the slot's path was still the bootstrap path
    (`xqc_path_id == 0`). A primary dropped and re-added, and activated on a
    new xquic path, before the CONNECT-IP response could therefore be marked
    ACTIVE while xquic was still validating that path. The re-add reuses the
-   slot when it is the first CLOSED_FREE one (`:3805-3811`); the activation
+   slot when it is the first CLOSED_FREE one (`:4040-4046`); the activation
    comes from the re-add itself or from `cb_ready_to_create_path`
-   (`:3852-3853`, `:2897-2908`). `tick_check_all_validations` (`:4634`)
-   polls only VALIDATING slots (`:4656`), so it stopped watching the path,
-   and a later validation timeout removed it (`cb_path_removed`, `:3092-3109`),
+   (`:4088-4089`, `:3106-3122`). `tick_check_all_validations` (`:4712`)
+   polls only VALIDATING slots (`:4734`), so it stopped watching the path,
+   and a later validation timeout removed it (`cb_path_removed`, `:3318-3335`),
    which moved the slot to DEGRADED (CLOSED_RECOVERABLE at the retry cap).
    In the model, freeing the primary before the response needs the abandon
    of its xquic-ACTIVE bootstrap path to succeed, the first exception
@@ -816,12 +1494,206 @@ connection in one step (`EnvConnClose`); no checked property is affected
 7. **The FSM's FROZEN mark never reached xquic.** Removed: the FSM no
    longer notifies xquic. The mark was sent after xquic had already
    dropped the path, and draft-21 §3.3 has no "frozen" wire status.
+8. **Under backup_fec the client can confirm ACTIVE a path that xquic
+   keeps STANDBY** (`StandbyAgrees`). Until a path is added with
+   `MQVPN_PATH_FLAG_BACKUP`, backup_fec makes every path but the bootstrap
+   one a backup, so `create_xquic_path` creates an unflagged secondary
+   STANDBY. The first add with the flag sets `backup_flag_seen`, and from
+   then on only flagged paths are backups (`client_path_is_backup`). If
+   that add comes after the secondary was created and before
+   `tick_check_all_validations` confirms it, the poll classifies the
+   secondary under the new rule and confirms it ACTIVE, while xquic keeps
+   the status it created the path with: the client never tells xquic of
+   the change (it does not call `xqc_conn_mark_path_available`). If the
+   add comes after the poll, the two agree on STANDBY, but the path stays
+   a backup all the same, against the rule `include/libmqvpn.h` gives for
+   the flag (once any path is added with it, only flagged paths are
+   STANDBY). Either way this lasts until the path's xquic path is created
+   again (a retry, a reactivation or a reconnect). The failover scheduler
+   is not affected: it classifies a path by its own flag alone. With the
+   constants of `backup`, `deep` and `wait_backup` TLC finds the
+   disagreement, so they leave the invariant out; the other safety
+   configurations list it.
+
+   Only a program that calls the library itself reaches it (through the C
+   API, or through the Android SDK's `NativeBridge` directly), by adding
+   an unflagged secondary before its first flagged path. The shipped CLI,
+   desktop service, Android and iOS apps cannot: the desktop clients add
+   every configured path before they connect, under backup_fec with two
+   or more paths at least one of them carries the flag, a re-add keeps
+   it, and the management IPC cannot add a path; the Android and iOS apps
+   set the flag only under failover.
+
+   What follows for such a program, from reading the code, not run: the
+   client's log, `path_event`, `mqvpn_client_get_paths` and the management
+   IPC report the path active, and no client interface shows the status
+   xquic holds, while the server's control API counts the path as a
+   standby. xquic on the client runs it as a backup: it is not aggregated
+   with the primary, and it carries ordinary uplink data only when no
+   path that is not a backup is in the same or a better performance
+   class, besides reinjected packets, the copies that the redundant mode
+   pins to it, and FEC repair packets if the server itself runs
+   backup_fec. If the primary fails, traffic may move to the flagged
+   backup rather than to this path. While the primary works the path is
+   neither kept alive nor checked for idleness, so it can read active
+   after its link has died. On the downlink a server running wlb ignores
+   the status and one running minrtt only ranks the path after the
+   primary within a class; only a server whose own scheduler is
+   backup_fec treats it as a backup (a client cannot request that). With
+   the hybrid TCP lane in `auto` mode the path counts toward the two
+   active paths that send new TCP flows to the stream lane, which then
+   has one path to use. Nothing crashes and no data is lost. Severity:
+   low.
+
+   The fix, with a C sequence that reproduces the case, is a separate
+   change: the poll can take its target from the status xquic reports for
+   the path (`path_app_status`, in the path statistics the poll already
+   reads), the fake xquic has to report that status too, and the header's
+   rule for the flag can be reworded to cover only paths created after
+   the first flagged add.
+9. **A dropped path can stay in xquic, and its slot stay CLOSED_DROPPED,
+   until the connection ends** (`DroppedLeadsToFree`). The client asks
+   xquic once, at the drop (`mqvpn_client_on_platform_path_dropped`,
+   `mqvpn_client_remove_path`), to abandon the path, and ignores the
+   result. `xqc_conn_close_path` refuses while the path is the
+   connection's only xquic-ACTIVE one (`-XQC_EMP_NO_ACTIVE_PATH`). The
+   slot then stays CLOSED_DROPPED with its xquic path live, and while
+   another slot is attached, on a connection the client is not closing,
+   the client answers every send on that path with EAGAIN, so xquic does
+   not close the path for a socket error either. Nothing asks again once
+   another path is ACTIVE, which mostly leaves the path idle timeout, on
+   either end, to close the path. Two mechanisms stop it. Both are rare
+   and of low severity, but their effects differ.
+
+   - **The path is a quiet standby.** Under failover, or under backup_fec
+     once a flagged path was added, a flagged bootstrap path is marked
+     STANDBY at the tunnel response, and a backup is created STANDBY.
+     Dropped while it is the only xquic-ACTIVE path, such a path stays
+     ACTIVE and STANDBY in xquic, and once a sibling that xquic has
+     AVAILABLE works, `xqc_timer_path_idle_timeout` re-arms its timer
+     instead of closing it, for as long as the sibling works at each
+     expiry. The server keeps its side of the path the same way, since it
+     has received the STANDBY status, which the client sends at the
+     tunnel response for a flagged bootstrap path, and with the path's
+     creation for a backup.
+
+     From reading the code, not measured. The configuration is common:
+     by default the CLI flags every path but the first under failover,
+     and the reconnect rotation starts every second connection of a
+     two-path failover setup on the backup. The timing is narrow: the
+     drop has to come between the tunnel response and the sibling's
+     validation, a window that is often empty without
+     `RequestServerScheduler` and one round trip on the sibling with it.
+     The likelier route is wider: the primary stays attached but does not
+     validate (an outage behind a link that is up), so the connection
+     runs on the backup alone; the backup then loses its link or address,
+     and the primary comes back before the dropped path's next idle
+     expiry. That is unlikely on any one connection, and plausible over
+     weeks on a flaky multi-WAN or mobile setup.
+
+     Effects, from reading the code, not run: one of the
+     `MQVPN_MAX_PATHS` slots is lost for the rest of the connection, and
+     the path list shows the old handle closed with live numbers; with
+     every slot in use, the re-add of that interface fails every 3 s
+     (POSIX and Windows). Packets the scheduler put on the path stay in
+     its buffer and are retried on every engine pass, except copies made
+     for retransmission whose packet has since been acknowledged (or, for
+     a DATAGRAM, dropped): `xqc_conn_drop_obsolete_scheduled_packets`
+     removes those at the start of every scheduling round. Fresh packets,
+     and copies still unacknowledged, stay. Stuck DATAGRAM
+     packets, usually a few, keep their places in xquic's DATAGRAM backlog
+     (256 packets) for the life of the connection; at worst the tunnel
+     sends nothing while the connection stays up, until a restart. While
+     the dropped path has had fewer than three PTOs it counts as a working
+     alternative, so a stall of the primary moves data onto it: tunnel
+     packets are lost, and stream data can stall until a reconnect. The
+     server keeps sending to the old address, then probes it. A run that
+     showed the backlog or the stall under ordinary traffic would make this
+     one medium.
+
+   - **The path's idle timer is spent.** The path idle timer runs from
+     the last packet with the path's connection ID and fires once. If the
+     dropped path is still the only xquic-ACTIVE one then,
+     `xqc_timer_path_idle_timeout` returns without closing it, and
+     nothing arms the timer again: the platform no longer reads the
+     path's socket, so no packet arrives for it. When a sibling validates
+     later, nothing removes the path. This needs no backup.
+
+     It is rarer. The connection outlives that expiry only if a packet
+     was accepted on another path after the dropped path's last one (with
+     equal expiries the connection idle timer runs first and closes the
+     connection), yet no other path may be ACTIVE at that moment, while a
+     validating path lasts only three PTOs and a healthy sibling turns
+     ACTIVE with its first reply. The server's one-shot timer for the
+     path must be spent the same way, or its PATH_ABANDON lost; otherwise
+     that abandon frees the slot or closes the connection. Cases that
+     meet all of this, from reading the code: a sibling that was ACTIVE,
+     was abandoned by the server and is retried on a lossy link; a
+     half-validated sibling, or a late reply on a slow one; or, with three
+     or more interfaces, a sibling that flapped while a third slot stayed
+     attached. On a host with two interfaces a platform drop of the
+     sibling closes the connection instead. TLC's counterexamples are
+     witnesses in a model without time, not runs that could happen as
+     printed.
+
+     Effects, from reading the code, not run: the same lost slot and
+     closed entry as above, but this path is AVAILABLE, not STANDBY, so it
+     is not left alone. The keep-alive gives it a PING every 15 s that can
+     never be sent. The PING is no retransmission copy, so
+     `xqc_conn_drop_obsolete_scheduled_packets` leaves it: the buffer is
+     never empty, and xquic retries it on every engine pass for as long as
+     the path lasts. The server keeps its side of the path and probes the
+     client's old address. Possibly
+     also: stuck DATAGRAM packets take backlog places as above; stuck
+     STREAM frames stall their stream until a reconnect; under failover,
+     if nothing on the path was unacknowledged at the drop, it can pass
+     for a working primary, so that the backup scheduler does not fall
+     through to the STANDBY sibling and the uplink stalls until the
+     connection idles out; and the unsendable PINGs grow the send queue by
+     one packet every 15 s, until after about 68 hours every write is
+     refused. Any AVAILABLE path whose abandon was refused has the same
+     effects until its idle timer closes it, up to 120 s later.
+
+   TLC finds both in the table model. With the constants of every
+   liveness configuration (`rotate_live`, `standby_live`, `wait_live`) its
+   counterexample is the spent timer; the quiet standby shows with those
+   of `standby_live` once a scratch copy of the model never spends a
+   timer. The model allows the server's abandon of the path but does not
+   require it (`EnvXqcRemoveActive` is not fair; with `wait_live`'s
+   `AbandonCap` of 0 it never happens). The one-slot model's
+   `DroppedLeadsToFree` holds because both mechanisms need a sibling,
+   which it does not have (its first exception reads a successful abandon
+   of the xquic-ACTIVE path as a sibling being active). In the table model
+   the property is listed in no configuration; it stays in the module, to
+   be listed again with the fix. The fix, with its C sequence, is a
+   separate change and covers both mechanisms: once
+   `tick_check_all_validations` confirms another slot ACTIVE or STANDBY,
+   the client can ask xquic again to abandon each CLOSED_DROPPED slot
+   whose path is still live. That needs neither end's idle timer, and the
+   PATH_ABANDON it sends clears the server's side too.
 
 ## Sensitivity checks
 
 A green run means something only if the checks can fail. The table records
 one-off runs of deliberate mutations; they are not part of CI. Each mutation
-was applied to a scratch copy of the tree and caught as expected:
+was applied alone, to a scratch copy of the tree or to the working tree and
+then reverted, and was caught as the row says; the path table rows also
+record what was not caught. "Sequence test" is `test_path_table_seq`; the
+model's mutations were checked with the constants named in the row. The
+path table model's rows and the reach checks listed under its
+configurations ran on the model before the path ID watchdog's retry
+(`EnvIdWatchdog`) was added, except the undecided run in the waiting-pass
+row, which ran on an earlier revision. That action is not fair and only
+adds behaviours, so a mutation caught before is caught still. The rows
+that were not caught were not run again, except the attempt while xquic
+is closing, so whether the added behaviours catch them now is open. The
+short-running rows whose mutated code the action runs (a
+creation that keeps the next path id, an attempt that clears the whole
+wait mask, an attempt while xquic is closing) ran again on the final
+model with the same result, as did the two-slot reach checks that are
+invariants (at most one slot waiting, at most one PENDING on an
+established connection) and the two reach checks of the watchdog's retry
+while xquic is closing.
 
 | Mutation | Caught by |
 |----------|-----------|
@@ -860,10 +1732,41 @@ was applied to a scratch copy of the tree and caught as expected:
 | the public `path_event` forwarding removed from `path_fsm_fire_path_event` | MBT: `ADD step, path_event delivered got=0 want=1` |
 | `tick_reconnect` without the RECONNECTING check | MBT: abort in `client_set_state()` (`invalid state transition`) |
 | the finding-6 fix reverted (`xqc_path_id == 0` dropped from the tunnel-ready dispatch) | MBT: `TUNNEL_READY step, slot.state got=3 want=2` |
+| `cb_path_removed` updates slot 0 instead of the slot `find_path_by_xqc_id` finds | sequence test: `FAIL 3 removal of B: slot 0 live got=0 want=1` |
+| `reactivate_waiting_paths` returns after the first slot it carries out | sequence test: `Assertion 'fake_xqc_notify_armed()' failed`; with that sequence left out, `FAIL grant 2: B and C: slot 2 state got=DEGRADED want=VALIDATING` |
+| `activate_via_xquic_classify` clears the whole wait mask, not the slot's bit | sequence test: `FAIL grant 1: B: wait mask got=0 want=4` |
+| `client_reset_paths_for_reconnect` keeps `primary_path_idx` | sequence test: `FAIL reconnect: slot 0 state got=VALIDATING want=PENDING` |
+| `client_reset_paths_for_reconnect` keeps `wait_path_id_mask` | sequence test: `FAIL reconnect: wait mask got=2 want=0` |
+| `tick_handshake_watchdog` returns at once | sequence test: `Assertion 'fake_xqc_cmds.h3_conn_close == 1' failed` |
+| `tick_check_all_validations` stops at a slot xquic lists no metrics for (`if (!pm) continue;` → `break`) | sequence test: `FAIL validate one secondary: slot 2 state got=VALIDATING want=ACTIVE` |
+| `tick_check_all_validations` stops at a slot whose path is not ACTIVE (that `continue` → `break`) | sequence test: `FAIL validate C: slot 2 state got=VALIDATING want=ACTIVE` |
+| `create_xquic_path` creates every path AVAILABLE | sequence test: `Assertion 'fake_xqc_cmds.last_path_status == 1' failed` |
+| `mqvpn_client_add_path` always appends | sequence test: `FAIL 6 add D: n_paths got=4 want=3` |
+| `client_next_primary_idx` takes the next slot without the eligibility test | sequence test (`seq_rotation_three_slots_skips_unusable`, at its first reconnect): `Assertion 'fake_xqc_cmds.h3_connect == 1' failed`; the two-slot rotation sequences cannot tell |
+| `mqvpn_client_add_path` also runs `reactivate_waiting_paths` after `activate_pending_paths` | sequence test: `FAIL add D with two path IDs: slot 1 state got=VALIDATING want=DEGRADED` |
+| `cb_ready_to_create_path` runs `reactivate_waiting_paths` even when `activate_pending_paths` stopped | sequence test: `Assertion 'fake_xqc_cmds.create_path == 2' failed` |
+| `tick_path_id_watchdog`'s retry no longer runs `reactivate_waiting_paths` after `activate_pending_paths` | sequence test (`seq_path_id_watchdog_retries_both_passes`, at the timeout): `Assertion 'fake_xqc_cmds.create_path == 2' failed`; no other test fails |
+| `tick_path_id_watchdog`'s retry runs `reactivate_waiting_paths` even when `activate_pending_paths` stopped (its `== 0` test dropped, the call kept) | sequence test (`seq_path_id_watchdog_pending_refusal_skips_waiting`, at the timeout): `Assertion 'fake_xqc_cmds.create_path == 2' failed`; no other test fails |
+| a creation keeps the next path id (wait) | TLC: `UniqueLiveIds` |
+| `DeliverRemoval` updates the other slot (rotate) | TLC: `RemovalRecipient`; with the whole safety list, `XqcActiveIsLive` fails first on the same trace |
+| `DeliverRemoval` marks the path xquic-ACTIVE (rotate) | TLC: `XqcActiveIsLive` |
+| a removal is recorded for the other slot (rotate) | TLC: `RemovalsMatch` |
+| the reconnect resets only the new primary (rotate) | TLC: `UniqueLiveIds` (the new primary's id 0 meets the old one's) |
+| the reconnect keeps a live slot with a non-zero path id (wait_backup) | TLC: `UniqueLiveIds` (the new connection hands that id out again) |
+| the reconnect keeps the wait mask (rotate) | not caught by the safety list (the reconnect may change every bit); liveness: `WaitingEventuallyTried`; sequence test: `FAIL reconnect: wait mask got=2 want=0` |
+| an attempt clears the whole wait mask (wait) | TLC: `WaitMaskJustified` |
+| an add also runs the waiting pass (wait) | not caught: no property tells it apart, though it changes the state space |
+| the validation poll always targets ACTIVE (standby) | TLC: `StandbyAgrees` |
+| only the first slot is polled (standby_live) | liveness: `ValidatedEventuallyConfirmed` |
+| `EnvIdReady` skips the pending pass (standby_live; rotate_live) | liveness: `PendingEventuallyTried` |
+| `EnvIdReady` skips the waiting pass (standby_live; rotate_live) | liveness: `WaitingEventuallyTried` |
+| the waiting pass stops after its first success (wait_live) | liveness: `WaitingEventuallyTried`; the same with `EnvIdReady` no longer needing `notifyArmed` stayed undecided (TLC stopped at its time limit) |
+| an attempt while xquic is closing acts as if it were not (rotate) | not caught by any listed property: the closing branch rests on the reading of `xqc_conn_create_path`, which refuses with `-XQC_CLOSING` before it looks for a path id |
 
 ## Counterexample log
 
-Earlier revisions of the model produced these two counterexamples.
+Earlier revisions of the models produced these counterexamples. The first
+two come from `MqvpnPathSlot.tla`, the third from `MqvpnPathTable.tla`.
 
 1. **id-0 ABA via activation.** An ABA problem: the same id belongs first to
    one incarnation, then to another, so a late event keyed by that id
@@ -880,3 +1783,14 @@ Earlier revisions of the model produced these two counterexamples.
 2. **CONN_RESET changes a CLOSED_FREE slot.** The reset clears a stale
    retry count on a free slot without leaving CLOSED_FREE and without an
    event; `FreeQuiescent` is therefore stated over the state only.
+3. **A drop whose abandon fails at will.** An earlier revision let the
+   abandon of a dropped path fail even where xquic accepts it. A flagged
+   secondary dropped while it was still validating then kept its xquic
+   path, which xquic went on to validate: STANDBY beside an ACTIVE primary,
+   a quiet standby that no timer reaps, so `DroppedLeadsToFree` failed on
+   `standby_live`. For a live path with no removal pending, xquic refuses
+   the abandon of a path it could close only while it is already closing
+   the connection (`-XQC_CLOSING`). The model now lets such an abandon
+   fail only then: the refusal opens the closing window, and the close
+   that ends it is fair (`EnvConnCloseClosing`). The refusal xquic does
+   make, of the only xquic-ACTIVE path, leads to the same end (finding 9).

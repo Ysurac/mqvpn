@@ -15,7 +15,7 @@
 #                              veth-wan-s ─────────────── veth-wan-e
 #                              172.16.0.1/24              172.16.0.2/24
 #
-# Usage: sudo ./scripts/run_ipv6_transport_test.sh [path-to-mqvpn-binary]
+# Usage: sudo ./scripts/ci_e2e/run_ipv6_transport_test.sh [path-to-mqvpn-binary]
 
 set -e
 

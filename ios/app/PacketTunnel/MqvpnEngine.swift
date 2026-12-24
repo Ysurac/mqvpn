@@ -6,13 +6,10 @@ import os.log
 
 let log = Logger(subsystem: "org.mqvpn.app", category: "engine")
 
-/// Global library log sink (mqvpn_log_set_sink, declared in the bridging
-/// header): every global libmqvpn line — the bind's socket-buffer and
-/// send-error lines, the hybrid lwIP glue — reaches os_log instead of the
-/// extension's stderr, which nobody sees (per-client lines, the path state
-/// machine's included, arrive through cbs.log, which is this same function).
-/// Installed once per process (the first MqvpnEngine.installLogSink()); runs
-/// on whichever thread logged (os_log is thread-safe).
+/// Global library log sink (mqvpn_log_set_sink): routes libmqvpn's
+/// process-wide lines (the bind, the hybrid lwIP glue) to os_log. Per-client
+/// lines arrive through cbs.log, which is this same function. Installed once
+/// per process; runs on whichever thread logged.
 private let mqvpnLogSink: mqvpn_log_fn = { level, msg, _ in
     // msg is not documented NULL-safe by the header; the JNI driver
     // substitutes "" too.
@@ -24,7 +21,7 @@ private let mqvpnLogSink: mqvpn_log_fn = { level, msg, _ in
     }
 }
 
-/// C trampoline for mqvpn_config_set_cert_verifier (spec D9). Rebuilds the
+/// C trampoline for mqvpn_config_set_cert_verifier. Rebuilds the
 /// DER chain and asks SystemTrust; ctx is unused (SystemTrust is stateless).
 /// Runs on the tick thread inside the handshake — SystemTrust never touches
 /// the network, and nothing here re-enters libmqvpn.
@@ -42,12 +39,10 @@ private let mqvpnCertVerify: mqvpn_cert_verify_fn = { certs, certLen, nCerts, ho
 /// `TickLoop` that blocks in the reactor's wait, which reads the path sockets
 /// and the utun descriptor).
 ///
-/// THREADING CONTRACT: every call into the engine, the reactor and libmqvpn
-/// happens on the loop thread, except `perform` and `stop`, which any thread
-/// may call. The core asserts pthread identity on entry (first call latches
-/// pthread_self, later calls pthread_equal-check it), so a GCD serial queue
-/// is NOT sufficient — it guarantees mutual exclusion, not thread affinity.
-/// All external events hop in via `perform{}`.
+/// Threads: every call into the engine, the reactor and libmqvpn happens on
+/// the loop thread, except `perform` and `stop` (any thread). The core checks
+/// pthread identity, so a GCD serial queue (exclusion, not affinity) is not
+/// enough. External events hop in via `perform{}`.
 final class MqvpnEngine {
     /// mqvpn_mobile_reactor_t*. A `let`, so tun_output reads it with no
     /// exclusivity check; the loop's close frees it, after the last task.
@@ -68,9 +63,7 @@ final class MqvpnEngine {
     private(set) var tunnelInfo: TunnelInfoSnapshot?
     private var requestedScheduler: Int32?
     /// Once-token for the global log sink (src/log.h: set once per process,
-    /// before any client exists). A static let is initialised lazily and
-    /// thread-safely, exactly once: later sessions in the same extension
-    /// process reuse the installed sink.
+    /// before any client exists); later sessions reuse it.
     private static let logSinkInstalled: Void = { mqvpn_log_set_sink(mqvpnLogSink, nil) }()
 
     // Injected by PacketTunnelProvider:
@@ -170,20 +163,17 @@ final class MqvpnEngine {
         return interest.next_timer_ms
     }
 
-    /// Stops the session (tick thread) but keeps `client` alive:
-    /// binder.stop() runs after this, and its path releases must still reach
-    /// the library (on_platform_path_released); disconnect's synchronous
-    /// CONNECTION_CLOSE goes out through the paths' transports, still
-    /// attached (sockets open) at this point. Reconnects are suppressed from
-    /// here on.
+    /// Stops the session (tick thread) but keeps `client` alive: the
+    /// synchronous CONNECTION_CLOSE goes out through the still-open paths,
+    /// and binder.stop()'s path releases that follow must reach the library.
+    /// No reconnect after this.
     func disconnect() {
         if let c = client { mqvpn_client_disconnect(c) }
     }
 
     /// Final teardown (tick thread). client goes nil first so a callback the
-    /// destroy fires sees the guard, not a freed pointer. The reactor
-    /// destroys the client (harvesting the paths' counters), then forgets
-    /// its paths and the utun descriptor, which stays open (borrowed).
+    /// destroy fires sees the guard. The reactor destroys the client and
+    /// forgets its paths and the utun descriptor (borrowed, stays open).
     func destroy() {
         let c = client
         client = nil
@@ -201,9 +191,8 @@ final class MqvpnEngine {
             mqvpn_config_set_tls_server_name(cfg, server.serverName)
         }
         mqvpn_config_set_clock(cfg, mqvpn_ios_clock_us, nil)
-        // Always installed; insecure precedence is the core's (D3): with
-        // insecure=1 the core never consults the verifier and logs one WARN
-        // at client creation — expected on self-signed test-server runs.
+        // Always installed; with insecure=1 the core never consults it and
+        // logs one WARN at client creation.
         mqvpn_config_set_cert_verifier(cfg, mqvpnCertVerify, nil)
         if !server.authKey.isEmpty { mqvpn_config_set_auth_key(cfg, server.authKey) }
         if server.insecure { mqvpn_config_set_insecure(cfg, 1) }
@@ -321,11 +310,9 @@ final class MqvpnEngine {
             onStartFailed?(Int32(MQVPN_ERR_ENGINE.rawValue))
             return
         }
-        // NOTE: no connect here. The core sends handshake packets through
-        // the first path's transport, and xquic needs the resolved peer
-        // address set before connect — so connection start is deferred until
-        // the first path is registered (connectIfNeeded, same ordering as
-        // the Android runtime: addPath -> setServerAddr -> connect).
+        // No connect here: the handshake needs a path and the peer address,
+        // so connectIfNeeded runs after the first addPath (addPath ->
+        // setServerAddr -> connect, as on Android).
     }
 
     /// v6 and server-scheduler fields were appended later: read them only when
@@ -399,12 +386,9 @@ final class MqvpnEngine {
     }
 
     // All methods below assume the caller already hopped to the tick thread.
-    /// Registers a path on its (borrowed) fd: the reactor wraps it in the
-    /// bundled POSIX bind, watches it and hands it to the library. Returns
-    /// the handle and the synchronous activation outcome — a valid handle
-    /// with a failed outcome is what the failover-flap gate observes; the
-    /// path is kept either way. On a refused registration (handle < 0) the
-    /// caller still owns the fd.
+    /// Registers a path on its (borrowed) fd through the reactor. Returns the
+    /// handle and the synchronous activation outcome; a valid handle keeps
+    /// the path whatever the outcome. On handle < 0 the caller still owns the fd.
     func addPath(fd: Int32, iface: String, flags: UInt32)
         -> (handle: mqvpn_path_handle_t, outcome: mqvpn_add_path_outcome_t) {
         var outcome = MQVPN_ADD_PATH_OK
@@ -444,8 +428,6 @@ final class MqvpnEngine {
         // The library takes the array stride from out[0].struct_size.
         out[0].struct_size = UInt32(MemoryLayout<mqvpn_path_info_t>.stride)
         var n: Int32 = 0
-        // &out is Swift's inout-array-to-pointer bridging (valid for the
-        // duration of the call) — matches the C signature exactly.
         mqvpn_client_get_paths(c, &out, Int32(out.count), &n)
         return Array(out.prefix(Int(n)))
     }

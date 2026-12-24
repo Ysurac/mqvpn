@@ -2,21 +2,8 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 /*
- * test_server.c - libmqvpn server API lifecycle tests (M1-5)
- *
- * Tests per impl_plan:
- *   test_server_lifecycle:
- *     - server_new(config, callbacks) → handle
- *     - server_start() → MQVPN_OK
- *     - server_tick() → MQVPN_OK
- *     - server_get_interest() → valid values
- *     - server_destroy() → valgrind leak-free
- *
- *   test_server_session:
- *     - on_socket_recv() accepts the client connection
- *     - tunnel_config_ready callback fires
- *     - set_tun_active sends packet output through tun_output
- *     - client disconnect releases the session
+ * test_server.c - libmqvpn server API tests: lifecycle, transport install,
+ * and in-process client/server loopback sessions.
  */
 
 #include <stdio.h>
@@ -38,6 +25,7 @@
 #include "mqvpn_bind_posix.h"
 #include "mqvpn_internal.h"
 #include "mqvpn_server_internal.h"
+#include "mqvpn_conn_settings.h"
 #include "dgram_ctx.h"
 #include <xquic/xquic.h>
 #include <time.h>
@@ -592,14 +580,9 @@ TEST(server_set_transport_args)
     ASSERT_EQ(t2.release_calls, 0u);
 }
 
-/* Scope-per-connection behaviour -- a unique non-zero scope per accepted
- * connection, release_scope exactly once per close, scope 0 for pre-accept and
- * stateless-reset sends, and every scope released before the shared release --
- * needs a real handshake to observe, so it is NOT asserted in this file. A
- * recording transport in tests/test_server_double_connectip.c (which also
- * probes the scope-0 stateless-reset path) and the in-process exchange in
- * server_reconnect_manual_connect are what pin it. The fake transport here
- * covers the install-time contract only. */
+/* The fake transport covers the install-time contract only. Per-connection
+ * scopes need a real handshake: see tests/test_server_double_connectip.c and
+ * server_reconnect_manual_connect. */
 
 TEST(server_get_stats_failure_reports_zero)
 {
@@ -644,11 +627,10 @@ TEST(server_start_without_transport_is_legal)
     /* after start: refused */
     ASSERT_EQ(mqvpn_server_set_transport(s, fake_server_ops(), &t, NULL, 0),
               MQVPN_ERR_INVALID_STATE);
-    /* And a send with no transport installed must degrade, not crash. An
-     * unroutable short-header datagram of >= 23 bytes makes the engine answer
-     * with a stateless reset, which is the server's only send that needs no
-     * connection; svr_do_send's NULL check is the only thing between that and
-     * a call through a NULL ops.send. */
+    /* A send with no transport installed must not crash: an unroutable
+     * short-header datagram (>= 23 bytes) draws a stateless reset, the one
+     * send that needs no connection, and svr_do_send must skip the NULL
+     * ops.send. */
     struct sockaddr_in from;
     memset(&from, 0, sizeof(from));
     from.sin_family = AF_INET;
@@ -720,14 +702,10 @@ TEST(server_get_reorder_stats_null)
 
 TEST(server_get_reorder_stats_no_conns)
 {
-    /* A live server with no connection (hence no reorder_rx engine) aggregates
-     * to all-zero and returns 0 (success, not error). This pins the empty-sum
-     * contract the control API and e2e rely on; the gap_count>0 evidence the
-     * e2e asserts can only come from real in-tunnel out-of-order delivery,
-     * which is exercised by tests/test_e2e_reorder.sh (needs sudo/netns) and
-     * by the unit tests in tests/test_reorder_rx.c. The cross-conn fold itself
-     * now delegates to mqvpn_reorder_stats_accumulate(), pinned to carry the
-     * residence histogram by test_stats_accumulate_carries_residence(). */
+    /* A live server with no connection (so no reorder_rx engine) sums to
+     * all-zero and returns 0: the empty-sum contract the control API relies
+     * on. Non-zero counts are covered by tests/test_reorder_rx.c and
+     * tests/test_e2e_reorder.sh. */
     reset_mocks();
     mqvpn_config_t *cfg = make_server_config();
     mqvpn_server_callbacks_t cbs = MQVPN_SERVER_CALLBACKS_INIT;
@@ -1180,7 +1158,7 @@ ipv4_set_csum(uint8_t *p)
 
 /* Sockets, server, client (with every client mock registered, tunnel_closed
  * and log included), one path, connect. `tweak` edits the client config
- * before mqvpn_client_new; NULL keeps the historical insecure=1 setup. Resets
+ * before mqvpn_client_new; NULL keeps insecure=1. Resets
  * the server and client mock counters. ASSERT_* exits the process, so there
  * is no partial-setup cleanup path. */
 static void loopback_client_setup(loopback_t *lb, void (*tweak)(mqvpn_config_t *cfg),
@@ -1309,11 +1287,9 @@ loopback_client_setup(loopback_t *lb, void (*tweak)(mqvpn_config_t *cfg),
     ASSERT_EQ(mqvpn_client_connect(lb->cli), MQVPN_OK);
 }
 
-/* Poll-driven pump of both engines until done(lb) or max_ms. QUIC PTO can be
- * 1 s+, hence the generous ceilings at the call sites. (The original phase-1
- * loop also bumped `elapsed` by one per iteration, so its 10000 was ~9.8 s;
- * max_ms is a budget of requested poll waits, charged whether or not poll()
- * blocked — an upper bound on wall-clock, never tighter than the original.) */
+/* Poll-driven pump of both engines until done(lb) or max_ms. max_ms counts
+ * requested poll waits, whether or not poll() blocked, so it bounds wall
+ * time from above. QUIC PTO can exceed 1 s, hence the generous callers. */
 static void
 loopback_pump_until(loopback_t *lb, int (*done)(loopback_t *lb), int max_ms)
 {
@@ -1892,14 +1868,6 @@ TEST(server_session_on_tun_v6_no_sessions)
     mqvpn_server_destroy(s);
 }
 
-/* test_server_session: QUIC loopback integration test
- *
- * Per impl_plan M1-5:
- *   - on_socket_recv() accepts the client connection
- *   - tunnel_config_ready callback fires
- *   - set_tun_active sends packet output through tun_output
- *   - client disconnect releases the session
- */
 /* ── Reorder shim: the MTU makes room for its header only when negotiated ── */
 
 static void
@@ -2207,13 +2175,18 @@ TEST(server_set_user_routes_checks)
 {
     mqvpn_config_t *cfg = make_server_config();
     ASSERT_EQ(mqvpn_config_add_user(cfg, "alice", "alice-key"), MQVPN_OK);
-    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "0.0.0.0/0"), MQVPN_ERR_INVALID_ARG);
-    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "10.1.0.0/7"), MQVPN_ERR_INVALID_ARG);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "0.0.0.0/0"),
+              MQVPN_ERR_INVALID_ARG);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "10.1.0.0/7"),
+              MQVPN_ERR_INVALID_ARG);
     ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "::/8"), MQVPN_ERR_INVALID_ARG);
-    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "192.168.1.0/33"), MQVPN_ERR_INVALID_ARG);
-    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "192.168.1.0/"), MQVPN_ERR_INVALID_ARG);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "192.168.1.0/33"),
+              MQVPN_ERR_INVALID_ARG);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "192.168.1.0/"),
+              MQVPN_ERR_INVALID_ARG);
     ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "lan"), MQVPN_ERR_INVALID_ARG);
-    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "", "192.168.1.0/24"), MQVPN_ERR_INVALID_ARG);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "", "192.168.1.0/24"),
+              MQVPN_ERR_INVALID_ARG);
     ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "fd00:1::/64"), MQVPN_OK);
     ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "fd00:1::/64"), MQVPN_OK);
     mqvpn_server_callbacks_t cbs = MQVPN_SERVER_CALLBACKS_INIT;
@@ -2478,7 +2451,6 @@ TEST(server_session_quic_loopback)
      * runners). */
     loopback_pump_until(&lb, done_established, 10000);
 
-    /* Local aliases keep phases 2 and 3 textually unchanged. */
     mqvpn_server_t *svr = lb.svr;
     mqvpn_client_t *cli = lb.cli;
     int svr_fd = lb.svr_fd, cli_fd = lb.cli_fd;
@@ -3739,7 +3711,7 @@ TEST(server_client_info_bytes_tx_is_sent_bytes)
     loopback_teardown(&lb);
 }
 
-/* ── Manual reconnect regression helpers ── */
+/* ── Manual reconnect helpers ── */
 
 /* Two-path variant of drain_and_tick: attributes each client transport's
  * packets to its own path handle. svr may be NULL (dead-server phase — with
@@ -3759,21 +3731,20 @@ drain_and_tick2(mqvpn_server_t *svr, void *svr_tctx, mqvpn_client_t *cli,
 }
 
 
-/* Re-entrancy probe for the manual-reconnect transaction: when armed, the
- * FIRST path_event fired inside mqvpn_client_connect()'s pre-start reset
- * re-enters connect() and disconnect() and records their results. The fence
- * must reject both with MQVPN_ERR_INVALID_ARG — without it the inner
- * connect() double-starts (conn ownership overwrite class) and the inner
- * disconnect() drives a CLOSED->CONNECTING resurrection. */
+/* Re-entrancy probe: when armed, the first path_event fired inside
+ * mqvpn_client_connect()'s pre-start reset re-enters connect() and
+ * disconnect(). The fence must reject both with MQVPN_ERR_INVALID_ARG;
+ * otherwise the inner connect() double-starts and the inner disconnect()
+ * moves CLOSED back to CONNECTING. */
 static mqvpn_client_t *g_reentry_cli = NULL;
 static int g_reentry_armed = 0;
 static int g_reentry_fired = 0;
 static int g_reentry_connect_rc = 12345;
 static int g_reentry_disconnect_rc = 12345;
 
-/* Cancellation probe: when armed, reconnect_scheduled (fired AFTER a failed
- * start commits its outcome) calls disconnect() — the restored pre-fence
- * pattern "give up after the retry limit". Must return MQVPN_OK. */
+/* Cancellation probe: when armed, reconnect_scheduled (fired after a failed
+ * start commits its outcome) calls disconnect(), as an embedder giving up
+ * after its retry limit does. Must return MQVPN_OK. */
 static mqvpn_client_t *g_cancel_cli = NULL;
 static int g_cancel_armed = 0;
 static int g_cancel_fired = 0;
@@ -3814,22 +3785,13 @@ count_active_paths(mqvpn_client_t *cli)
     return active;
 }
 
-/* test_server_reconnect_manual_connect: mqvpn_client_connect() called from
- * RECONNECTING must run the same pre-start slot reset as the internal retry
- * (tick_reconnect) — regression for the manual path skipping
- * client_reset_paths_for_reconnect.
- *
- * Without the reset, the dead connection's slots keep stale xquic-side
- * bindings and ACTIVE state; the primary is force-written to VALIDATING by
- * the bootstrap either way, but a stale-ACTIVE SECONDARY is never
- * re-activated (activate_pending_paths is PENDING-only) — silent multipath
- * loss. Hence this test runs TWO loopback paths, and its discriminators are:
- *   (a) immediately after connect() returns, NO slot may still report
- *       public ACTIVE (reset moved both through CONN_RESET → PENDING;
- *       VALIDATING maps to public PENDING), and
- *   (b) after the re-connection settles, BOTH paths reach ACTIVE again.
- * The reconnect interval is set very high so the internal timer cannot fire
- * mid-test — only the manual connect() path is exercised. */
+/* mqvpn_client_connect() from RECONNECTING must run the same pre-start slot
+ * reset (client_reset_paths_for_reconnect) as tick_reconnect. Without it a
+ * secondary left ACTIVE by the dead connection is never re-activated
+ * (activate_pending_paths takes PENDING only), so two paths are needed:
+ *   (a) right after connect() no slot reports ACTIVE, and
+ *   (b) once the connection settles both paths are ACTIVE again.
+ * The reconnect interval is very long so only the manual connect() runs. */
 TEST(server_reconnect_manual_connect)
 {
     reset_mocks();
@@ -3967,13 +3929,9 @@ TEST(server_reconnect_manual_connect)
     }
     ASSERT_EQ(count_active_paths(cli), 2);
 
-    /* Phase 2: kill the connection via the test hook — xquic's real local
-     * close minus the disconnect bookkeeping lands in cb_h3_conn_close
-     * exactly like a peer-initiated death and arms the reconnect. (Nothing
-     * else kills a loopback conn inside a unit-test budget: the QUIC idle
-     * timeout is a fixed 120 s and a destroyed server engine sends no
-     * CONNECTION_CLOSE.) The server stays up, sees the close, and is ready
-     * for the manual re-connection. */
+    /* Phase 2: kill the connection with the test hook, which reaches
+     * cb_h3_conn_close like a peer close and arms the reconnect (the idle
+     * timeout is 120 s, too long for a unit test). The server stays up. */
     ASSERT_EQ(mqvpn_client_test_kill_conn(cli), 0);
     for (int elapsed = 0; elapsed < 15000;) {
         drain_and_tick2(svr, svr_tctx, cli, cli_tctx, ph);
@@ -3991,16 +3949,12 @@ TEST(server_reconnect_manual_connect)
      * cb_state_changed handlers in the real platform layers). */
     mqvpn_client_set_tun_active(cli, 0, -1);
 
-    /* Precondition of the regression: the dead connection's slots still
-     * report ACTIVE (nothing resets them until a reconnect starts). If a
-     * future change clears them at conn close, this fixture must be
-     * reworked — fail loudly instead of passing vacuously. */
+    /* Precondition: the dead connection's slots still report ACTIVE until a
+     * reconnect starts; otherwise (a) below would pass vacuously. */
     ASSERT_EQ(count_active_paths(cli), 2);
 
-    /* Phase 3: MANUAL reconnect against the same live server. The armed
-     * probe re-enters connect()+disconnect() from the FIRST path_event of
-     * the pre-start reset; the fence must reject both, and the outer
-     * transaction must complete untouched. */
+    /* Phase 3: manual reconnect to the same server, with the re-entrancy
+     * probe armed; the outer connect() must complete untouched. */
     g_reentry_armed = 1;
     ASSERT_EQ(mqvpn_client_connect(cli), MQVPN_OK);
     g_reentry_armed = 0;
@@ -4010,14 +3964,11 @@ TEST(server_reconnect_manual_connect)
     /* The pending internal retry must be disarmed by the successful manual
      * start (no second connection on top of this one). */
     ASSERT_EQ(mqvpn_client_test_get_reconnect_scheduled_us(cli), 0);
-    /* Discriminator (a): the reset ran BEFORE the start — no slot may still
-     * carry the dead connection's ACTIVE state at this instant. (VALIDATING
-     * maps to public PENDING, so a fresh bootstrap never shows ACTIVE
-     * before any packet exchange.) */
+    /* (a): the reset ran before the start. VALIDATING maps to public
+     * PENDING, so a fresh bootstrap shows no ACTIVE yet. */
     ASSERT_EQ(count_active_paths(cli), 0);
 
-    /* Phase 4: discriminator (b) — full multipath must come back: both
-     * paths ACTIVE on the NEW connection, tunnel re-established. */
+    /* Phase 4, (b): both paths ACTIVE on the new connection. */
     for (int elapsed = 0; elapsed < 20000;) {
         drain_and_tick2(svr, svr_tctx, cli, cli_tctx, ph);
         if (g_cli_tunnel_ready_called >= 2) break;
@@ -4198,11 +4149,9 @@ TEST(server_reconnect_manual_failure_rearm)
     ASSERT_EQ(mqvpn_client_get_state(cli), MQVPN_STATE_RECONNECTING);
     ASSERT_NE(mqvpn_client_test_get_reconnect_scheduled_us(cli), 0);
 
-    /* Cancellation from reconnect_scheduled: the callback fires after the
-     * failed outcome is committed (fence already lowered), so an embedder
-     * giving up on retries by calling disconnect() there must get MQVPN_OK
-     * and land in CLOSED — the pre-fence behavior, pinned here so the
-     * re-entrancy fence can never grow back over this window. */
+    /* reconnect_scheduled fires after the failed outcome is committed and
+     * the fence is lowered, so disconnect() there must return MQVPN_OK and
+     * land in CLOSED. */
     g_cancel_armed = 1;
     ASSERT_EQ(mqvpn_client_connect(cli), MQVPN_ERR_ENGINE);
     g_cancel_armed = 0;
@@ -4344,10 +4293,11 @@ TEST(client_reconnect_drops_dgram_queue)
     ASSERT_EQ(g_cli_tunnel_ready_called, 1);
     mqvpn_client_set_tun_active(lb.cli, 1, -1);
 
-    /* No pump: xquic's send queue fills, then the datagram queue. */
+    /* No pump: xquic's send queue fills, then the datagram queue (past its
+     * 4 MiB). */
     uint8_t pkt[1000];
     uplink_pkt(pkt);
-    for (int k = 0; k < 2000; k++)
+    for (int k = 0; k < 5000; k++)
         ASSERT_EQ(mqvpn_client_on_tun_packet(lb.cli, pkt, sizeof(pkt)), MQVPN_OK);
     ASSERT_EQ(mqvpn_client_test_dgram_fq_dropped(lb.cli) > 0, 1);
     mqvpn_interest_t in = {.struct_size = sizeof(in)};
@@ -4405,11 +4355,12 @@ TEST(server_dgram_queue_drops_counted)
     uplink_pkt(pkt);
     memcpy(pkt + 16, pkt + 12, 4);
     memset(pkt + 12, 8, 4);
-    for (int k = 0; k < 2000; k++)
+    for (int k = 0; k < 5000; k++)
         ASSERT_EQ(mqvpn_server_on_tun_packet(lb.svr, pkt, sizeof(pkt)), MQVPN_OK);
     int64_t dropped = mqvpn_server_test_dgram_dropped(lb.svr, off);
-    /* 2000 sent, at most 256 in xquic and 262 (256 KiB) in the queue */
-    ASSERT_EQ(dropped >= 2000 - 256 - 262 && dropped < 2000, 1);
+    /* 5000 sent, at most 256 in xquic and 4194 (4 MiB) in the queue; more go
+     * if the loop takes longer than the queue's 40 ms */
+    ASSERT_EQ(dropped >= 5000 - 256 - 4194 && dropped < 5000, 1);
 
     loopback_teardown(&lb);
 }
@@ -4761,19 +4712,24 @@ TEST(server_queue_drops_leave_no_reorder_gap)
 
     uint8_t pkt[1000];
     downlink_udp_pkt(pkt);
-    for (int k = 0; k < 2000; k++)
+    for (int k = 0; k < 5000; k++)
         ASSERT_EQ(mqvpn_server_on_tun_packet(lb.svr, pkt, sizeof(pkt)), MQVPN_OK);
     int64_t dropped = mqvpn_server_test_dgram_dropped(lb.svr, off);
     ASSERT_EQ(dropped > 0, 1);
     mqvpn_stats_t st = {.struct_size = sizeof(st)};
     ASSERT_EQ(mqvpn_server_get_stats(lb.svr, &st), MQVPN_OK);
-    ASSERT_EQ((int64_t)st.dgram_sent < 2000 - dropped, 1); /* some wait */
+    ASSERT_EQ((int64_t)st.dgram_sent < 5000 - dropped, 1); /* some wait */
     ASSERT_EQ(mqvpn_server_test_reorder_next_seq(lb.svr, off, pkt, sizeof(pkt)),
               (int64_t)st.dgram_sent);
 
-    loopback_pump_until(&lb, done_never, 500); /* all sent */
-    ASSERT_EQ(mqvpn_server_get_stats(lb.svr, &st), MQVPN_OK);
-    ASSERT_EQ((int64_t)st.dgram_sent, 2000 - dropped);
+    /* until all are sent or dropped: on a slow machine the drain also drops
+     * packets that waited out twice the wait limit */
+    for (int k = 0; k < 20 && (int64_t)st.dgram_sent < 5000 - dropped; k++) {
+        loopback_pump_until(&lb, done_never, 500);
+        ASSERT_EQ(mqvpn_server_get_stats(lb.svr, &st), MQVPN_OK);
+        dropped = mqvpn_server_test_dgram_dropped(lb.svr, off);
+    }
+    ASSERT_EQ((int64_t)st.dgram_sent, 5000 - dropped);
     ASSERT_EQ(mqvpn_server_test_reorder_next_seq(lb.svr, off, pkt, sizeof(pkt)),
               (int64_t)st.dgram_sent);
     /* the stamped packets travelled on Context ID 2 and the client's engine
@@ -4984,7 +4940,7 @@ TEST(server_status_lists_live_paths_after_path_churn)
  * Every remove/add of a path (a WAN that failed and came back) takes a new
  * path ID, closed paths keep theirs until the connection ends, and the
  * server grants more on PATHS_BLOCKED (8 at a time) only up to its lifetime
- * cap (max_path_id_grant_max_value, 128). Past the cap the re-added path can
+ * cap (MQVPN_MAX_PATH_ID_GRANT, 255). Past the cap the re-added path can
  * never be created on this connection, so the client must reconnect for it
  * to join a new one; while a grant is merely on its way it must not. */
 
@@ -5095,22 +5051,24 @@ status_churn_teardown(status_churn_t *f)
 
 /* Past the server's cap: the path, tried once more 15 s after the first
  * refusal, is refused again, the client reconnects, and the path joins the
- * new connection. Both ends start at 128 path IDs so the cap is reached
- * without grant round trips. */
+ * new connection. Both ends start at 128 path IDs, the most InitMaxPathId
+ * allows; grants take the rest up to the cap. The cap must end the grant
+ * below xquic's own path limit, or the last path is refused as a failed
+ * creation and the client never reconnects. */
 TEST(client_reconnects_when_path_ids_run_out)
 {
     status_churn_t f;
     status_churn_setup(&f, 128);
 
     int cycles = 0;
-    for (; cycles < 200; cycles++) {
+    for (; cycles < 400; cycles++) {
         status_churn_remove_path(&f);
         status_churn_open_path(&f, 1);
         /* No path ID left: the path stays out (it would be up within ms). */
         if (!status_churn_pump_until_active(&f, 2, 2000)) break;
     }
     /* Paths 0 and 1 plus one ID per cycle: the cycle that found none. */
-    ASSERT_EQ(cycles, 127);
+    ASSERT_EQ(cycles, MQVPN_MAX_PATH_ID_GRANT - 1);
     ASSERT_EQ(g_cli_tunnel_ready_called, 1);
 
     /* No grant comes: the path is refused again 15 s later, the client
@@ -5193,12 +5151,12 @@ TEST(client_forgets_a_refusal_when_no_path_waits)
     status_churn_setup(&f, 128);
 
     int cycles = 0;
-    for (; cycles < 200; cycles++) {
+    for (; cycles < 400; cycles++) {
         status_churn_remove_path(&f);
         status_churn_open_path(&f, 1);
         if (!status_churn_pump_until_active(&f, 2, 2000)) break;
     }
-    ASSERT_EQ(cycles, 127);
+    ASSERT_EQ(cycles, MQVPN_MAX_PATH_ID_GRANT - 1);
     status_churn_remove_path(&f);
 
     uint64_t removed_us = mqvpn_clock_us();
@@ -5227,12 +5185,12 @@ TEST(client_reconnects_when_a_retrying_path_runs_out_of_path_ids)
     status_churn_setup(&f, 128);
 
     int cycles = 0;
-    for (; cycles < 200; cycles++) {
+    for (; cycles < 400; cycles++) {
         status_churn_remove_path(&f);
         status_churn_open_path(&f, 1);
         if (!status_churn_pump_until_active(&f, 2, 2000)) break;
     }
-    ASSERT_EQ(cycles, 127);
+    ASSERT_EQ(cycles, MQVPN_MAX_PATH_ID_GRANT - 1);
     ASSERT_EQ(
         mqvpn_client_apply_path_activation_failure(f.cli, f.ph[1], mqvpn_clock_us()), 0);
 
@@ -5255,12 +5213,12 @@ TEST(client_reconnects_when_path_ids_run_out_and_its_close_cannot_be_sent)
     status_churn_setup(&f, 128);
 
     int cycles = 0;
-    for (; cycles < 200; cycles++) {
+    for (; cycles < 400; cycles++) {
         status_churn_remove_path(&f);
         status_churn_open_path(&f, 1);
         if (!status_churn_pump_until_active(&f, 2, 2000)) break;
     }
-    ASSERT_EQ(cycles, 127);
+    ASSERT_EQ(cycles, MQVPN_MAX_PATH_ID_GRANT - 1);
 
     /* Path 0's socket now fails every send to the IPv4 server (ENETUNREACH). */
     int dead = socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK, 0);
@@ -5291,12 +5249,12 @@ TEST(client_keeps_connection_when_the_refused_path_goes_before_the_watchdog)
     status_churn_setup(&f, 128);
 
     int cycles = 0;
-    for (; cycles < 200; cycles++) {
+    for (; cycles < 400; cycles++) {
         status_churn_remove_path(&f);
         status_churn_open_path(&f, 1);
         if (!status_churn_pump_until_active(&f, 2, 2000)) break;
     }
-    ASSERT_EQ(cycles, 127);
+    ASSERT_EQ(cycles, MQVPN_MAX_PATH_ID_GRANT - 1);
     /* The refused path waits on its retry timer, its first retry pushed a
      * minute out, so nothing tries it before the reactivation below. */
     uint64_t refused_us = mqvpn_clock_us();
@@ -5330,12 +5288,12 @@ TEST(client_gives_a_path_added_back_before_the_next_tick_its_own_wait)
     status_churn_setup(&f, 128);
 
     int cycles = 0;
-    for (; cycles < 200; cycles++) {
+    for (; cycles < 400; cycles++) {
         status_churn_remove_path(&f);
         status_churn_open_path(&f, 1);
         if (!status_churn_pump_until_active(&f, 2, 2000)) break;
     }
-    ASSERT_EQ(cycles, 127);
+    ASSERT_EQ(cycles, MQVPN_MAX_PATH_ID_GRANT - 1);
     /* The refusal came about 2 s ago; stay clear of its 15 s. */
     uint64_t start_us = mqvpn_clock_us();
     while (mqvpn_clock_us() - start_us < 11000000)
@@ -5364,12 +5322,12 @@ TEST(client_keeps_connection_when_a_path_id_turns_usable_before_the_watchdog)
     status_churn_setup(&f, 128);
 
     int cycles = 0;
-    for (; cycles < 200; cycles++) {
+    for (; cycles < 400; cycles++) {
         status_churn_remove_path(&f);
         status_churn_open_path(&f, 1);
         if (!status_churn_pump_until_active(&f, 2, 2000)) break;
     }
-    ASSERT_EQ(cycles, 127);
+    ASSERT_EQ(cycles, MQVPN_MAX_PATH_ID_GRANT - 1);
     /* As in client_keeps_connection_when_the_refused_path_goes_before_the_watchdog:
      * the path waits on its retry timer, nothing tries it before the call
      * below. */
@@ -6026,12 +5984,12 @@ main(void)
     /* TUN packet with no sessions */
     run_server_on_tun_packet_no_sessions();
 
-    /* Session lifecycle (test_server_session per impl_plan) */
+    /* Session lifecycle */
     run_server_session_callbacks_registered();
     run_server_set_transport_once();
     run_server_session_on_tun_v6_no_sessions();
 
-    /* QUIC loopback integration test (test_server_session per impl_plan) */
+    /* QUIC loopback integration */
     run_server_session_quic_loopback();
     run_server_client_icmp_pool_broadcast_and_rate_limit();
     run_server_icmp_bucket_per_kind();

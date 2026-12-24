@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
-/* H2a micro-benchmark harness (throwaway test rig — NOT part of mqvpn_lib):
- * TUN → classifier → lwIP TCP termination → /dev/null byte sink. No QUIC,
- * no relay — isolates raw classifier+lwIP termination throughput (spec H2a
- * gate: >= 10 Gbit/s single flow at MTU 8500).
+/* Micro-benchmark rig (not part of mqvpn_lib): TUN → classifier → lwIP TCP
+ * termination → byte sink, with no QUIC or relay. Gate: >= 10 Gbit/s single
+ * flow at MTU 8500.
  *
  * Usage:
  *   tcp_lane_microbench <tun-name>                      (iface pre-configured)
@@ -16,12 +15,8 @@
  * between the flow's first and last payload byte. A RESULT line goes to
  * stdout at every flow close (and on SIGINT/SIGTERM); run.sh parses it.
  *
- * Tick-loop note: mqvpn_lwip_tick() runs once per TUN read. Under load
- * reads dominate, so the 250 ms tcp_tmr cadence is easily met; when idle
- * the loop blocks in read() and timers stall — fine for a benchmark (no
- * retransmit/keepalive work exists while no packets flow to a local peer),
- * wrong for production (the real integration drives tick() off
- * mqvpn_lwip_next_timeout_ms()).
+ * mqvpn_lwip_tick() runs once per TUN read, so timers stall while idle. Fine
+ * here; production schedules tick() from mqvpn_lwip_next_timeout_ms().
  */
 
 #include <arpa/inet.h>
@@ -109,9 +104,8 @@ static void
 harness_tun_output(const uint8_t *pkt, size_t len, void *output_ctx)
 {
     (void)output_ctx;
-    /* Writes lwIP-generated SYN-ACK/ACK/window-update segments back into
-     * the SAME TUN device the traffic arrived on — without this the
-     * handshake stalls (Task 4's netif->output fix, wired to a raw fd). */
+    /* lwIP's SYN-ACK/ACK/window updates go back into the same TUN; without
+     * them the handshake stalls. */
     ssize_t w = write(g_tun_fd_for_output, pkt, len);
     (void)w; /* benchmark rig: a dropped ACK just retransmits */
 }
@@ -250,8 +244,7 @@ main(int argc, char **argv)
         }
         mqvpn_hybrid_lane_t lane = mqvpn_hybrid_classify(buf, (size_t)n, &pol, NULL);
         if (lane == MQVPN_LANE_TCP) (void)mqvpn_lwip_input(ctx, buf, (size_t)n);
-        /* non-TCP (e.g. kernel-generated ICMP/IGMP noise) is dropped — this
-         * rig has no RAW/DGRAM lane behind it */
+        /* non-TCP is dropped: no RAW/DGRAM lane behind this rig */
         mqvpn_lwip_tick(ctx);
 
         uint64_t now = wall_clock_us(NULL);
@@ -265,7 +258,6 @@ main(int argc, char **argv)
     }
 
     print_result("shutdown");
-    /* Benchmark rig: skip mqvpn_lwip_ctx_free() teardown ceremony (accepted
-     * pcbs may still be live; the process exits anyway). */
+    /* No mqvpn_lwip_ctx_free(): pcbs may still be live and the process exits. */
     return 0;
 }

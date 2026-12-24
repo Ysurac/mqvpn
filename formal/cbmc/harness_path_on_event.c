@@ -18,10 +18,9 @@
  * harness_null_ctx: the defensive NULL-context branch changes no field of
  * any slot, in the domain or not, and makes no call.
  *
- * NDEBUG must not be defined (run.sh): it removes every assert(), this
- * file's own and path_invariant_check()'s, and they are the proof
- * obligations here. "Dom item N" refers to the numbered domain in
- * formal/README.md. */
+ * NDEBUG must not be defined: it removes the asserts that are the proof
+ * obligations (run.sh's canary checks it). "Dom item N" refers to the
+ * numbered domain in formal/README.md. */
 
 #include "oracle_abs.h"
 #include <assert.h>
@@ -94,11 +93,10 @@ arbitrary_clock(void)
     return t;
 }
 
-/* A slot with every field arbitrary — handle, name, addresses, statistics,
- * every ops pointer and the ctx included — so the proof covers every slot
- * of the domain, the unit test's canonical ones among them. harness narrows
- * it with oracle_in_dom(); harness_null_ctx takes it as it is. No pointer is
- * ever dereferenced. */
+/* A slot with every field arbitrary, ops pointers and ctx included, so the
+ * proof covers every slot of the domain. harness narrows it with
+ * oracle_in_dom(); harness_null_ctx takes it as it is. No pointer is ever
+ * dereferenced. */
 static void
 nondet_slot(path_entry_t *p)
 {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
-/* src/path_state_machine.c — Phase 1 observability helpers. */
+/* src/path_state_machine.c — path lifecycle state machine and its helpers. */
 
 #include "path_state_machine.h"
 #include <assert.h>
@@ -38,7 +38,6 @@ mqvpn_path_transition_reason_name(path_transition_reason_t r)
     return "UNKNOWN";
 }
 
-/* Other helpers stubbed; will be filled in B7/B10. */
 void
 path_invariant_check_legacy(const path_entry_t *p)
 {
@@ -58,10 +57,8 @@ path_invariant_check_legacy(const path_entry_t *p)
         assert(p->transport_attached == 1);
         assert(p->xquic_path_live == 1);
         assert(attached_ok);
-        /* xqc_path_id == 0 is legal for the primary path (initial QUIC
-         * connection path); secondary paths always receive a non-zero ID
-         * from xqc_conn_create_path(). No per-slot "is_primary" flag
-         * exists in Phase 1, so we cannot tighten this further here. */
+        /* xqc_path_id may be 0: the primary path keeps id 0 and no slot
+         * flag marks it. */
         assert(p->recreate_after_us == 0); /* usable states have no pending retry */
         break;
     case MQVPN_PATH_DEGRADED:
@@ -73,9 +70,7 @@ path_invariant_check_legacy(const path_entry_t *p)
         assert(p->path_stable_since_us == 0);
         break;
     case MQVPN_PATH_CLOSED:
-        /* Two legal sub-cases (recoverable vs dropped), distinguished
-         * by transport_attached. Fields beyond transport_attached are
-         * lazy in the dropped case. */
+        /* Recoverable or dropped, told apart by transport_attached. */
         if (p->transport_attached == 1) {
             /* CLOSED_RECOVERABLE: retry exhausted, transport still attached */
             assert(p->xquic_path_live == 0);
@@ -106,15 +101,8 @@ int
 path_is_real_transition(mqvpn_path_status_t old, mqvpn_path_status_t new_status,
                         uint64_t state_entered_at_us)
 {
-    /* Different states → always a real transition. */
     if (old != new_status) return 1;
-
-    /* Same state, but state_entered_at_us not yet recorded → first entry
-     * to a fresh slot (zero-init pattern). MUST run path_mark_state_entry
-     * so the residence-warn timer can fire later. */
-    if (state_entered_at_us == 0) return 1;
-
-    /* Same state, already recorded → idempotent self-loop, suppress. */
+    if (state_entered_at_us == 0) return 1; /* first entry of a fresh slot */
     return 0;
 }
 
@@ -140,8 +128,7 @@ void
 path_invariant_check(const path_entry_t *p)
 {
 #ifndef NDEBUG
-    /* Denormalization invariant: status must always be the public projection
-     * of state. Drift is a bug. */
+    /* status is always the public projection of state. */
     assert(p->status == path_public_status_from_lifecycle(p->state));
 
     int attached_ok = (p->transport_attached == 1 && p->transport_released == 0);
@@ -159,18 +146,15 @@ path_invariant_check(const path_entry_t *p)
         assert(p->transport_attached == 1);
         assert(!p->xquic_path_live);
         assert(attached_ok);
-        /* xqc_path_id is intentionally NOT asserted: a CREATE_WAIT entered
-         * after a previous validation cycle on the primary path may still
-         * carry id=0. Same exception as PR2 ACTIVE/STANDBY (commit e4d5dc6)
-         * and VALIDATING. */
+        /* xqc_path_id not asserted: the primary path may still carry id 0
+         * (as in VALIDATING and ACTIVE/STANDBY). */
         assert(p->recreate_after_us != 0);
         break;
     case PATH_LC_VALIDATING:
         assert(p->transport_attached == 1);
         assert(p->xquic_path_live == 1);
         assert(attached_ok);
-        /* xqc_path_id is intentionally NOT asserted: primary path keeps id=0
-         * through validation. Same exception as PR2 ACTIVE/STANDBY. */
+        /* xqc_path_id not asserted: the primary path keeps id 0. */
         assert(p->recreate_after_us == 0);
         break;
     case PATH_LC_ACTIVE:
@@ -178,10 +162,8 @@ path_invariant_check(const path_entry_t *p)
         assert(p->transport_attached == 1);
         assert(p->xquic_path_live == 1);
         assert(attached_ok);
-        /* xqc_path_id == 0 is legal for the primary path (initial QUIC
-         * connection path); secondary paths always receive a non-zero ID
-         * from xqc_conn_create_path(). No per-slot "is_primary" flag
-         * exists yet, so we cannot tighten this further here. */
+        /* xqc_path_id may be 0: the primary path keeps id 0 and no slot
+         * flag marks it. */
         assert(p->recreate_after_us == 0);
         break;
     case PATH_LC_DEGRADED:
@@ -201,19 +183,16 @@ path_invariant_check(const path_entry_t *p)
         assert(p->path_stable_since_us == 0);
         break;
     case PATH_LC_CLOSED_DROPPED:
-        /* Lazy: only enforce transport_attached=0 + recreate_after_us=0 +
-         * path_stable_since_us=0. Other fields may carry over from prior
-         * state until xquic-removed and transport-released events finish
-         * cleanup (PR3 spec §5.1). */
+        /* Other fields clear lazily as the xquic-removed and
+         * transport-released events arrive. */
         assert(p->transport_attached == 0);
         assert(p->recreate_after_us == 0);
         assert(p->path_stable_since_us == 0);
         break;
     case PATH_LC_CLOSED_FREE:
-        /* Full free gate + empty payload. transport_released is the
-         * lifecycle evidence; the empty ops table and ctx == NULL are only
-         * its consequence (a stateless transport has ctx == NULL while
-         * attached, which is why ctx alone is never the evidence). */
+        /* transport_released is the evidence; empty ops and a NULL ctx
+         * follow from it (a stateless transport has a NULL ctx while
+         * attached, so ctx alone proves nothing). */
         assert(p->transport_attached == 0);
         assert(p->transport_released == 1);
         assert(p->xquic_path_live == 0);
@@ -285,11 +264,9 @@ path_event_name(path_event_t ev)
     return "?";
 }
 
-/* ─── PR4: relocated helpers + path_on_event() body ─── */
+/* ─── transition helpers + path_on_event() ─── */
 
-/* PR2 — transition log emitter using internal 9-state names. Relocated from
- * mqvpn_client.c in PR4; client_log/client_now_us are now non-static
- * accessors (declared in path_state_machine.h). */
+/* Transition log line, with the 9-state names. */
 void
 path_log_state_change(mqvpn_client_t *c, const path_entry_t *p,
                       path_lifecycle_t old_state, path_transition_reason_t reason)
@@ -303,17 +280,9 @@ path_log_state_change(mqvpn_client_t *c, const path_entry_t *p,
                (unsigned long long)p->xqc_path_id);
 }
 
-/* PR2 — internal helper. Updates both `status` (public ABI projection) and
- * `state` (internal 9-state lifecycle) atomically. Maintains the
- * denormalization invariant `status == path_public_status_from_lifecycle(state)`
- * at every transition exit.
- *
- * Real-transition detection uses the LIFECYCLE pair (old_state, new_state),
- * not the public status pair. Without this, internal-only CLOSED→CLOSED
- * transitions (e.g. CLOSED_RECOVERABLE → CLOSED_DROPPED on remove_path
- * after retry exhausted) would be silently suppressed as self-loops:
- * the state field would update but no transition log fires and
- * path_mark_state_entry never re-anchors the residence timer. */
+/* Set `state` and `status` together. Self-loops are detected on the lifecycle
+ * pair, not the public status, so CLOSED_RECOVERABLE -> CLOSED_DROPPED still
+ * logs and restarts the residence timer. */
 void
 set_path_state_with_log(mqvpn_client_t *c, path_entry_t *p, path_lifecycle_t new_state,
                         path_transition_reason_t reason)
@@ -331,7 +300,7 @@ set_path_state_with_log(mqvpn_client_t *c, path_entry_t *p, path_lifecycle_t new
     path_log_state_change(c, p, old_state, reason);
 }
 
-/* PR4 — relocated from mqvpn_client.c. Exponential backoff cap. */
+/* Exponential backoff, capped at PATH_RECREATE_MAX_DELAY_US. */
 uint64_t
 path_recreate_backoff(int retries)
 {
@@ -342,10 +311,7 @@ path_recreate_backoff(int retries)
     return delay;
 }
 
-/* PR4 - Slot zero-init helper used at allocation time in
- * mqvpn_client_add_path. Spec §7.1 explicitly allows direct field writes
- * here because the slot has no prior state to preserve. Starting state =
- * CLOSED_FREE so EVENT_ADD transitions cleanly to PENDING. */
+/* Zero a slot into CLOSED_FREE, ready for PATH_EVENT_ADD. */
 void
 path_entry_init(path_entry_t *p)
 {
@@ -355,18 +321,9 @@ path_entry_init(path_entry_t *p)
     p->status = path_public_status_from_lifecycle(PATH_LC_CLOSED_FREE);
 }
 
-/* PR4 - Internal helper: apply a (transient) activation/validation failure
- * with the shared retry+backoff bookkeeping, then transition to either
- * `retry_target` (CREATE_WAIT or DEGRADED) or CLOSED_RECOVERABLE based on
- * spec §5.1 MAX guard.
- *
- *   retry_target: PATH_LC_CREATE_WAIT (caller is PENDING/CREATE_WAIT/VALIDATING)
- *                 or PATH_LC_DEGRADED (caller is ACTIVE/STANDBY/DEGRADED)
- *   reason:       transition reason tag for the log
- *
- * Clears xquic-side fields (xquic_path_live, xqc_path_id,
- * path_stable_since_us) defensively. Spec §5.1 "MAX guard atomicity":
- * retries++ and threshold check happen inside this single call. */
+/* Count a transient failure and move to `retry_target` (CREATE_WAIT if never
+ * validated, DEGRADED if it was) with backoff, or to CLOSED_RECOVERABLE once
+ * retries reach the max. */
 static void
 apply_failure_with_retry_check(mqvpn_client_t *c, path_entry_t *p,
                                path_lifecycle_t retry_target,
@@ -386,7 +343,6 @@ apply_failure_with_retry_check(mqvpn_client_t *c, path_entry_t *p,
     }
 }
 
-/* Forward declarations for path_on_event() dispatch. */
 static void path_on_activate_requested(mqvpn_client_t *, path_entry_t *,
                                        const path_event_ctx_t *);
 static void path_on_retry_timer(mqvpn_client_t *, path_entry_t *,
@@ -477,15 +433,14 @@ path_on_activate_requested(mqvpn_client_t *c, path_entry_t *p,
 static void
 path_on_retry_timer(mqvpn_client_t *c, path_entry_t *p, const path_event_ctx_t *ctx)
 {
-    /* PR3 base behavior: CREATE_WAIT (never validated) and DEGRADED (was
-     * validated) share the retry timer. retry_target is determined by
-     * current state. */
+    /* CREATE_WAIT and DEGRADED share the retry timer; a transient failure
+     * retries from the same state. */
     if (p->state != PATH_LC_CREATE_WAIT && p->state != PATH_LC_DEGRADED) {
         client_log(c, MQVPN_LOG_WARN, "path[%s] RETRY_TIMER in unexpected state %s",
                    p->name, path_lifecycle_name(p->state));
         return;
     }
-    path_lifecycle_t retry_target = p->state; /* self-loop on transient fail */
+    path_lifecycle_t retry_target = p->state;
     switch (ctx->result) {
     case ACTIVATE_OK:
         p->xqc_path_id = ctx->new_xqc_path_id;
@@ -518,8 +473,7 @@ path_on_validation_ok(mqvpn_client_t *c, path_entry_t *p, const path_event_ctx_t
                    path_lifecycle_name(p->state));
         return;
     }
-    /* validated_target must be ACTIVE or STANDBY (caller branches on
-     * initial_app_status). */
+    /* validated_target is ACTIVE or STANDBY. */
     p->path_stable_since_us = ctx->now_us;
     set_path_state_with_log(c, p, ctx->validated_target, PATH_REASON_ACTIVATE_OK);
 }
@@ -527,10 +481,8 @@ path_on_validation_ok(mqvpn_client_t *c, path_entry_t *p, const path_event_ctx_t
 static void
 path_on_xquic_removed(mqvpn_client_t *c, path_entry_t *p, const path_event_ctx_t *ctx)
 {
-    /* Spec §5.2 + reviewer Important — retry_target is state-aware:
-     *   prior == VALIDATING → CREATE_WAIT (never validated)
-     *   prior == ACTIVE/STANDBY → DEGRADED (was validated)
-     * CLOSED_DROPPED is the cleanup re-evaluation path. */
+    /* VALIDATING retries via CREATE_WAIT, ACTIVE/STANDBY via
+     * DEGRADED; in CLOSED_DROPPED this is part of the cleanup. */
     switch (p->state) {
     case PATH_LC_VALIDATING:
         apply_failure_with_retry_check(c, p, PATH_LC_CREATE_WAIT,
@@ -556,28 +508,18 @@ path_on_xquic_removed(mqvpn_client_t *c, path_entry_t *p, const path_event_ctx_t
 static void
 path_on_manual_reactivate(mqvpn_client_t *c, path_entry_t *p, const path_event_ctx_t *ctx)
 {
-    /* rev5: live regression `ci_bench_failover.sh` proved that platform-driven
-     * reactivate must accept CREATE_WAIT / DEGRADED in addition to
-     * CLOSED_RECOVERABLE. Spec §5.1 / §6.5 (rev6 Chunk 1 Task 1.2 (b))
-     * describe the 3-state entry.
-     *
-     * rev6: state gate is now the single source of truth at
-     * `reactivate_slot_eligible(p)` (mqvpn_client.c) called from the public
-     * API entry. This handler only LOG_W's invariant-trip cases (event
-     * arriving on unexpected state = upstream bug). No early return — fall
-     * through to the switch which is itself state-safe (read-only of
-     * ctx->result, no field mutation outside the 3-state range produces
-     * harmful side effect since `set_path_state_with_log` is the only
-     * mutation site and is invoked only on OK). */
+    /* Reactivation is allowed from CLOSED_RECOVERABLE,
+     * CREATE_WAIT and DEGRADED. reactivate_slot_eligible() in mqvpn_client.c
+     * gates the API, so any other state here is a caller bug. */
     if (p->state != PATH_LC_CLOSED_RECOVERABLE && p->state != PATH_LC_CREATE_WAIT &&
         p->state != PATH_LC_DEGRADED) {
         client_log(c, MQVPN_LOG_WARN,
                    "path[%s] MANUAL_REACTIVATE in unexpected state %s "
                    "(API gate bug — reactivate_slot_eligible should have rejected)",
                    p->name, path_lifecycle_name(p->state));
-        return; /* still bail to avoid touching an invalid-state slot */
+        return;
     }
-    /* spec §6.5: retries counter unchanged regardless of result. */
+    /* The retry counter is left unchanged. */
     switch (ctx->result) {
     case ACTIVATE_OK:
         p->xqc_path_id = ctx->new_xqc_path_id;
@@ -587,10 +529,7 @@ path_on_manual_reactivate(mqvpn_client_t *c, path_entry_t *p, const path_event_c
         break;
     case ACTIVATE_TRANSIENT_FAIL:
     case ACTIVATE_PERMANENT_FAIL:
-        /* self, no state change, no retry increment.
-         * recreate_after_us is NOT reset here — the auto retry timer (if
-         * armed in CREATE_WAIT/DEGRADED) continues to count down toward
-         * the next library-driven attempt. */
+        /* No state change; an armed auto-retry timer keeps running. */
         client_log(c, MQVPN_LOG_INFO,
                    "path[%s] MANUAL_REACTIVATE fail (%s) from %s, no state change",
                    p->name,
@@ -604,15 +543,13 @@ static void
 path_on_platform_drop(mqvpn_client_t *c, path_entry_t *p, const path_event_ctx_t *ctx)
 {
     (void)ctx;
-    /* Spec §4.3 CLOSED_DROPPED: transport_attached=0 strict, lazy xquic clear */
+    /* CLOSED_DROPPED: transport_attached=0 strict, lazy xquic clear */
     if (p->state == PATH_LC_CLOSED_DROPPED) return; /* idempotent */
     if (p->state == PATH_LC_CLOSED_FREE) return;    /* idempotent */
     p->transport_attached = 0;
     p->recreate_after_us = 0;
     p->path_stable_since_us = 0;
-    /* FSM stays xquic-API-free; the PATH_ABANDON for CID/path_id reuse is
-     * emitted by the caller (mqvpn_client_on_platform_path_dropped) before
-     * this event, not here — see Spec §5.0. */
+    /* The caller emitted PATH_ABANDON before this event. */
     set_path_state_with_log(c, p, PATH_LC_CLOSED_DROPPED, PATH_REASON_PLATFORM_DROPPED);
 }
 
@@ -620,9 +557,7 @@ static void
 path_on_remove_api(mqvpn_client_t *c, path_entry_t *p, const path_event_ctx_t *ctx)
 {
     (void)ctx;
-    /* Spec §5.0: caller (mqvpn_client_remove_path) already invoked
-     * xqc_conn_close_path() before dispatch. FSM only does state mutation.
-     * CLOSED_DROPPED invariant requires transport_attached=0. */
+    /* The caller already called xqc_conn_close_path(). */
     if (p->state == PATH_LC_CLOSED_DROPPED) return;
     if (p->state == PATH_LC_CLOSED_FREE) return;
     p->transport_attached = 0;
@@ -650,7 +585,6 @@ static void
 path_on_conn_reset(mqvpn_client_t *c, path_entry_t *p, const path_event_ctx_t *ctx)
 {
     (void)ctx;
-    /* Drop xquic-side state regardless of branch. */
     p->xquic_path_live = 0;
     p->xqc_path_id = 0;
     p->recreate_after_us = 0;
@@ -693,11 +627,9 @@ maybe_transition_dropped_to_free(mqvpn_client_t *c, path_entry_t *p,
     set_path_state_with_log(c, p, PATH_LC_CLOSED_FREE, reason);
 }
 
-/* Spec sec 6.3 re-arm semantic: after firing the 30s reset, set
- * `path_stable_since_us = now` so the next 30s window starts counting
- * from now (NOT 0, which would disarm the timer until the path drops
- * back through VALIDATING and returns to ACTIVE/STANDBY). A path that
- * stays usable for 60s+ thus experiences 2 resets. */
+/* After a reset, restart the window at now rather than 0 (which
+ * would disarm it until the path revalidates), so the budget resets every 30 s
+ * while the path stays up. */
 void
 path_fsm_tick_confirm_stable(mqvpn_client_t *c, path_entry_t *p, uint64_t now)
 {
@@ -714,5 +646,5 @@ path_fsm_tick_confirm_stable(mqvpn_client_t *c, path_entry_t *p, uint64_t now)
     client_log(c, p->recreate_retries > 0 ? MQVPN_LOG_INFO : MQVPN_LOG_DEBUG,
                "path %s: stable for 30s, resetting retry budget", p->name);
     p->recreate_retries = 0;
-    p->path_stable_since_us = now; /* sec 6.3 re-arm: next 30s window starts now */
+    p->path_stable_since_us = now;
 }

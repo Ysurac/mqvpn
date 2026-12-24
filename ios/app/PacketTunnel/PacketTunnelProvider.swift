@@ -6,10 +6,9 @@ import NetworkExtension
 class PacketTunnelProvider: NEPacketTunnelProvider {
     private typealias Coordinator = TunnelSessionCoordinator<mqvpn_tunnel_info_t>
 
-    // Lifecycle state machine + its lock (spec D6/D8). Inputs enter the
-    // coordinator under `lock`; returned actions run outside it. The same
-    // lock covers `published` and the continuation so the terminal check
-    // and the registration are one critical section.
+    // Inputs enter the coordinator under `lock`; returned actions run outside
+    // it. The same lock covers `published` and the continuation, so the
+    // terminal check and the registration are one critical section.
     private let lock = NSLock()
     // Rebuilt in startTunnel once ProtectionSettings are parsed (before the
     // continuation is registered, so nothing can have used the default).
@@ -29,9 +28,10 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     private var snapshot: SnapshotCache?
     private var defaultPathObservation: NSKeyValueObservation?
 
-    // Written once before the continuation closure runs; read by every
+    // Both written once before the continuation closure runs; read by every
     // applySettings (reconnects included). Independent of the publish gate.
     private var resolvedIP = ""
+    private var dns = TunnelDNSSettings()
 
     override func startTunnel(options: [String: NSObject]?) async throws {
         let proto = self.protocolConfiguration as? NETunnelProviderProtocol
@@ -65,6 +65,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                           userInfo: [NSLocalizedDescriptionKey: "server unresolved: \(server.host)"])
         }
         self.resolvedIP = resolvedIP
+        self.dns = TunnelDNSSettings(providerConfiguration: providerConfig)
         // Before the first lookup, so the C lines reach os_log.
         MqvpnEngine.installLogSink()
         // The utun descriptor, borrowed: the Network Extension owns it and
@@ -81,11 +82,9 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         let tunFd = foundFd
         return try await withCheckedThrowingContinuation { cont in
-            // (1) Terminal check + continuation registration, one critical
-            // section (D8): a stopRequested that already ran turned the
-            // coordinator terminal (seen here — resume and bail); one that
-            // runs later resumes the registered continuation through
-            // failStart(.cancelled).
+            // (1) Terminal check + continuation registration in one critical
+            // section: an earlier stopRequested is seen here; a later one
+            // resumes the continuation through failStart(.cancelled).
             lock.lock()
             if coordinator.phase == .terminal {
                 lock.unlock()
@@ -97,9 +96,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             startContinuation = cont
             lock.unlock()
 
-            // (2) Locals, not properties (D6 rule 4): nothing below reads
-            // self.engine & co. until the publish in (3). The engine comes
-            // first: when it cannot be made, nothing else exists to fold.
+            // (2) Locals, not properties, until the publish in (3). The engine
+            // comes first: when it cannot be made, nothing else exists to fold.
             guard let engine = MqvpnEngine() else {
                 feed(.startFailed(code: Int32(MQVPN_ERR_ENGINE.rawValue)), engine: nil,
                      metrics: nil, snapshot: nil)
@@ -127,10 +125,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 self?.feed(.closed(reason: Int32(MQVPN_ERR_ENGINE.rawValue)), engine: engine,
                            metrics: metrics, snapshot: snapshot)
             }
-            // Redundant trigger for path lifecycle: NWPathMonitor updates
-            // have been observed to arrive minutes late inside the provider;
-            // NEProvider.defaultPath is an independent KVO channel. Only the
-            // TRIGGER is independent — the binder probes fresh state itself.
+            // A second path trigger: NWPathMonitor updates can arrive minutes
+            // late inside the provider. The binder probes fresh state itself.
             let observation = observe(\.defaultPath) { [weak self] _, _ in
                 guard self != nil else { return }
                 engine.perform { binder.reconcile() }
@@ -140,13 +136,11 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                          serverAddr: resolved, tunFd: tunFd)
 
             // (3) Publish, or fold the locals if a stop or failure already
-            // turned the coordinator terminal (D8). Every input that leaves
-            // .starting emits failStart, so the continuation is resolved on
-            // both branches. The fold is the tick thread's last task (alive:
-            // engine.start() returned) and is best-effort: no STOP markers,
-            // no waiting — NE may kill the process before it finishes. The
-            // binder never started here, so nothing connected and its stop
-            // has nothing to remove.
+            // turned the coordinator terminal (every exit from .starting
+            // emits failStart, so the continuation is resolved either way).
+            // The fold is the tick thread's last task and best-effort: no STOP
+            // markers, no waiting. The binder never started, so nothing
+            // connected.
             lock.lock()
             if coordinator.phase == .terminal {
                 lock.unlock()
@@ -173,17 +167,15 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             self.snapshot = snapshot
             self.defaultPathObservation = observation
             published = true
-            // Only start() arms the triggers that add paths, so nothing
-            // connects, and the utun is never attached, before publication.
-            // It runs on the tick thread, which alone touches the monitors.
+            // Only binder.start() arms the path triggers, so nothing connects
+            // before publication. Tick thread: it alone touches the monitors.
             engine.perform { binder.start() }
             lock.unlock()
         }
     }
 
-    /// Adapter entry (D6 rule 1): input under the lock, actions outside it.
-    /// The session objects arrive as parameters so pre-publish closures
-    /// never read the nil properties (D6 rule 4).
+    /// Input under the lock, actions outside it. The session objects are
+    /// parameters so pre-publish closures never read the nil properties.
     private func feed(_ input: Coordinator.Input, engine: MqvpnEngine?,
                       metrics: GateMetrics?, snapshot: SnapshotCache?) {
         lock.lock()
@@ -194,16 +186,17 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    /// Actions run on the thread that fed the input (D6 rule 2); the ones
-    /// that touch the engine are only emitted for settingsApplied, whose
-    /// completion hops through engine.perform first.
+    /// Actions run on the thread that fed the input; the ones that touch the
+    /// engine come only from settingsApplied, which hops to the tick thread
+    /// first.
     private func run(_ action: Coordinator.Action, engine: MqvpnEngine?,
                      metrics: GateMetrics?, snapshot: SnapshotCache?) {
         switch action {
         case .applySettings(let info):
             // tunnelRemoteAddress must be an IP literal (NE rejects
             // hostnames); the engine/TLS side still gets server.host/SNI.
-            guard let settings = Self.makeSettings(from: info, server: resolvedIP) else {
+            guard let settings = Self.makeSettings(from: info, server: resolvedIP,
+                                                   dns: dns) else {
                 // Server-supplied prefix out of range: fail like a rejected
                 // apply (start fails / tunnel cancels), on the same hop.
                 let err = NSError(domain: "org.mqvpn.app", code: 14,
@@ -224,8 +217,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         case .tunActive:
             engine?.tunActive()   // attaches the utun + drives state 3->4
         case .resumeStart:
-            // Tick thread. Only this action arms the collectors —
-            // exitReasserting must not double-arm (D6 rule 3).
+            // Tick thread. Only this action arms the collectors, so
+            // exitReasserting cannot arm them twice.
             takeContinuation()?.resume()
             #if DEBUG
             metrics?.start()      // 10s cadence os_log dumps for the device gates
@@ -256,8 +249,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     private static func error(from failure: StartFailure) -> Error {
         switch failure {
         case .core(let code):
-            // -4 == MQVPN_ERR_TLS: name it so the dashboard's failure line
-            // is recognizably TLS (gate G-t1).
+            // -4 == MQVPN_ERR_TLS: name it on the dashboard's failure line.
             let msg = code == -4 ? "TLS certificate rejected" : "tunnel closed"
             return NSError(domain: "org.mqvpn.app", code: Int(code),
                            userInfo: [NSLocalizedDescriptionKey: msg])
@@ -272,7 +264,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     static func makeSettings(from info: mqvpn_tunnel_info_t,
-                             server: String) -> NEPacketTunnelNetworkSettings? {
+                             server: String,
+                             dns: TunnelDNSSettings) -> NEPacketTunnelNetworkSettings? {
         guard let mask = Self.prefixToMask(info.assigned_prefix) else { return nil }
         let s = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: server)
         let v4 = NEIPv4Settings(
@@ -281,13 +274,10 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         v4.includedRoutes = [NEIPv4Route.default()]
         s.ipv4Settings = v4
         s.mtu = NSNumber(value: info.mtu)
-        // The tunnel protocol does not carry DNS servers; like the Android
-        // client (which takes DNS from app-side config), the platform layer
-        // must supply resolvers. Without dnsSettings the phone keeps sending
-        // queries to its WiFi LAN resolver, which the full-tunnel default
-        // route captures and the server NATs to an unroutable private
-        // address — name resolution dies and every app looks offline.
-        s.dnsSettings = NEDNSSettings(servers: ["1.1.1.1", "8.8.8.8"])
+        // The tunnel carries no DNS servers, so the app supplies them. Without
+        // dnsSettings queries go to the Wi-Fi LAN resolver through the tunnel,
+        // where that private address is unreachable, and every app looks offline.
+        s.dnsSettings = NEDNSSettings(servers: dns.effective)
         // Always claim the v6 default route so no v6 traffic bypasses the
         // tunnel. Unassigned: placeholder ULA — a blackhole (the core drops
         // v6 TUN ingress when no v6 address was assigned).
@@ -307,12 +297,9 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         return "\((m >> 24) & 255).\((m >> 16) & 255).\((m >> 8) & 255).\(m & 255)"
     }
 
-    /// Command-agnostic snapshot request (future commands are YAGNI): any
-    /// message returns the latest cached snapshot. Runs on an arbitrary NE
-    /// thread, so it MUST NOT touch the engine (its accessors are
-    /// tick-thread-confined) — it only reads the lock-guarded cache and
-    /// serializes. A missing cache or encode failure yields nil, which the
-    /// app renders as "no data".
+    /// Any message returns the latest cached snapshot. Runs on any NE thread,
+    /// so it must not touch the engine (tick-thread confined); it reads only
+    /// the lock-guarded cache. nil (no cache, encode failure) shows as "no data".
     override func handleAppMessage(_ messageData: Data,
                                    completionHandler: ((Data?) -> Void)?) {
         // `snapshot` is published under `lock` (startTunnel step 3): read the
@@ -328,10 +315,9 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         log.notice("GATE| STOP_BEGIN")
         lock.lock()
         guard published else {
-            // Pre-publish stop: there is nothing to tear down here —
-            // startTunnel's (3) folds its locals when it sees the terminal
-            // phase. stopRequested resolves a registered continuation via
-            // failStart(.cancelled); an unregistered one is resumed by (1).
+            // Pre-publish stop: startTunnel's (3) folds its locals on seeing
+            // the terminal phase; a registered continuation is resolved via
+            // failStart(.cancelled), an unregistered one by (1).
             let actions = coordinator.handle(.stopRequested)
             lock.unlock()
             for action in actions {
@@ -359,9 +345,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                     },
                     disconnect: { engine.disconnect() },
                     resolveStart: {
-                        // After the CONNECTION_CLOSE went out (D8 step 3):
-                        // resolves a still-pending start; a post-start stop
-                        // is a silent terminal transition.
+                        // After CONNECTION_CLOSE went out: resolves a pending
+                        // start; after start it is a silent terminal transition.
                         self?.feed(.stopRequested, engine: engine,
                                    metrics: nil, snapshot: nil)
                     },

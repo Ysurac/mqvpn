@@ -5,7 +5,8 @@
  * test_api.c — libmqvpn public API lifecycle tests
  *
  * Tests: config builder, client create/destroy, error codes, callbacks ABI.
- * Does NOT require xquic or network — all engine creation is mocked or skipped.
+ * No network: paths use fake transports, and the tests that run a real xquic
+ * connect aim it at an address that is never reached.
  */
 
 #include <stdio.h>
@@ -2565,9 +2566,8 @@ TEST(drop_path_double_drop)
     mqvpn_client_destroy(c);
 }
 
-/* Internal accessor — used to verify the active-path fallback that
- * get_path_entry_for_send relies on when the current primary slot has been
- * dropped. */
+/* mqvpn_client_first_active_handle: the fallback get_path_entry_for_send
+ * uses when the primary slot was dropped. */
 
 TEST(first_active_handle_with_no_paths_is_minus_one)
 {
@@ -2616,12 +2616,10 @@ TEST(first_active_handle_skips_dropped_primary)
     mqvpn_client_destroy(c);
 }
 
-/* Internal helper — drives the state transition that client_activate_path()
- * applies when xqc_conn_create_path() fails synchronously.  Without this
- * the path stays in PENDING forever and tick_drive_retry_timer() never
- * picks it up (issue #4271 Bug 1, ysurac/mqvpn 86c275c).
- *
- * Returns 0 on success, -1 if handle is not found. */
+/* mqvpn_client_apply_path_activation_failure drives the transition that
+ * client_activate_path applies when xqc_conn_create_path fails
+ * synchronously, so the slot does not stay PENDING with no retry armed.
+ * Returns 0, or -1 for an unknown handle. */
 
 TEST(activation_failure_first_retry_marks_create_wait)
 {
@@ -2636,10 +2634,8 @@ TEST(activation_failure_first_retry_marks_create_wait)
     ASSERT_EQ(n, 1);
     ASSERT_EQ(info[0].status, MQVPN_PATH_PENDING);
 
-    /* Synthesise a synchronous activation failure. PR3: this transitions
-     * the slot to PATH_LC_CREATE_WAIT (no validated experience yet),
-     * which projects to public MQVPN_PATH_PENDING. recreate_after_us is
-     * armed so tick_drive_retry_timer() will pick it up. */
+    /* Never validated: lands in CREATE_WAIT, which reads as public PENDING,
+     * with recreate_after_us armed for tick_drive_retry_timer. */
     ASSERT_EQ(mqvpn_client_apply_path_activation_failure(c, h, 1000000), 0);
 
     mqvpn_client_get_paths(c, info, 2, &n);
@@ -2649,14 +2645,8 @@ TEST(activation_failure_first_retry_marks_create_wait)
     mqvpn_client_destroy(c);
 }
 
-/* PR3 — pin the internal CREATE_WAIT lifecycle landing for synchronous
- * activation failure. The previous test already covers the public PENDING
- * projection; this one uses the internal getter so a future regression that
- * dropped to e.g. DEGRADED would be caught even though both project to
- * PENDING for CREATE_WAIT vs. DEGRADED for DEGRADED. (DEGRADED projects to
- * MQVPN_PATH_DEGRADED, so a future regression away from CREATE_WAIT would
- * actually surface in the public projection too — but pinning the internal
- * name guards against any other state transposition.) */
+/* Same failure, checked on the internal state name: public PENDING alone
+ * does not tell CREATE_WAIT from PENDING. */
 
 TEST(activation_failure_pins_create_wait_internal)
 {
@@ -2707,8 +2697,7 @@ TEST(activation_failure_eventually_closes_path)
             closed = 1;
             break;
         }
-        /* PR3: pre-CLOSED retry slot is CREATE_WAIT (public PENDING),
-         * not DEGRADED — there has been no validated experience yet. */
+        /* Never validated: CREATE_WAIT (public PENDING), not DEGRADED. */
         ASSERT_EQ(info[0].status, MQVPN_PATH_PENDING);
     }
     if (!closed) {
@@ -2720,10 +2709,8 @@ TEST(activation_failure_eventually_closes_path)
     mqvpn_client_destroy(c);
 }
 
-/* PR4 — pin the PATH_EVENT_XQUIC_REMOVED VALIDATING -> CREATE_WAIT dispatch.
- * This is the path xquic takes when validation fails after we entered
- * VALIDATING. ACTIVE/STANDBY (validated) must instead go to DEGRADED;
- * VALIDATING (never validated) starts retry from CREATE_WAIT. */
+/* xquic removes a path that fails validation: VALIDATING goes to
+ * CREATE_WAIT (a validated ACTIVE/STANDBY path would go to DEGRADED). */
 
 TEST(cb_path_removed_validating_to_create_wait)
 {
@@ -2731,10 +2718,8 @@ TEST(cb_path_removed_validating_to_create_wait)
     mqvpn_path_handle_t h = add_fake_path(c, NULL, NULL);
     ASSERT_NE(h, (mqvpn_path_handle_t)-1);
 
-    /* Wrapper forces state=VALIDATING with xqc_path_id=42, retries=0,
-     * then dispatches path_on_event(XQUIC_REMOVED). Expected landing: CREATE_WAIT
-     * with recreate_retries=1 (no validated experience -> CREATE_WAIT,
-     * not DEGRADED). */
+    /* Forces VALIDATING (xqc_path_id 42, retries 0), then dispatches
+     * XQUIC_REMOVED. */
     ASSERT_EQ(mqvpn_client_test_force_validating_then_remove(c, h, 42), 0);
 
     int retries = -1;
@@ -2746,12 +2731,9 @@ TEST(cb_path_removed_validating_to_create_wait)
     mqvpn_client_destroy(c);
 }
 
-/* Primary-removal abandon regression pin — the primary path bootstraps as
- * xqc_path_id=0, xquic_path_live=1 (id 0 is the live initial QUIC path,
- * not an unset sentinel). Its removal must emit the xquic abandon
- * (PATH_ABANDON) exactly like a secondary's; the id-0 guard introduced by
- * the PR4 refactor (#116) skipped it and cost a ~95-115 s server-side
- * downlink blackout on primary loss (iOS PoC gate G-i3). */
+/* The primary path is xqc_path_id 0 and live (0 is the initial path, not
+ * "unset"). Removing it must emit PATH_ABANDON like a secondary; without it
+ * the server keeps sending downlink on the dead path. */
 
 TEST(remove_live_primary_emits_abandon)
 {
@@ -2773,14 +2755,11 @@ TEST(remove_live_primary_emits_abandon)
     mqvpn_client_destroy(c);
 }
 
-/* ── Permanent path-create failure (xquic budget exhausted / OOM) ──
+/* ── Permanent path-create failure ──
  *
- * When xqc_conn_create_path() returns -XQC_EMP_CREATE_PATH (652), retrying
- * within the same connection cannot succeed — XQC_MAX_PATHS_COUNT is
- * structural, and OOM in xqc_path_create's xqc_calloc is similarly
- * unrecoverable in-conn. The slot must transition straight to CLOSED
- * (no DEGRADED retry path) so the recovery timer / tick recovery loop
- * stop busy-looping on calls that will never succeed. */
+ * -XQC_EMP_CREATE_PATH (no path IDs left, or OOM) cannot succeed again on
+ * this connection, so the slot goes straight to CLOSED instead of a retry
+ * the recovery loop would repeat forever. */
 
 
 TEST(path_create_permanent_failure_marks_closed_immediately)
@@ -2831,15 +2810,9 @@ TEST(path_create_permanent_failure_invalid_handle_returns_error)
     mqvpn_client_destroy(c);
 }
 
-/* The Beta1 trigger was a recovery loop calling client_activate_path once
- * per 3s tick on a slot whose budget had already exhausted. The fix keeps
- * the slot CLOSED so the loop can no longer pick it up.
- *
- * PR4 event-driven model: path_event fires on state TRANSITION (not per
- * invocation). A repeat call on an already-CLOSED slot is a no-op self-loop
- * — state stays CLOSED, no extra event fires. This is stronger than the
- * pre-PR4 "event per call" contract since duplicate events on a sticky
- * state were never useful signal for observers. */
+/* The slot stays CLOSED, so the recovery loop cannot pick it up again.
+ * path_event fires on a state change, so a repeat on a CLOSED slot fires
+ * nothing. */
 
 TEST(path_create_permanent_failure_idempotent)
 {
@@ -2868,12 +2841,11 @@ TEST(path_create_permanent_failure_idempotent)
     mqvpn_client_destroy(c);
 }
 
-/* ── path_event close-out semantics ──
+/* ── path_event close-out ──
  *
- * remove_path / drop_path transition a non-CLOSED slot to CLOSED. The
- * path_event callback must fire so observers (Android SDK / control-plane
- * API) see the handle's lifecycle terminate. Without this, a slot rolled
- * back from PENDING/DEGRADED leaves the observer with a dangling handle. */
+ * remove_path / drop_path move a slot to CLOSED and must fire
+ * path_event(CLOSED), or observers (Android SDK, control API) keep a
+ * handle that never ends. */
 
 TEST(remove_path_emits_closed_event_when_active)
 {
@@ -2956,14 +2928,9 @@ TEST(drop_path_does_not_emit_when_already_closed)
     mqvpn_client_destroy(c);
 }
 
-/* Reproduce the netmon_try_readd_removed_path rollback flow at unit level: a
- * synchronously-failed activation transitions the slot PENDING → CREATE_WAIT
- * (PR3 — was DEGRADED in PR2; both project to public PENDING/PENDING-vs-
- * DEGRADED respectively), firing path_event with the new public status,
- * and the platform's subsequent rollback via remove_path must close it
- * out with path_event(CLOSED). Without the close-out emission, observers
- * (Android SDK / control-plane) would see the handle stuck forever, since
- * the next re-add allocates a fresh next_path_handle++. */
+/* The netmon_try_readd_removed_path rollback: a failed activation moves
+ * the slot to CREATE_WAIT, then remove_path must fire path_event(CLOSED).
+ * The next re-add gets a new handle, so the old one would never close. */
 TEST(rollback_after_activation_failure_emits_event_then_closed)
 {
     mqvpn_client_t *c = make_test_client();
@@ -2993,29 +2960,18 @@ TEST(rollback_after_activation_failure_emits_event_then_closed)
     mqvpn_client_destroy(c);
 }
 
-/* ── Primary-path rotation (issue #46) + OMR write-socket fallback ──
+/* ── Primary-path rotation and the send fallback ──
  *
- * Locks in the composite semantic for the unknown-path_id fallback inside
- * get_path_entry_for_send — the slot resolver shared by cb_write_socket_ex
- * and cb_write_mmsg_ex — driven here through the hidden
- * mqvpn_client_test_get_send_handle_for_path hook rather than through xquic:
- *   1. Prefer the rotated primary (issue #46) so a non-paths[0] primary
- *      actually receives handshake bytes.
- *   2. Fall back to the first active slot (OMR backport) when the primary
- *      was dropped mid-session — never send through a detached transport.
- *
- * Without test 1, a future refactor could collapse the fallback back
- * into `first_active_idx` alone and silently regress issue #46. Without
- * test 2, the same refactor in the opposite direction would re-introduce
- * the dropped-primary EBADF bug. Test 3 pins the rotation helper.
- *
- * cb_write_socket — the no-path_id callback, which carries its own copy of
- * the same preference — is NOT pinned here, or anywhere: xquic selects
- * write_socket only when transport_cbs.write_socket_ex is NULL
- * (xqc_conn.c, xqc_send_packet_with_pn), and init_xquic_engine always
- * registers write_socket_ex, so no client configuration reaches that branch.
- * Mutation-checked: abort() at the top of cb_write_socket leaves the whole
- * suite green, multipath on or off. */
+ * The unknown-path_id fallback in get_path_entry_for_send (used by
+ * cb_write_socket_ex and cb_write_mmsg_ex), through
+ * mqvpn_client_test_get_send_handle_for_path:
+ *   1. Prefer the rotated primary, so a primary other than paths[0] gets
+ *      the handshake (issue #46).
+ *   2. If the primary was dropped, use the first active slot, never a
+ *      detached transport.
+ * Test 3 pins the rotation helper. cb_write_socket has its own copy of this
+ * choice and no test: xquic calls it only when write_socket_ex is NULL, and
+ * init_xquic_engine always registers write_socket_ex. */
 
 
 TEST(get_send_handle_prefers_rotated_primary_when_active)
@@ -3058,10 +3014,8 @@ TEST(get_send_handle_falls_back_to_first_active_when_primary_dropped)
     mqvpn_path_handle_t h1 = add_fake_path(c, &d1, NULL);
     ASSERT_NE(h1, (mqvpn_path_handle_t)-1);
 
-    /* primary_path_idx=0 (default). Drop the primary slot — its transport
-     * detaches, but the slot stays in the table until the platform reports
-     * it released. The fallback must skip to slot 1 instead of handing back
-     * the dead primary's slot. */
+    /* The dropped primary stays in the table until released; the fallback
+     * must skip it to slot 1. */
     ASSERT_EQ(mqvpn_client_test_set_primary_path_idx(c, 0), 0);
     ASSERT_EQ(mqvpn_client_drop_path(c, h0), MQVPN_OK);
 
@@ -3227,10 +3181,9 @@ TEST(remove_initial_path_keeps_drop_window_semantics)
 
 /* ── Handshake stall watchdog ──
  *
- * If the QUIC handshake doesn't progress past CONNECTING within
- * HANDSHAKE_STALL_TIMEOUT_MS (10s), the watchdog forces close → reconnect →
- * primary_path_idx rotates (issue #46 mechanism), so a dead first-listed path
- * recovers in ~15s instead of waiting 120s for xquic's idle_time_out. */
+ * A handshake still in CONNECTING after HANDSHAKE_STALL_TIMEOUT_MS (5 s) is
+ * closed and retried on the next primary path, instead of waiting for
+ * xquic's idle timeout on a dead first path. */
 
 
 #define STALL_THRESHOLD_US ((uint64_t)5 * 1000 * 1000)
@@ -3277,10 +3230,8 @@ TEST(handshake_stall_only_in_connecting_state)
 {
     mqvpn_client_t *c = make_test_client();
 
-    /* Walk through valid transitions to AUTHENTICATING and verify the
-     * watchdog does NOT fire there — AUTHENTICATING means the QUIC handshake
-     * already succeeded; subsequent stalls are a different failure mode and
-     * out of scope for this watchdog. */
+    /* AUTHENTICATING means the QUIC handshake is done: the watchdog does
+     * not fire there. */
     ASSERT_EQ(mqvpn_client_test_force_state(c, MQVPN_STATE_CONNECTING), 0);
     ASSERT_EQ(mqvpn_client_test_force_state(c, MQVPN_STATE_AUTHENTICATING), 0);
 
@@ -3320,12 +3271,10 @@ TEST(client_set_state_leaving_connecting_clears_handshake_start)
     mqvpn_client_destroy(c);
 }
 
-/* ── CONNECT-IP failure classification (wrong-PSK fast-fail) ──
+/* ── CONNECT-IP failure classification ──
  *
- * cli_classify_status maps a non-200 CONNECT-IP :status to a pre-establishment
- * failure reason: 401/403 -> AUTH (RFC 9110 §15.5.2 / §15.5.4), everything
- * else (incl. 0 = no headers seen) -> PROTOCOL. Pure function, no live
- * connection needed. */
+ * cli_classify_status: 401/403 -> AUTH (RFC 9110 §15.5.2 / §15.5.4), any
+ * other non-200 (0 = no headers seen) -> PROTOCOL. */
 
 
 TEST(classify_status_401_is_auth)
@@ -3440,16 +3389,13 @@ TEST(client_new_warns_when_insecure_overrides_verifier)
     mqvpn_client_destroy(c);
 }
 
-/* ── Callback-ordering once-flag (tunnel_notified latch) ──
+/* ── tunnel_notified latch ──
  *
- * Two callbacks can witness a pre-establishment failure (non-200 headers vs
- * tunnel-stream RST), and cb_h3_conn_close follows both. The per-conn
- * tunnel_notified latch must guarantee exactly ONE tunnel_closed per failed
- * conn, and cb_h3_conn_close's CLOSED notification must be skipped when the
- * latch is set — but still fire for an un-latched (genuine
- * post-establishment) close. Driven through the real
- * cli_signal_connect_fail / cli_notify_conn_closed via test hooks, on a bare
- * conn attached by mqvpn_client_test_conn_alloc. */
+ * A failure before establishment can be seen by two callbacks (non-200
+ * headers, tunnel-stream RST), then cb_h3_conn_close. The per-conn latch
+ * gives exactly one tunnel_closed; an unlatched close still reports CLOSED.
+ * Uses cli_signal_connect_fail / cli_notify_conn_closed on a bare conn from
+ * mqvpn_client_test_conn_alloc. */
 
 
 static int g_tunnel_closed_count = 0;
@@ -3515,11 +3461,8 @@ TEST(connect_fail_signals_tunnel_closed_exactly_once)
     /* The e2e marker printed exactly once for the two CONNECT-IP witnesses. */
     ASSERT_EQ(g_connect_fail_marker_count, 1);
 
-    /* TLS rejection (cb_cert_verify → cli_signal_connect_fail): the platform
-     * still gets tunnel_closed(TLS) once, but no CONNECT-IP request was ever
-     * sent, so the marker must stay silent. Fresh conn: the gate above is
-     * latched. Both assertions matter — with the suppression missing the gate
-     * alone would still pass the count check. */
+    /* TLS rejection: tunnel_closed(TLS) once, but no CONNECT-IP request was
+     * sent, so no marker. Fresh conn, since the one above is latched. */
     ASSERT_EQ(mqvpn_client_test_conn_free(c), 0);
     ASSERT_EQ(mqvpn_client_test_conn_alloc(c), 0);
     g_tunnel_closed_count = 0;
@@ -3592,15 +3535,12 @@ TEST(conn_close_fires_closed_when_not_latched)
     mqvpn_client_destroy(c);
 }
 
-/* ── CONNECT-IP :status scan hardening + close classification (v0.13.0
- *    pre-release review findings) ──
+/* ── CONNECT-IP :status scan and close classification ──
  *
- * The scan must pick exactly one FINAL (>=200) :status per conn: a
- * duplicate :status pseudo-header is server-controlled input and must not
- * reach cli_signal_connect_fail's !tunnel_ok invariant; RFC 9110 §15.2.1
- * interim (1xx) responses are not final and must not be classified as
- * failures. A locally initiated shutdown must keep reporting
- * MQVPN_ERR_CLOSED, not a spurious PROTOCOL connect-fail. */
+ * One final (>=200) :status per conn: a duplicate :status comes from the
+ * server and must not reach cli_signal_connect_fail's !tunnel_ok
+ * invariant, and 1xx is not final (RFC 9110 §15.2.1). A local shutdown
+ * reports MQVPN_ERR_CLOSED, not a PROTOCOL failure. */
 
 
 /* All-":status" convenience wrapper over the (name, value) scan hook. */
@@ -3712,7 +3652,7 @@ TEST(reorder_echo_ignored_outside_deciding_200_section)
     mqvpn_client_t *c = make_test_client_with_closed_cb();
     ASSERT_EQ(mqvpn_client_test_conn_alloc(c), 0);
 
-    /* §19.2: the server echoes mqvpn-reorder in its 200 response only. An
+    /* The server echoes mqvpn-reorder in its 200 response only. An
      * echo smuggled into an interim response, followed by a 200 WITHOUT the
      * echo, must not enable TX stamping. */
     const char *n1[] = {":status", "mqvpn-reorder"};
@@ -3998,10 +3938,9 @@ TEST(request_close_during_local_shutdown_keeps_closed_reason)
     mqvpn_client_t *c = make_test_client_with_closed_cb();
     ASSERT_EQ(mqvpn_client_test_conn_alloc(c), 0);
 
-    /* mqvpn_client_disconnect sets shutting_down before xqc_conn_close,
-     * and xquic destroys streams before the conn close-notify: the
-     * pre-establishment stream close seen during a LOCAL shutdown must not
-     * be classified as a PROTOCOL connect failure... */
+    /* disconnect sets shutting_down before xqc_conn_close, and xquic closes
+     * streams before the conn: that stream close is not a PROTOCOL
+     * failure... */
     ASSERT_EQ(mqvpn_client_test_set_shutting_down(c, 1), 0);
     ASSERT_EQ(mqvpn_client_test_request_close_connect_ip(c), 0);
     ASSERT_EQ(g_tunnel_closed_count, 0);
@@ -4257,10 +4196,8 @@ make_hybrid_client_with_flows(uint32_t flows)
 {
     mqvpn_config_t *cfg = mqvpn_config_new();
     mqvpn_config_set_server(cfg, "1.2.3.4", 443);
-    /* Mirror the INI [Hybrid] bridge (mqvpn_config_apply_hybrid): a raw
-     * struct copy with no setter validation, so flows==0 — which the file
-     * parser accepts and the public setter rejects — reaches the library
-     * exactly as it does from a config file. */
+    /* Like mqvpn_config_apply_hybrid: a raw struct copy, so flows == 0
+     * (accepted by the file parser, rejected by the setter) gets through. */
     mqvpn_hybrid_config_t h;
     mqvpn_hybrid_config_default(&h);
     h.enabled = 1;
@@ -4299,12 +4236,9 @@ TEST(client_new_quiet_tcp_max_flows_at_pool_bound)
 
 TEST(client_new_warn_keys_on_sanitized_flows)
 {
-    /* TcpMaxFlows=0 sanitizes to MQVPN_TCP_MAX_FLOWS_DEFAULT at tunnel
-     * setup; the startup warn must key on that sanitized value, or the
-     * iOS profile (default 256 > bound 64) misses the clamp until
-     * establishment. Expectation is profile-derived so this test is exact
-     * on every profile: quiet where the default fits the bound
-     * (desktop/router 256 < 4096, Android 256 == 256), warning on iOS. */
+    /* TcpMaxFlows=0 becomes MQVPN_TCP_MAX_FLOWS_DEFAULT; the startup warning
+     * must use that value. The expectation follows the build's pool bound:
+     * a warning only where the default exceeds it (iOS). */
     int expect = MQVPN_TCP_MAX_FLOWS_DEFAULT > mqvpn_tcp_lane_pool_flow_bound() ? 1 : 0;
     mqvpn_client_t *c = make_hybrid_client_with_flows(0);
     ASSERT_EQ(c != NULL, 1);
@@ -4320,10 +4254,8 @@ TEST(client_set_state_reconnecting_clears_handshake_start)
     ASSERT_EQ(mqvpn_client_test_force_state(c, MQVPN_STATE_CONNECTING), 0);
     ASSERT_NE(mqvpn_client_test_get_handshake_started_us(c), 0u);
 
-    /* RECONNECTING is the path the watchdog itself triggers (via
-     * cb_h3_conn_close); clearing here prevents a stale started_us from
-     * being mistaken as "still in CONNECTING for a long time" if we later
-     * re-enter CONNECTING and the new attempt should restart the timer. */
+    /* The watchdog's own reconnect goes through RECONNECTING; a stale
+     * started_us would make the next CONNECTING look stalled at once. */
     ASSERT_EQ(mqvpn_client_test_force_state(c, MQVPN_STATE_RECONNECTING), 0);
     ASSERT_EQ(mqvpn_client_test_get_handshake_started_us(c), 0u);
 
@@ -4353,22 +4285,40 @@ TEST(get_interest_includes_handshake_stall_deadline)
     mqvpn_client_destroy(c);
 }
 
-/* ── get_interest Recovery timer: retry-deadline wake (regression pin for
- *    commit 220a2e6) ──
+/* A wake xquic asks for in less than 1 ms (xqc_engine_wakeup_once passes
+ * 1 us) is a wake: during CONNECTING it must stay 1 ms and not become the
+ * handshake stall deadline, or the client sleeps through the loss timer of
+ * its first Initial and never sends a lost Initial again. */
+TEST(get_interest_connecting_keeps_sub_ms_wake)
+{
+    mqvpn_client_t *c = make_test_client();
+    ASSERT_EQ(mqvpn_client_test_force_state(c, MQVPN_STATE_CONNECTING), 0);
+
+    mqvpn_interest_t i = {0};
+    i.struct_size = sizeof(i);
+    ASSERT_EQ(mqvpn_client_test_set_next_wake_us(c, 1), 0);
+    ASSERT_EQ(mqvpn_client_get_interest(c, &i), MQVPN_OK);
+    ASSERT_EQ(i.next_timer_ms, 1);
+
+    ASSERT_EQ(mqvpn_client_test_set_next_wake_us(c, 999), 0);
+    ASSERT_EQ(mqvpn_client_get_interest(c, &i), MQVPN_OK);
+    ASSERT_EQ(i.next_timer_ms, 1);
+
+    /* A later wake is still cut to the deadline. */
+    ASSERT_EQ(mqvpn_client_test_set_next_wake_us(c, 30ULL * 1000000), 0);
+    ASSERT_EQ(mqvpn_client_get_interest(c, &i), MQVPN_OK);
+    ASSERT_EQ(i.next_timer_ms > 1 && i.next_timer_ms <= 5000, 1);
+
+    mqvpn_client_destroy(c);
+}
+
+/* ── get_interest: Recovery timer ──
  *
- * The Recovery block in mqvpn_client_get_interest must shorten next_timer_ms
- * to a path's `recreate_after_us` retry deadline. The bug (fixed in 220a2e6)
- * gated on `p->status == MQVPN_PATH_DEGRADED`, which missed CREATE_WAIT slots:
- * a slot that fails activation before it ever validated lands in CREATE_WAIT,
- * which projects to the public PENDING status, so the DEGRADED gate skipped
- * its armed retry timer and the tick fired only on some unrelated (30s+)
- * timer. The fix keys on `p->recreate_after_us > 0`, which is non-zero in
- * exactly CREATE_WAIT and DEGRADED. These are pure-function tests over
- * get_interest so the deadline-wake never needs a netns to verify.
- *
- * A fixed injected clock makes the arithmetic exact:
- * apply_path_activation_failure arms recreate_after_us = now + 5s
- * (PATH_RECREATE_DELAY_US, the first-retry backoff). */
+ * mqvpn_client_get_interest shortens next_timer_ms to a path's
+ * recreate_after_us retry deadline. It keys on recreate_after_us > 0, not
+ * on public DEGRADED: CREATE_WAIT reads as PENDING and has a deadline too.
+ * The fixed clock makes the numbers exact: the first failure arms
+ * now + PATH_RECREATE_DELAY_US (5 s). */
 static uint64_t g_recovery_fake_now_us = 0;
 static uint64_t
 recovery_fake_clock(void *ctx)
@@ -4448,10 +4398,8 @@ TEST(get_interest_recovery_create_wait_past_forces_1ms)
     mqvpn_client_destroy(c);
 }
 
-/* Case 3: a fresh PENDING slot has recreate_after_us == 0, so the Recovery
- * block must contribute nothing — the xquic-requested wake passes through
- * untouched (NOT clamped to 5000, NOT forced to 1). Isolates the block by
- * seeding next_wake_us to a distinctive 8000 ms. */
+/* Case 3: a fresh PENDING slot has no deadline, so the 8000 ms xquic wake
+ * passes through unchanged. */
 TEST(get_interest_recovery_ignores_slot_without_retry_deadline)
 {
     g_recovery_fake_now_us = 1000000000ULL;
@@ -4471,11 +4419,9 @@ TEST(get_interest_recovery_ignores_slot_without_retry_deadline)
     mqvpn_client_destroy(c);
 }
 
-/* Case 4: an overdue retry deadline must stay inert while the client is not
- * ESTABLISHED. We arm CREATE_WAIT, force ESTABLISHED+multipath_ready, then
- * move to RECONNECTING (valid transition) so multipath_ready stays 1 and only
- * the state gate differs. reconnect_scheduled_us is 0, so the RECONNECTING
- * block does not fire either — the wake must pass through, not be forced to 1. */
+/* Case 4: an overdue deadline is ignored when not ESTABLISHED. Going
+ * ESTABLISHED -> RECONNECTING keeps multipath_ready, so only the state
+ * differs; reconnect_scheduled_us is 0, so the reconnect wake stays out. */
 TEST(get_interest_recovery_inert_when_not_established)
 {
     g_recovery_fake_now_us = 1000000000ULL;
@@ -4500,15 +4446,12 @@ TEST(get_interest_recovery_inert_when_not_established)
     mqvpn_client_destroy(c);
 }
 
-/* ── get_interest: Stability timer (mqvpn_client.c §get_interest) ──
+/* ── get_interest: Stability timer ──
  *
- * The parallel of the Recovery-timer block above, but keyed on
- * path_stable_since_us (set on VALIDATING -> ACTIVE) instead of
- * recreate_after_us. Deadline = path_stable_since_us + PATH_STABLE_THRESHOLD_US
- * (30 s). Guard: path_stable_since_us > 0 && xquic_path_live. The block was a
- * documented ~3-4x throughput regression when it EXTENDED `ms` (0 -> 30000);
- * these tests pin the shorten-only / force-1ms / inert-guard behaviour so that
- * regression cannot silently return. Seeded via the fixed injected clock. */
+ * Like the Recovery timer, keyed on path_stable_since_us: deadline =
+ * path_stable_since_us + PATH_STABLE_THRESHOLD_US (30 s), only when
+ * xquic_path_live. It may only shorten the wake (or force 1 ms when due):
+ * extending it delays the tick and stalls BBR pacing. */
 
 /* Deadline in the future: clamp next_timer_ms down to the remaining time,
  * never past it. base-10s anchor -> stable_at = base+20s -> 20000 ms, below
@@ -4558,10 +4501,8 @@ TEST(get_interest_stability_past_forces_1ms)
     mqvpn_client_destroy(c);
 }
 
-/* Guard: the block must stay inert unless BOTH path_stable_since_us > 0 AND
- * xquic_path_live. A future deadline (would clamp to <30000) is seeded, but
- * with each half of the guard missing in turn the 8000 ms xquic wake must pass
- * through untouched. */
+/* Inert unless both path_stable_since_us > 0 and xquic_path_live: with
+ * either missing, the 8000 ms xquic wake passes through. */
 TEST(get_interest_stability_ignores_dead_path)
 {
     g_recovery_fake_now_us = 1000000000ULL;
@@ -4572,11 +4513,9 @@ TEST(get_interest_stability_ignores_dead_path)
     ASSERT_EQ(mqvpn_client_test_force_established(c), 0);
     ASSERT_EQ(mqvpn_client_test_set_next_wake_us(c, 8ULL * 1000000), 0);
 
-    /* Case A: stability anchor set but xquic_path_live == 0 -> inert. The
-     * anchor is deliberately OVERDUE (base-40s -> stable_at = base-10s): if a
-     * regression dropped only the `&& xquic_path_live` half of the guard, the
-     * overdue branch would force ms to 1, diverging from the asserted 8000. A
-     * future-dated anchor here would be vacuous (30000 > 8000 never shortens). */
+    /* Case A: anchor set, path not live. The anchor is overdue so that
+     * ignoring xquic_path_live would force 1 ms; a future one would never
+     * shorten 8000 and prove nothing. */
     ASSERT_EQ(mqvpn_client_test_set_path_stable_us(
                   c, h, g_recovery_fake_now_us - 40ULL * 1000000, 0),
               0);
@@ -4607,11 +4546,8 @@ TEST(get_interest_stability_two_paths_takes_min_deadline)
 
     ASSERT_EQ(mqvpn_client_test_force_established(c), 0);
     ASSERT_EQ(mqvpn_client_test_set_next_wake_us(c, 30ULL * 1000000), 0);
-    /* Put the MINIMUM deadline on the FIRST-processed path (h1 = paths[0]) so a
-     * genuine per-path min-comparison is REQUIRED to land on 5000: h1 stable_at
-     * = base + 5s (sms 5000), h2 stable_at = base + 20s (sms 20000). If the loop
-     * merely overwrote ms with each path's value (no `sms < ms` guard), h2 would
-     * clobber 5000 back up to 20000 and the assertion would fail. */
+    /* The smaller deadline is on the first path (5000 vs 20000), so a loop
+     * that overwrote ms without `sms < ms` would end at 20000. */
     ASSERT_EQ(mqvpn_client_test_set_path_stable_us(
                   c, h1, g_recovery_fake_now_us - 25ULL * 1000000, 1),
               0);
@@ -4627,13 +4563,8 @@ TEST(get_interest_stability_two_paths_takes_min_deadline)
     mqvpn_client_destroy(c);
 }
 
-/* Mixed: one FUTURE-deadline path and one OVERDUE path. The overdue path forces
- * ms to 1, and the future path (sms=20000) must NOT reopen it — the force-1 is a
- * floor, not a shorten candidate. Order-independent (whichever path lands last,
- * an overdue path anywhere yields 1). Distinct failure mode from the single-path
- * overdue case: it exercises the interaction between the shorten branch and the
- * force-1 branch across paths (a mutant that let a later future path re-extend
- * past the forced 1 would return 20000 here but still pass the single-path test). */
+/* One overdue and one future path: the forced 1 ms stays; the future path
+ * (20000) must not raise it. */
 TEST(get_interest_stability_overdue_wins_over_future_path)
 {
     g_recovery_fake_now_us = 1000000000ULL;
@@ -4645,13 +4576,8 @@ TEST(get_interest_stability_overdue_wins_over_future_path)
 
     ASSERT_EQ(mqvpn_client_test_force_established(c), 0);
     ASSERT_EQ(mqvpn_client_test_set_next_wake_us(c, 30ULL * 1000000), 0);
-    /* Overdue on the FIRST-processed path (h1 = paths[0]) so it forces ms=1
-     * BEFORE the future path is seen; the future path (h2, sms 20000) must not
-     * reopen that floor. Exercises the else-branch (force-1) → if-branch
-     * (shorten) sequence across loop iterations, which neither the single-path
-     * nor the both-future tests reach. h1 overdue: stable_at = base - 10s;
-     * h2 future: stable_at = base + 20s. The reversed seed order (future first)
-     * would not have required the overdue path to win. */
+    /* The overdue path comes first, so the future one is seen after ms is
+     * already 1. h1: stable_at = base - 10s; h2: base + 20s. */
     ASSERT_EQ(mqvpn_client_test_set_path_stable_us(
                   c, h1, g_recovery_fake_now_us - 40ULL * 1000000, 1),
               0);
@@ -4668,12 +4594,8 @@ TEST(get_interest_stability_overdue_wins_over_future_path)
     mqvpn_client_destroy(c);
 }
 
-/* Direct guard for the documented regression the Stability block once caused:
- * it EXTENDED ms (0 -> 30000), pinning the libevent tick 30 s out and stalling
- * BBR pacing (~3-4x throughput loss). The block is shorten-ONLY. Here the xquic
- * wake (8000 ms) is already SHORTER than the stability deadline (base+20s ->
- * 20000 ms); the block must leave it untouched, NOT push it out to 20000. A
- * revived `sms < ms ? ...` -> `ms = sms` / extend regression fails here. */
+/* Shorten only: the 8000 ms xquic wake is sooner than the 20000 ms
+ * stability deadline and must stay 8000. */
 TEST(get_interest_stability_future_does_not_extend_smaller_wake)
 {
     g_recovery_fake_now_us = 1000000000ULL;
@@ -4781,16 +4703,9 @@ TEST(reactivate_path_not_established)
     mqvpn_client_destroy(c);
 }
 
-/* PR3 regression: mqvpn_client_reactivate_path's slot-eligibility gate must
- * accept PATH_LC_CREATE_WAIT. Pre-PR3 the only retry-pending state was
- * DEGRADED; PR3 split out CREATE_WAIT for sync-create-failure / post-
- * VALIDATING-removal slots, both of which map to the public PENDING status.
- * The original gate `status != DEGRADED && status != CLOSED` continued
- * rejecting these — so platform-driven reactivation on iface-up was a no-op,
- * forcing recovery into the slow library backoff loop. With backoff retries
- * each burning a unique xqc path_id, XQC_MAX_PATHS_COUNT (=8) was exhausted
- * within seconds and the connection collapsed when the surviving path also
- * faulted. Seen in ci_bench_failover.sh on commit 3956522. */
+/* mqvpn_client_reactivate_path must accept CREATE_WAIT (public PENDING),
+ * or reactivation on iface-up does nothing and recovery falls back to the
+ * slow backoff loop, which uses a new xqc path_id on every retry. */
 
 TEST(reactivate_slot_eligible_create_wait)
 {
@@ -4812,10 +4727,9 @@ TEST(reactivate_slot_eligible_create_wait)
 
 TEST(reactivate_slot_eligible_rejects_validating)
 {
-    /* The complement: a slot that's still in VALIDATING (xquic_path_live==1,
-     * waiting on async PATH_CHALLENGE validation) must NOT be eligible —
-     * reactivating it would burn a fresh xqc path_id while the existing one
-     * is still alive. */
+    /* Not eligible: a slot with a live xquic path (VALIDATING), since a new
+     * xqc path_id would be used while the old one lives. Only the PENDING
+     * case below is driven. */
     mqvpn_client_t *c = make_test_client();
     mqvpn_path_handle_t h = add_fake_path(c, NULL, NULL);
     ASSERT_NE(h, (mqvpn_path_handle_t)-1);
@@ -4827,23 +4741,9 @@ TEST(reactivate_slot_eligible_rejects_validating)
     mqvpn_client_destroy(c);
 }
 
-/* PR3 regression #2 + cleanup: the monitor's try_readd_removed_path (now
- * netmon_try_readd_removed_path, netmon_common.c)
- * called recovery_check_activation() which inspected public status to
- * tell if the synchronous activate half of add_path had succeeded.
- *
- * Pre-PR3 client_activate_path landed at PATH_LC_ACTIVE directly, so the
- * check (`status == MQVPN_PATH_ACTIVE`) hit. PR3 changed activate to
- * land at PATH_LC_VALIDATING (status projection: MQVPN_PATH_PENDING).
- * The platform check then misread sync success as transient failure and
- * recovery_rollback removed the just-allocated xqc path — burning a
- * unique xqc path_id per recovery iteration until XQC_MAX_PATHS_COUNT
- * was exhausted. Seen in ci_bench_failover.sh on commit 3956522.
- *
- * Fix: `mqvpn_client_add_path`'s `outcome` out-parameter reports the
- * synchronous activation outcome explicitly. The platform uses the
- * outcome enum directly instead of reverse-engineering it from status.
- * These tests pin the outcome semantics. */
+/* mqvpn_client_add_path's `outcome` reports the synchronous activation
+ * result. Platforms (netmon_try_readd_removed_path) must use it, not public
+ * status: a successful activation is VALIDATING, which reads as PENDING. */
 
 TEST(add_path_with_outcome_null_outcome_acts_as_alias)
 {
@@ -4858,11 +4758,8 @@ TEST(add_path_with_outcome_null_outcome_acts_as_alias)
 
 TEST(add_path_with_outcome_defers_to_ok_when_multipath_not_ready)
 {
-    /* Test harness client has c->state==IDLE and multipath_ready==0, so
-     * add_path must NOT run sync activation — slot stays in true PENDING
-     * and outcome is reported as OK (deferred). The pre-ABI-3 fd entry
-     * point silently did this; the outcome parameter exposes the same
-     * "deferred" state under MQVPN_ADD_PATH_OK. */
+    /* IDLE with multipath_ready == 0: activation is deferred, the slot
+     * stays PENDING, and outcome is MQVPN_ADD_PATH_OK. */
     mqvpn_client_t *c = make_test_client();
     mqvpn_add_path_outcome_t outcome = MQVPN_ADD_PATH_TRANSIENT_FAIL;
     mqvpn_path_handle_t h =
@@ -5098,27 +4995,15 @@ TEST(destroy_finalises_every_attached_ctx_once)
     ASSERT_EQ(tb->send_after_release, 0u);
 }
 
-/* Drives a real xquic connect attempt: the Initial packet goes through a
- * per-path send callback → ops.send SYNCHRONOUSLY inside
- * mqvpn_client_connect() (xqc_client_connect → xqc_engine_conn_logic).
- * Which callback is the TX-batch decision, not the multipath one:
- * cb_write_mmsg_ex here (udp_gso defaults on, so init_xquic_engine registers
- * write_mmsg_ex), cb_write_socket_ex where that registration is skipped.
- * Never cb_write_socket. Server address 127.0.0.1:1 is never reached; only
- * the transport's view matters. What xquic does NOT do under mqvpn's tick
- * loop: re-offer an Initial that was never accepted. Not because no timer is
- * armed — the idle and keepalive timers are armed at connection create — but
- * because xqc_engine_main_logic only pops connections whose wakeup time is
- * due, and those are 10-15 s out; mqvpn also never calls
- * xqc_conn_continue_send
- * — so tests must not assert a retry on tick; the "packet kept, re-offered
- * later" half of the WOULD_BLOCK contract is xquic's xqc_path_send_packets
- * contract and is covered end to end by the e2e / GSO bench parity.
- * add_path == 0 creates NO slot. The fixture takes the caller's config
- * (server address set here) and frees it. clocked: run on recovery_fake_clock
- * from a non-zero base (0 reads as "never reported" in the per-path
- * send-failure log guard and as "not started" in the handshake stall
- * watchdog) and count tunnel_closed. */
+/* A real xquic connect to 127.0.0.1:1 (never reached): the Initial reaches
+ * ops.send synchronously inside mqvpn_client_connect, through
+ * cb_write_mmsg_ex (udp_gso is on by default) or cb_write_socket_ex.
+ * xquic does not re-offer a refused Initial within a tick (the connection's
+ * next wakeup is 10-15 s out), so tests must not expect a retry; that half
+ * of the WOULD_BLOCK contract is covered by the e2e and GSO bench parity.
+ * add_path == 0 adds no slot. Takes and frees cfg. clocked: use
+ * recovery_fake_clock from a non-zero base (0 means "unset" to the send-fail
+ * log guard and the stall watchdog) and count tunnel_closed. */
 static mqvpn_client_t *
 connecting_client(mqvpn_config_t *cfg, fake_transport_t **out, fake_mode_t mode,
                   int add_path, int clocked)
@@ -5464,13 +5349,8 @@ TEST(would_block_keeps_connection_alive_and_counts_nothing)
     mqvpn_client_destroy(c);
 }
 
-/* A block must be transient, not latching: after WOULD_BLOCK the core must
- * keep offering to the same transport and take its next acceptance normally.
- * The sibling half of the contract — the *same* datagram coming back — is
- * deliberately not asserted here; see the make_connecting_client comment on
- * why no re-offer can happen inside a tick (the connection's wakeup is 10-15s
- * out and mqvpn never calls xqc_conn_continue_send). That half is covered by
- * the netns e2e and the GSO bench parity. */
+/* WOULD_BLOCK does not latch: the core keeps offering to the same transport.
+ * The same datagram coming back is not asserted (see connecting_client). */
 TEST(would_block_does_not_latch_the_transport)
 {
     fake_transport_t *t;
@@ -6187,16 +6067,17 @@ TEST(dgram_queue_drops_leave_no_reorder_gap)
         ASSERT_EQ(mqvpn_client_test_redundant_send(c, pkt, sizeof(pkt), seq_send, &r),
                   MQVPN_OK);
     r.refuse = 1;
-    for (int k = 0; k < 400; k++)
+    /* past the queue's 4 MiB (the clock stands still: no packet gets old) */
+    for (int k = 0; k < 5000; k++)
         ASSERT_EQ(mqvpn_client_test_redundant_send(c, pkt, sizeof(pkt), seq_send, &r),
                   MQVPN_OK);
     int64_t dropped = mqvpn_client_test_dgram_fq_dropped(c);
-    ASSERT_EQ(dropped > 0 && dropped < 400, 1);
+    ASSERT_EQ(dropped > 0 && dropped < 5000, 1);
     r.refuse = 0;
     ASSERT_EQ(mqvpn_client_test_redundant_send(c, pkt, sizeof(pkt), seq_send, &r),
               MQVPN_OK);
     dropped = mqvpn_client_test_dgram_fq_dropped(c);
-    ASSERT_EQ(r.n, 5 + 400 + 1 - (int)dropped);
+    ASSERT_EQ(r.n, 5 + 5000 + 1 - (int)dropped);
     ASSERT_EQ(r.in_order, 1);
     rt_done(c);
 }
@@ -6273,7 +6154,8 @@ TEST(dgram_tx_tunnel_end_in_send_commits_nothing)
     ASSERT_EQ(mqvpn_dgram_tx_send(&tx, pkt, sizeof(pkt), &peek, 0, 0), MQVPN_OK);
     ASSERT_EQ(gen_next_seq(&tx, pkt, &peek), seq + 1);
 
-    tx.dgram_fq = mqvpn_dgram_fq_new(MQVPN_DGRAM_FQ_MAX_BYTES, MQVPN_DGRAM_FQ_QUANTUM);
+    tx.dgram_fq = mqvpn_dgram_fq_new(MQVPN_DGRAM_FQ_MAX_BYTES, MQVPN_DGRAM_FQ_MAX_WAIT_US,
+                                     MQVPN_DGRAM_FQ_QUANTUM);
     ASSERT_NOT_NULL(tx.dgram_fq);
     r.refuse = 1;
     ASSERT_EQ(mqvpn_dgram_tx_send(&tx, pkt, sizeof(pkt), &peek, 0, 0), MQVPN_OK);
@@ -6335,8 +6217,9 @@ TEST(set_server_addr_learns_dialed_address)
 TEST(set_server_addr_reads_only_what_it_is_given)
 {
     /* Exact-size heap buffers, so ASan sees any read past addrlen. A length
-     * too short for an IP sockaddr is refused before anything is read or
-     * changed; exact-size IPv4 and IPv6 sockaddrs are accepted and learned. */
+     * too short for an IP sockaddr, or longer than a sockaddr_in6, is refused
+     * before anything is read or changed; exact-size IPv4 and IPv6 sockaddrs
+     * are accepted and learned. */
     mqvpn_client_t *c = make_test_client();
     ASSERT_EQ(c != NULL, 1);
     const mqvpn_hybrid_config_t *pol = mqvpn_client_test_hybrid_policy(c);
@@ -6367,9 +6250,18 @@ TEST(set_server_addr_reads_only_what_it_is_given)
     ASSERT_EQ(pol->client_server_addr[1].family, 6);
     ASSERT_EQ(pol->client_server_addr[0].family, 0);
 
+    /* Longer than a sockaddr_in6, which xquic would refuse at connect. */
+    struct sockaddr_storage *ss = calloc(1, sizeof(*ss));
+    ASSERT_EQ(ss != NULL, 1);
+    ss->ss_family = AF_INET;
+    ASSERT_EQ(mqvpn_client_set_server_addr(c, (struct sockaddr *)ss, sizeof(*ss)),
+              MQVPN_ERR_INVALID_ARG);
+    ASSERT_EQ(pol->client_server_addr[1].family, 6); /* unchanged */
+
     free(one);
     free(s4);
     free(s6);
+    free(ss);
     mqvpn_client_destroy(c);
 }
 
@@ -6462,15 +6354,26 @@ dd_tun_output(const uint8_t *p, size_t l, void *u)
     memcpy(r->icmp, p, l < sizeof(r->icmp) ? l : sizeof(r->icmp));
 }
 
+/* The dedup clients' clock: fixed, like rt_clock, unless a test moves it. */
+static uint64_t g_dd_now_us;
+
+static uint64_t
+dd_clock(void *ctx)
+{
+    (void)ctx;
+    return g_dd_now_us;
+}
+
 /* A redundant-mode client (every UDP packet) with two paths, MSS 1400 and
  * the datagram queue; dedup is on when the peer echoed it. */
 static mqvpn_client_t *
 dd_client_mss(int dedup_peer, dd_rec_t *rec, size_t dgram_mss)
 {
     g_log_n = 0;
+    g_dd_now_us = 10000000;
     mqvpn_config_t *cfg = mqvpn_config_new();
     mqvpn_config_set_server(cfg, "1.2.3.4", 443);
-    mqvpn_config_set_clock(cfg, rt_clock, NULL);
+    mqvpn_config_set_clock(cfg, dd_clock, NULL);
     ASSERT_EQ(mqvpn_config_set_redundant(cfg, 1, NULL, 0), MQVPN_OK);
     mqvpn_client_callbacks_t cbs = MQVPN_CLIENT_CALLBACKS_INIT;
     cbs.tun_output = dd_tun_output;
@@ -6654,7 +6557,8 @@ TEST(dedup_queue_drop_leaves_no_hole)
     mqvpn_client_t *c = dd_client(1, r);
     uint8_t pkt[1000];
     r->refuse = 1;
-    for (int k = 0; k < 400; k++)
+    /* 1 ms apart: past the queue's 40 ms wait, the flow loses its oldest */
+    for (int k = 0; k < 400; k++, g_dd_now_us += 1000)
         ASSERT_EQ(dd_send_pkt(c, r, pkt, sizeof(pkt), 5000, (uint8_t)k), MQVPN_OK);
     for (int k = 0; k < 3; k++)
         ASSERT_EQ(dd_send_pkt(c, r, pkt, 200, 5001, (uint8_t)k), MQVPN_OK);
@@ -7478,6 +7382,7 @@ main(void)
 
     run_client_set_state_reconnecting_clears_handshake_start();
     run_get_interest_includes_handshake_stall_deadline();
+    run_get_interest_connecting_keeps_sub_ms_wake();
 
     /* get_interest Recovery timer: CREATE_WAIT retry-deadline wake (220a2e6) */
     run_get_interest_recovery_create_wait_future_clamps_wake();

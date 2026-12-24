@@ -5,20 +5,14 @@ on:
     tags: ['v*']
   workflow_dispatch:
 
-# Actions in this workflow — and in android-repro.yml, which it calls — are
-# pinned to commit SHAs with the version in a trailing comment; ci.yml
-# deliberately stays on tags. The line is what the job produces, not who
-# publishes an action: everything here ends up in artifacts we ship to users
-# and vouch for with a provenance attestation, so a moved tag would put
-# unreviewed code inside a signed, attested release. CI output is discarded,
-# so the same risk is not there. Keep new actions in this workflow pinned;
-# dependabot updates the SHAs and keeps the comment in step.
+# Actions here and in android-repro.yml are pinned to commit SHAs (version in
+# a trailing comment; dependabot keeps both in step): their output ships in
+# signed, attested releases, so a moved tag must not change it. ci.yml output
+# is discarded and stays on tags.
 
-# Read-only by default; publish-release, publish-image and publish-play declare the write scopes they need.
-# The build jobs run third-party code (Gradle plugins, native build scripts)
-# while actions/checkout keeps the job credential on disk, so they must not
-# hold a token that could create or edit a release and thereby sidestep the
-# reproducibility gate publish-release depends on.
+# Read-only by default; the publish-* jobs declare the write scopes they need.
+# The build jobs run third-party code with the job token on disk, so they must
+# not be able to edit a release and bypass the reproducibility gate.
 permissions:
   contents: read
 
@@ -36,30 +30,21 @@ jobs:
     strategy:
       matrix:
         include:
-          # amd64 deb is intentionally built on 22.04, not 24.04.
-          # 24.04 links against libevent-2.1-7t64 (the t64
-          # transition rename), so dpkg-shlibdeps pins Depends: to a package
-          # name that does not exist on Ubuntu 22.04 / Debian 12. Building on
-          # 22.04 yields Depends: libevent-2.1-7, which is satisfied natively
-          # on 22.04 / Debian 12 and via Provides: libevent-2.1-7 on 24.04 /
-          # Debian 13. glibc 2.35 baseline is forward-compatible with all of
-          # those. GitHub retires the ubuntu-22.04 runners on 2027-04-17
-          # (actions/runner-images#14254), so the job builds in an
-          # ubuntu:22.04 container on a 24.04 runner. arm64 is built on the
-          # 24.04 runner itself, so its deb depends on libevent-2.1-7t64.
+          # amd64 builds in an ubuntu:22.04 container: there the deb depends on
+          # libevent-2.1-7, which 22.04, Debian 12 and (via Provides) 24.04 and
+          # Debian 13 all satisfy; a 24.04 build would depend on the t64 name
+          # older releases lack. A container because GitHub retires the 22.04
+          # runners (actions/runner-images#14254). arm64 builds on 24.04, so
+          # its deb depends on libevent-2.1-7t64.
           - { os: linux,   arch: amd64, runner: ubuntu-24.04,     container: "ubuntu:22.04" }
           - { os: linux,   arch: arm64, runner: ubuntu-24.04-arm }
-          # macos-15 (arm64) matches ci.yml's darwin job — the only Darwin
-          # config that is continuously tested. Intel (x86_64) is deliberately
-          # not built: no CI coverage, and Apple silicon covers current Macs.
+          # macos-15 arm64, as in ci.yml's darwin job. No Intel build: no CI
+          # covers it.
           - { os: darwin,  arch: arm64, runner: macos-15         }
-          # amd64 pinned to windows-2022 (VS 2022): windows-latest migrated to
-          # VS 2026 in June 2026. windows-11-arm has no VS 2022 label and
-          # follows each new Visual Studio (VS 2027 next,
-          # actions/runner-images#15373), so the CMake steps name no
-          # generator: CMake picks the newest Visual Studio of the image, which
-          # is VS 2022 on windows-2022. Revisit amd64 before windows-2022
-          # retires.
+          # amd64 pinned to windows-2022 (VS 2022; windows-latest moved to VS
+          # 2026). windows-11-arm follows each new Visual Studio, so the CMake
+          # steps name no generator and take the image's newest one. Revisit
+          # before windows-2022 retires.
           - { os: windows, arch: amd64, runner: windows-2022   }
           - { os: windows, arch: arm64, runner: windows-11-arm }
     runs-on: ${{ matrix.runner }}
@@ -88,15 +73,13 @@ jobs:
       - name: Verify tag matches CMake version
         shell: bash
         run: |
-          # Use sed (BRE) instead of `grep -oP` because Git for Windows' grep
-          # rejects -P with the runner's default locale ("supports only unibyte
-          # and UTF-8 locales"). sed avoids the PCRE dependency entirely.
+          # sed, not `grep -oP`: Git for Windows' grep rejects -P in the
+          # runner's default locale.
           CMAKE_VERSION=$(sed -n 's/^project(mqvpn VERSION \([0-9.][0-9.]*\).*/\1/p' CMakeLists.txt)
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             TAG_VERSION="${GITHUB_REF_NAME#v}"
-            # Skip the strict tag/CMake match for SemVer pre-release tags
-            # (e.g. v0.4.0-beta1) — CMake project(VERSION) only accepts
-            # numeric x.y.z, so the suffix is intentionally not in CMake.
+            # A pre-release suffix (v0.4.0-beta1) is not in CMake:
+            # project(VERSION) takes only numeric x.y.z.
             if [[ "$TAG_VERSION" == *-* ]]; then
               echo "Pre-release tag $TAG_VERSION — skipping strict version match"
             elif [ "$TAG_VERSION" != "$CMAKE_VERSION" ]; then
@@ -160,11 +143,8 @@ jobs:
 
       - name: Verify license files in deb
         if: matrix.os == 'linux'
-        # OPTIONAL install rules in CMakeLists.txt silently skip missing
-        # third-party LICENSE files (needed for systemd-test which lacks
-        # submodules). This step is the release-side gate that confirms
-        # release builds — which DO check out submodules — actually bundle
-        # the four required files into the deb.
+        # The third-party LICENSE install rules are OPTIONAL (systemd-test has
+        # no submodules), so check that the release deb has all four.
         run: |
           set -e
           deb=$(ls build/mqvpn_*.deb)
@@ -300,10 +280,8 @@ jobs:
         run: |
           cd third_party/xquic
           mkdir -p build && cd build
-          # -Wno-unknown-warning-option: xquic hardcodes -Werror plus the
-          # gcc-only -Wno-dangling-pointer for every non-MSVC compiler;
-          # AppleClang would otherwise error on the unknown warning flag
-          # (same workaround as ci.yml's darwin job).
+          # -Wno-unknown-warning-option: xquic passes the gcc-only
+          # -Wno-dangling-pointer with -Werror to every non-MSVC compiler.
           cmake -DCMAKE_BUILD_TYPE=Release \
                 $(cat "$GITHUB_WORKSPACE/scripts/xquic-cmake-flags") \
                 -DCMAKE_C_FLAGS="-Wno-unknown-warning-option" ..
@@ -312,11 +290,9 @@ jobs:
       - name: Build mqvpn (macOS)
         if: matrix.os == 'darwin'
         run: |
-          # EVENT_LIB is pinned to Homebrew's static archive so the shipped
-          # binary has no Homebrew runtime dependency (find_library would
-          # otherwise resolve to libevent.dylib under /opt/homebrew, which
-          # end-user machines don't have). xquic + BoringSSL are already
-          # static: CMakeLists.txt prefers libxquic-static.a when present.
+          # Static libevent so the binary needs no Homebrew at run time
+          # (find_library would pick the dylib). xquic and BoringSSL are
+          # already static.
           cmake -B build -DCMAKE_BUILD_TYPE=Release \
                 -DXQUIC_BUILD_DIR="$GITHUB_WORKSPACE/third_party/xquic/build" \
                 -DCMAKE_PREFIX_PATH="$(brew --prefix)" \
@@ -333,8 +309,7 @@ jobs:
         run: |
           otool -L build/mqvpn
           # First otool line is the file name; the rest must be system
-          # libraries. A Homebrew path here means the binary would fail to
-          # load on machines without that formula installed.
+          # libraries, not Homebrew paths.
           if otool -L build/mqvpn | tail -n +2 | grep -vE '^\s*(/usr/lib/|/System/)'; then
             echo "::error::mqvpn links non-system libraries (see lines above)"
             exit 1
@@ -355,11 +330,8 @@ jobs:
 
       - name: Create tarball (macOS)
         if: matrix.os == 'darwin'
-        # lwip.txt: the hybrid TCP lane builds on macOS, so lwIP is compiled
-        # in; BSD-3-Clause requires the license text to accompany binary
-        # distributions — same rationale as the statically linked libevent
-        # below (bundled so the shipped binary has no Homebrew runtime
-        # dependency).
+        # lwip.txt: lwIP is compiled in (hybrid TCP lane) and BSD-3-Clause
+        # requires its license text with binaries, as for libevent below.
         run: |
           STAGING="mqvpn_${VERSION}_darwin_${{ matrix.arch }}"
           mkdir -p "$STAGING/third-party"
@@ -462,20 +434,13 @@ jobs:
           cd third_party/xquic/third_party/boringssl
           mkdir build
           cd build
-          # OPENSSL_NO_ASM=1 on ARM64: BoringSSL ships its AArch64 assembly
-          # as .S files that only clang-cl can assemble; with the Visual
-          # Studio generator + cl.exe the ASM source selection breaks (pulled
-          # in an x86_64-apple obj → LNK1181), so ARM64 runs constant-time C
-          # crypto, roughly 10x slower per byte than the asm path. Accepted:
-          # Windows ARM64 has no known users. Fixing it means building
-          # BoringSSL with Ninja + clang-cl for this arch, not a pin bump.
-          # scripts/ci_check_bssl_optimized.sh would fail on this archive
-          # and is deliberately not wired for Windows.
-          # CMAKE_BUILD_TYPE is ignored by the multi-config generator for
-          # build selection (that is --config below) but BoringSSL's own
-          # CMakeLists still reads it: left empty, its `NOT ... MATCHES "rel"`
-          # guard compiles BORINGSSL_DISPATCH_TEST instrumentation into an
-          # otherwise /O2 build. Same fix as the Linux jobs.
+          # shortcut: OPENSSL_NO_ASM=1 on ARM64, because cl.exe cannot assemble
+          # BoringSSL's AArch64 .S files (LNK1181); C crypto is ~10x slower.
+          # Windows ARM64 has no known users; the fix is Ninja + clang-cl for
+          # this arch. scripts/ci_check_bssl_optimized.sh would fail on it.
+          # CMAKE_BUILD_TYPE: the multi-config generator ignores it, but
+          # BoringSSL reads it and, if empty, adds BORINGSSL_DISPATCH_TEST
+          # instrumentation.
           cmake -A ${{ matrix.arch == 'amd64' && 'x64' || 'ARM64' }} `
             -DBUILD_SHARED_LIBS=0 `
             -DCMAKE_BUILD_TYPE=Release `
@@ -483,10 +448,8 @@ jobs:
           cmake --build . --target ssl --config Release
           cmake --build . --target crypto --config Release
 
-      # amd64 only: arm64 is NO_ASM by decision (see above) and would fail
-      # the assembly check. The runner image ships LLVM and MinGW binutils;
-      # either reads the COFF archive, and we fail loudly if neither is on
-      # PATH rather than skip the gate.
+      # amd64 only: arm64 is NO_ASM (see above). Uses LLVM or MinGW binutils
+      # from the image and fails if neither is on PATH.
       - name: Verify BoringSSL is an optimized build (Windows amd64)
         if: matrix.os == 'windows' && matrix.arch == 'amd64'
         shell: bash
@@ -504,12 +467,8 @@ jobs:
           cd third_party/xquic
           mkdir build
           cd build
-          # CMAKE_C_STANDARD=11: xquic upstream targets gnu11 (CMakeLists adds
-          # -std=gnu11 for GCC/Clang). cl.exe ignores that GCC-style flag, so
-          # we explicitly request /std:c11 to match the intended dialect.
-          # Does not fix the 64-bit enum issue (cl.exe always uses int as
-          # enum underlying type regardless of /std:c11) — that's handled by
-          # the xquic submodule patch (see fix/msvc-enum-truncation).
+          # CMAKE_C_STANDARD=11: cl.exe ignores xquic's -std=gnu11. The 64-bit
+          # enum issue is separate and fixed in the xquic fork.
           cmake -A ${{ matrix.arch == 'amd64' && 'x64' || 'ARM64' }} `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_C_STANDARD=11 `
@@ -519,14 +478,11 @@ jobs:
 
       - name: Build mqvpn (Windows)
         if: matrix.os == 'windows'
-        # -DMQVPN_ENABLE_HYBRID_TCP_LANE=ON is behavior-identical to omitting
-        # it (the option defaults ON) but kept explicit for self-documentation
-        # (spec §6). Covers both amd64 and arm64 via this one step set.
+        # LANE=ON is the default, spelled out. Serves amd64 and arm64.
         run: |
           mkdir build
           cd build
-          # Same C11 reasoning as the xquic build, kept consistent across
-          # the two CMake invocations.
+          # C11 as in the xquic build.
           cmake -A ${{ matrix.arch == 'amd64' && 'x64' || 'ARM64' }} `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_C_STANDARD=11 `
@@ -542,21 +498,14 @@ jobs:
         if: matrix.os == 'windows'
         shell: pwsh
         run: |
-          # ctest is intentionally skipped here: the Windows test targets
-          # (the certificate verifier tests) run in ci.yml's Windows job, and
-          # the release build configures with -DBUILD_TESTING=OFF so a tagged
-          # release compiles product code only. The Linux unit tests include
-          # POSIX headers / Linux-only platform sources and cannot be built
-          # under MSVC.
-          # The smoke step below is the actual Windows build verification.
+          # No ctest: the release builds with BUILD_TESTING=OFF and ci.yml's
+          # Windows job runs the Windows tests. This smoke test is the check.
           $out = & "build/Release/mqvpn.exe" --help 2>&1 | Out-String
           if ($LASTEXITCODE -ne 0) {
             Write-Error "mqvpn.exe --help exited $LASTEXITCODE; output: $out"
             exit 1
           }
-          # Match the literal "Usage:" header that main.c:29 prints. Just
-          # matching "mqvpn" would be too loose (paths, runner output noise
-          # could match accidentally).
+          # The "Usage:" header main.c prints; "mqvpn" alone could match noise.
           if (-not ($out -match '(?m)^Usage:')) {
             Write-Error "mqvpn.exe --help did not print expected 'Usage:' banner; output: $out"
             exit 1
@@ -565,9 +514,8 @@ jobs:
       - name: Stage Windows release artifact
         if: matrix.os == 'windows'
         shell: pwsh
-        # lwip.txt: the hybrid TCP lane builds on Windows, so lwIP is
-        # compiled in; BSD-3-Clause requires the license text to accompany
-        # binary distributions — same rationale as macOS/Linux staging.
+        # lwip.txt: lwIP is compiled in (hybrid TCP lane); BSD-3-Clause needs
+        # its license text with binaries.
         run: |
           $staging = "mqvpn_${env:VERSION}_windows_${env:MATRIX_ARCH}"
           $tpl = "$staging/THIRD_PARTY_LICENSES"
@@ -581,15 +529,9 @@ jobs:
           Copy-Item "packaging/windows/README.txt" "$staging/"
           Copy-Item "packaging/desktop/desktop-windows.conf" "$staging/desktop.conf"
 
-          # Apache 2.0 §4(a) requires the License text to accompany binary
-          # distributions. mqvpn.exe (Apache 2.0) and xquic.dll (Apache 2.0,
-          # statically linking BoringSSL [Apache 2.0/ISC] and libevent
-          # [BSD-3-Clause]) all need their license text bundled. Wintun has
-          # its own license (separate copyright holder, WireGuard LLC).
-          # mqvpn's NOTICE (root-level) carries attribution for xquic and
-          # Wintun. BoringSSL is documented only via the bundled
-          # THIRD_PARTY_LICENSES/boringssl.txt (its per-file copyrights are
-          # numerous and live in source headers, not a project NOTICE).
+          # Apache 2.0 §4(a) and BSD-3-Clause need the license texts with the
+          # binaries: mqvpn, xquic.dll (with static BoringSSL and libevent) and
+          # Wintun (own license). NOTICE attributes xquic and Wintun.
           Copy-Item "LICENSE" "$staging/LICENSE"
           Copy-Item "NOTICE"  "$staging/NOTICE"
           Copy-Item "third_party/xquic/LICENSE" "$tpl/xquic.txt"
@@ -605,10 +547,8 @@ jobs:
           }
           Copy-Item $libevent_lic "$tpl/libevent.txt"
 
-          # Use explicit file list, NOT $staging/* glob. Compress-Archive's glob
-          # behavior varies subtly across PowerShell versions and has historically
-          # produced ZIPs with unexpected directory entries or dropped files near
-          # path-length limits. Explicit list also serves as a manifest.
+          # An explicit list, not a $staging/* glob: Compress-Archive's glob
+          # differs across PowerShell versions. The list doubles as a manifest.
           $files = @(
             "$staging/mqvpn.exe",
             "$staging/mqvpnctl.exe",
@@ -678,12 +618,9 @@ jobs:
   build-android:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
-    # The upload-key secrets live in the protected `release` environment whose
-    # deployment rule admits only v* tags, so GitHub — not a check inside this
-    # file — decides whether a run can read them. That is what actually stops a
-    # modified workflow on an arbitrary branch from signing with the canonical
-    # key. Non-tag runs request no environment, receive no secrets, and fall
-    # back to the ephemeral key below.
+    # The upload-key secrets are in the `release` environment, which admits
+    # only v* tags; GitHub enforces that, not this file. Other runs get no
+    # secrets and use the ephemeral key below.
     environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'release' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -697,20 +634,15 @@ jobs:
 
       - name: Install pinned NDK and CMake
         id: ndk
-        # The runner image's default NDK drifts with image updates; the
-        # reproducibility contract requires the exact NDK the repro gate and
-        # Gradle pin, so install it explicitly. The Gradle step downloads
-        # neither (android.builder.sdkDownload=false). The script retries an
-        # install that is not whole.
+        # The exact NDK Gradle and the repro gate pin; the image default
+        # drifts and Gradle downloads nothing (android.builder.sdkDownload=false).
         run: |
           CMAKE_PIN=$(sed -n 's/^[[:space:]]*version = "\(.*\)"$/\1/p' android/sdk-native/build.gradle.kts)
           test -n "$CMAKE_PIN" || { echo "CMake version pin not found"; exit 1; }
           scripts/ci_install_android_sdk.sh "ndk;$NDK_VERSION" "cmake;$CMAKE_PIN"
           echo "ndk_path=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_OUTPUT"
 
-      # arm64-v8a only: matches sdk-native's abiFilters. APK will not run in
-      # x86_64 emulators — sample is for real-device evaluation. Expanding
-      # ABIs requires updating android/sdk-native/build.gradle.kts in lockstep.
+      # arm64-v8a only, matching sdk-native's abiFilters (change both together).
       - name: NDK cross-compile (arm64-v8a)
         run: |
           scripts/build_android.sh --abi arm64-v8a --ndk "${{ steps.ndk.outputs.ndk_path }}"
@@ -738,51 +670,41 @@ jobs:
           java-version: 21
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
 
-      # The stable upload key signs only official tag builds of the canonical
-      # repo. An APK carrying that signature is update-compatible and trusted
-      # by users, so it must never be producible from an arbitrary ref — a
-      # workflow_dispatch run on any branch would otherwise publish a
-      # canonical-key-signed artifact of unreviewed code. Every other run
-      # (forks, dispatch, branch experiments) uses the throwaway key below.
+      # The stable upload key signs only tag builds of the canonical repo;
+      # every other run (forks, dispatch, branches) uses the throwaway key.
       - name: Detect release keystore secret
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_REPOSITORY" =~ ^(mp0rta|mqvpn)/mqvpn$ ]]; then
             if [ -z "$KEYSTORE_B64" ]; then
-              # Never let an official tag release fall back to a throwaway key:
-              # a wrongly-signed release breaks in-place updates permanently and
-              # fails F-Droid's reproducible-build verification. Missing or
-              # wrong secrets fail this job before anything is signed; to
-              # rehearse the path, tag a pre-release (vX.Y.Z-rcN) and delete it.
+              # A tag release never falls back to a throwaway key: that breaks
+              # updates and F-Droid verification. To rehearse, tag a
+              # pre-release (vX.Y.Z-rcN) and delete it.
               echo "::error::ANDROID_KEYSTORE_B64 secret missing on an official tag build"
               exit 1
             fi
             echo "HAVE_KEYSTORE=true" >> "$GITHUB_ENV"
           else
-            # Assign explicitly rather than leaving it unset: earlier steps run
-            # repo scripts that could have appended HAVE_KEYSTORE=true to
-            # $GITHUB_ENV, and the last assignment wins.
+            # Set explicitly: an earlier repo script could have appended
+            # HAVE_KEYSTORE=true to $GITHUB_ENV.
             echo "HAVE_KEYSTORE=false" >> "$GITHUB_ENV"
             echo "Not an official tag build — signing with an ephemeral key"
           fi
 
       - name: Set up release keystore
-        # Official releases sign with the stable upload key from repo secrets
-        # (required for F-Droid reproducible-build verification, which grafts
-        # this signature onto F-Droid's own build). Forks and secret-less runs
-        # fall back to an ephemeral keystore so the job still succeeds.
+        # Releases sign with the stable upload key (F-Droid grafts this
+        # signature onto its own build); other runs use an ephemeral keystore.
         if: env.HAVE_KEYSTORE == 'true'
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           KEYSTORE="$RUNNER_TEMP/release.jks"
-          # $GITHUB_ENV uses NAME=value lines, so a password containing a
-          # newline would be truncated or rejected further down. Say so here
-          # rather than failing obscurely mid-build after a key rotation.
+          # $GITHUB_ENV is NAME=value lines: reject a newline in the password
+          # here rather than fail obscurely later.
           case "$KEYSTORE_PASSWORD" in
             *[$'\n\r']*) echo "::error::ANDROID_KEYSTORE_PASSWORD must not contain newlines"; exit 1 ;;
           esac
@@ -809,11 +731,8 @@ jobs:
         if: env.HAVE_KEYSTORE != 'true'
         run: |
           KEYSTORE="$RUNNER_TEMP/release.jks"
-          # Single password for both store and key entry. JDK 9+ defaults
-          # keytool to PKCS12, which silently ignores a distinct -keypass
-          # during -genkeypair and encrypts the key with the storePassword
-          # — a separate keyPass would later trip BadPaddingException at
-          # APK-signing time. Using one password matches PKCS12 conventions.
+          # One password for store and key: PKCS12 keytool ignores a separate
+          # -keypass, which would fail signing with BadPaddingException.
           PASS=$(openssl rand -base64 24)
           keytool -genkeypair -v \
             -keystore "$KEYSTORE" \
@@ -822,18 +741,15 @@ jobs:
             -alias mqvpn-release \
             -keyalg RSA -keysize 2048 -validity 10000 \
             -dname "CN=mqvpn sample, O=mqvpn, C=JP" >/dev/null
-          # Mask password in workflow logs; value is written only to the
-          # per-job env file ($GITHUB_ENV) which is scoped to this run.
+          # Mask the password in logs; it goes only to this job's $GITHUB_ENV.
           echo "::add-mask::$PASS"
           echo "MQVPN_KEYSTORE_PATH=$KEYSTORE" >> "$GITHUB_ENV"
           echo "MQVPN_KEYSTORE_PASSWORD=$PASS" >> "$GITHUB_ENV"
           echo "MQVPN_KEY_ALIAS=mqvpn-release" >> "$GITHUB_ENV"
           echo "MQVPN_KEY_PASSWORD=$PASS" >> "$GITHUB_ENV"
 
-      # Stage license texts as assets/ before APK build. Android Gradle Plugin
-      # auto-includes src/main/assets/ in the produced APK. Required by
-      # Apache-2.0 §4(a) since the APK statically links xquic, BoringSSL, and
-      # lwIP (BSD-3-Clause requires the same notice retention).
+      # License texts into assets/ (packed into the APK), required by Apache-2.0
+      # §4(a) and BSD-3-Clause for the statically linked xquic, BoringSSL, lwIP.
       - name: Stage license assets for APK
         run: scripts/stage_apk_license_assets.sh
 
@@ -845,15 +761,12 @@ jobs:
         run: ./gradlew :app:assembleRelease :app:bundleRelease --no-daemon --stacktrace -Pandroid.builder.sdkDownload=false
 
       - name: Clear signing material
-        # Signing is done; drop the keystore and blank the env vars so the
-        # steps that follow — including third-party actions such as
-        # upload-artifact — never have the private key or its password in
-        # reach. Runs even on failure.
+        # Drop the keystore and blank its env vars so later steps (third-party
+        # actions included) cannot reach the key. Runs even on failure.
         if: always()
         run: |
-          # Remove the decode target unconditionally, not just the exported
-          # path: a preflight failure aborts before that variable is set and
-          # would otherwise leave the keystore on disk.
+          # Remove the decode target itself: a preflight failure aborts before
+          # the exported path is set.
           rm -f "$RUNNER_TEMP/release.jks"
           if [ -n "${MQVPN_KEYSTORE_PATH:-}" ]; then rm -f "$MQVPN_KEYSTORE_PATH"; fi
           {
@@ -908,10 +821,8 @@ jobs:
             mqvpn_*_android.apk
             mqvpn_*_android.aab
 
-  # Reproducibility is a release-time contract, not just a PR check: F-Droid
-  # rebuilds the tagged commit and byte-compares it against the APK we sign
-  # here. Publishing a release we cannot reproduce would strand the F-Droid
-  # listing, so gate publication on the same two-tree comparison.
+  # F-Droid rebuilds the tag and byte-compares it with the APK signed here, so
+  # publication waits on the same two-tree comparison.
   android-repro:
     if: startsWith(github.ref, 'refs/tags/v')
     uses: ./.github/workflows/android-repro.yml
@@ -1090,13 +1001,9 @@ jobs:
           merge-multiple: true
 
       - name: Verify the published APK reproduces
-        # F-Droid verifies our releases by grafting our signature onto their
-        # own rebuild and byte-comparing the result; apksigcopier is the tool
-        # they use for it. Running the same check here means a release F-Droid
-        # could not verify never gets published. Anything weaker (comparing
-        # entry checksums, say) would pass on APKs whose compressed bytes,
-        # entry order or alignment differ — exactly what grafting cannot
-        # tolerate.
+        # F-Droid's own check: apksigcopier grafts our signature onto their
+        # rebuild and byte-compares. Comparing entry checksums would miss
+        # compression, order and alignment differences that break the graft.
         run: |
           set -euo pipefail
           signed=$(ls artifacts/mqvpn_*_android.apk)
@@ -1106,12 +1013,9 @@ jobs:
           [ -n "$build_tools" ] \
             || { echo "::error::apksigner not found — no Android build-tools on this runner"; exit 1; }
           export PATH="$build_tools:$PATH"
-          # The signer must be the canonical upload certificate. The keystore
-          # preflight in build-android runs in a different job, and this job
-          # only sees a downloaded artifact, so check the signature actually
-          # on the APK we are about to publish. apksigner prints the digest
-          # lowercase without separators; UPLOAD_CERT_SHA256 is in keytool's
-          # colon-separated form.
+          # Check the signer of the APK being published (the preflight ran in
+          # another job). apksigner prints the digest lowercase without
+          # colons; UPLOAD_CERT_SHA256 is in keytool's colon form.
           expected=$(printf '%s' "$UPLOAD_CERT_SHA256" | tr -d ':' | tr 'A-Z' 'a-z')
           digests=$(apksigner verify --print-certs "$signed" \
                     | sed -n 's/.*certificate SHA-256 digest: //p')
@@ -1132,8 +1036,7 @@ jobs:
       - name: Generate SHA256SUMS
         run: |
           cd artifacts
-          # nullglob so missing pattern → empty rather than the literal pattern
-          # passed to sha256sum (would fail "No such file or directory").
+          # nullglob: an unmatched pattern expands to nothing.
           shopt -s nullglob
           sha256sum mqvpn_*.tar.gz mqvpn_*.deb mqvpn-server_*.deb mqvpn-dev_*.deb \
             mqvpn_*.zip mqvpn_*_android.apk > SHA256SUMS
@@ -1170,9 +1073,8 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             PRERELEASE_FLAG="--prerelease"
           fi
-          # Body intentionally left empty — auto-generated notes are too noisy
-          # (auto-sync upstream PRs, perf bench commits, etc. clutter the changelog).
-          # Edit release notes manually after publish via GitHub UI or:
+          # Body left empty: generated notes are too noisy. Write them by hand
+          # after publishing, in the web UI or with:
           #   gh release edit "$GITHUB_REF_NAME" --notes "..."
           gh release create "$GITHUB_REF_NAME" \
             --title "mqvpn v${VERSION}" \
@@ -1185,15 +1087,10 @@ jobs:
             NOTICE
 
   publish-play:
-    # Sends the bundle build-android signed to the internal testing track on
-    # Google Play. It waits for publish-release, whose reproducibility gate
-    # covers the APK; the bundle comes out of the same Gradle run and is not
-    # compared with anything. Promoting it to production stays a manual step
-    # in the Play Console.
-    # Stable tags only: a -betaN tag sits on the same commit with the same
-    # versionCode, and Play accepts a versionCode once. For the same reason
-    # this job fails when a bundle with that versionCode was uploaded by hand,
-    # and when it is run again after a successful upload.
+    # Uploads the signed bundle to Play's internal track after publish-release
+    # (its gate covers the APK from the same Gradle run). Promotion is manual.
+    # Stable tags only: Play accepts a versionCode once and a -betaN tag shares
+    # it; for the same reason a rerun or a hand upload makes this job fail.
     if: >-
       startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
       && github.repository == 'mqvpn/mqvpn'
@@ -1250,3 +1147,230 @@ jobs:
           tracks: internal
           status: completed
           whatsNewDirectory: whatsnew
+
+  build-ios-libs:
+    # BoringSSL, xquic and libmqvpn for iphoneos/arm64. It runs third-party
+    # build scripts, so it gets no secret; build-ios only links its archives.
+    # Its condition also gates build-ios and publish-testflight.
+    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'mqvpn/mqvpn'
+    runs-on: macos-15
+    timeout-minutes: 40
+    outputs:
+      libs-id: ${{ steps.libs.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+
+      - name: Verify tag matches the iOS version
+        # App Store Connect takes a bare X.Y.Z. A -betaN tag is compared
+        # without its suffix: the stable tag goes on the same commit.
+        run: |
+          IOS_VERSION=$(sed -n 's/^ *MARKETING_VERSION: "\(.*\)"$/\1/p' ios/app/project.yml)
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          if [ "${TAG_VERSION%%-*}" != "$IOS_VERSION" ]; then
+            echo "::error::tag $GITHUB_REF_NAME != MARKETING_VERSION $IOS_VERSION in ios/app/project.yml"
+            exit 1
+          fi
+
+      # The newest Xcode of the image, as in ci.yml's ios job.
+      - name: Select newest Xcode
+        run: |
+          sudo xcode-select -s "$(printf '%s\n' /Applications/Xcode_*.app | sort -V | tail -n1)"
+          xcodebuild -version
+
+      - name: Build BoringSSL, xquic and libmqvpn
+        run: ./ios/build-ios.sh
+
+      - name: Upload the libraries
+        id: libs
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: ios-libs
+          path: ios/build/*.a
+
+  build-ios:
+    # Signs the iOS app. It holds the distribution certificate, so it runs only
+    # this repository at the tag, the runner image and hash-checked downloads
+    # (no Homebrew, cache or submodule). Its secrets are in their own
+    # environment; the App Store Connect key is in a third, so no job both
+    # signs and uploads. Both admit only v* tags.
+    needs: [build-ios-libs]
+    runs-on: macos-15
+    timeout-minutes: 30
+    environment: release-ios
+    outputs:
+      app-id: ${{ steps.app.outputs.artifact-id }}
+    steps:
+      # No submodules: the app's own sources need only include/ and src/.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      # By ID, not by name: another job of the run could upload an ios-libs of
+      # its own with overwrite, which deletes this ID and fails the download.
+      - name: Download the libraries
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          artifact-ids: ${{ needs.build-ios-libs.outputs.libs-id }}
+          path: ios/build
+
+      - name: Select newest Xcode
+        run: |
+          sudo xcode-select -s "$(printf '%s\n' /Applications/Xcode_*.app | sort -V | tail -n1)"
+          xcodebuild -version
+
+      - uses: ./.github/actions/xcodegen
+
+      # Before the certificate is on the runner: from the next step on, only
+      # Xcode and the pinned upload action run.
+      - name: Generate the Xcode project
+        working-directory: ios/app
+        run: |
+          # The example's placeholder team is overridden by signing.xcconfig.
+          cp Config.example.xcconfig Config.xcconfig
+          xcodegen generate
+
+      - name: Install the certificate and the profiles
+        env:
+          IOS_DIST_CERT_P12_B64: ${{ secrets.IOS_DIST_CERT_P12_B64 }}
+          IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+          IOS_APP_PROFILE_B64: ${{ secrets.IOS_APP_PROFILE_B64 }}
+          IOS_TUNNEL_PROFILE_B64: ${{ secrets.IOS_TUNNEL_PROFILE_B64 }}
+        run: |
+          set -euo pipefail
+          for v in IOS_DIST_CERT_P12_B64 IOS_DIST_CERT_PASSWORD IOS_APP_PROFILE_B64 IOS_TUNNEL_PROFILE_B64; do
+            [ -n "${!v}" ] || { echo "::error::$v is not set in the release-ios environment"; exit 1; }
+          done
+
+          # A keychain for this job only; the runner is discarded afterwards.
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password=$(openssl rand -base64 24)
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          printf '%s' "$IOS_DIST_CERT_P12_B64" | base64 --decode > "$RUNNER_TEMP/dist.p12"
+          # -x: the private key cannot be exported again; -T: only codesign
+          # may use it without a prompt, and a CI runner cannot answer one.
+          security import "$RUNNER_TEMP/dist.p12" -P "$IOS_DIST_CERT_PASSWORD" \
+            -x -T /usr/bin/codesign -t cert -f pkcs12 -k "$keychain"
+          rm "$RUNNER_TEMP/dist.p12"
+          security set-key-partition-list -S apple-tool:,apple: \
+            -k "$keychain_password" "$keychain" > /dev/null
+          security list-keychain -d user -s "$keychain"
+
+          # Where Xcode 16 and later keep profiles.
+          profiles="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+          mkdir -p "$profiles"
+          install_profile() {  # $1 = file stem, $2 = the profile in base64; sets uuid
+            printf '%s' "$2" | base64 --decode > "$RUNNER_TEMP/$1.mobileprovision"
+            security cms -D -i "$RUNNER_TEMP/$1.mobileprovision" > "$RUNNER_TEMP/$1.plist"
+            uuid=$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$RUNNER_TEMP/$1.plist")
+            cp "$RUNNER_TEMP/$1.mobileprovision" "$profiles/$uuid.mobileprovision"
+          }
+          install_profile app "$IOS_APP_PROFILE_B64"
+          app_profile=$uuid
+          install_profile tunnel "$IOS_TUNNEL_PROFILE_B64"
+          tunnel_profile=$uuid
+          team=$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$RUNNER_TEMP/app.plist")
+
+          # Overrides for xcodebuild: the generated project signs
+          # automatically, with a development identity. The profile differs
+          # per target, hence the lookup by target name.
+          cat > "$RUNNER_TEMP/signing.xcconfig" <<EOF
+          CODE_SIGN_STYLE = Manual
+          CODE_SIGN_IDENTITY = Apple Distribution
+          DEVELOPMENT_TEAM = $team
+          PROVISIONING_PROFILE_SPECIFIER = \$(PROFILE_\$(TARGET_NAME))
+          PROFILE_Mqvpn = $app_profile
+          PROFILE_PacketTunnel = $tunnel_profile
+          EOF
+
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>export</string>
+            <key>teamID</key><string>$team</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>signingCertificate</key><string>Apple Distribution</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>org.mqvpn.app</key><string>$app_profile</string>
+              <key>org.mqvpn.app.PacketTunnel</key><string>$tunnel_profile</string>
+            </dict>
+            <key>uploadSymbols</key><true/>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict>
+          </plist>
+          EOF
+
+      - name: Archive and export
+        working-directory: ios/app
+        run: |
+          xcodebuild -project Mqvpn.xcodeproj -scheme Mqvpn -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/Mqvpn.xcarchive" \
+            -xcconfig "$RUNNER_TEMP/signing.xcconfig" archive
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Mqvpn.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath "$RUNNER_TEMP/export"
+
+      # Before anything else runs, and also when signing failed.
+      - name: Remove the keychain
+        if: always()
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          if [ -e "$keychain" ]; then security delete-keychain "$keychain"; fi
+
+      - name: Upload the app
+        id: app
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: ios-app
+          path: ${{ runner.temp }}/export/Mqvpn.ipa
+          if-no-files-found: error
+
+  publish-testflight:
+    # Uploads the signed app to App Store Connect (TestFlight) after
+    # publish-release; review submission is manual. App Store Connect accepts
+    # a build number once and a -betaN tag shares it, so a beta only
+    # validates (rehearsing the signing), and a rerun after an upload fails.
+    # Runs only altool; an upload can take well over 10 minutes.
+    needs: [build-ios, publish-release]
+    runs-on: macos-15
+    timeout-minutes: 60
+    environment: release-testflight
+    steps:
+      # By ID, as build-ios takes the libraries.
+      - name: Download the app
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          artifact-ids: ${{ needs.build-ios.outputs.app-id }}
+          path: app
+
+      - name: Select newest Xcode
+        run: |
+          sudo xcode-select -s "$(printf '%s\n' /Applications/Xcode_*.app | sort -V | tail -n1)"
+          xcodebuild -version
+
+      - name: Validate (pre-release tag) or upload (stable tag)
+        env:
+          ASC_API_KEY_P8_B64: ${{ secrets.ASC_API_KEY_P8_B64 }}
+          ASC_KEY_ID: ${{ vars.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ vars.ASC_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          for v in ASC_API_KEY_P8_B64 ASC_KEY_ID ASC_ISSUER_ID; do
+            [ -n "${!v}" ] || { echo "::error::$v is not set in the release-testflight environment"; exit 1; }
+          done
+          # altool looks for the key here, by its ID.
+          mkdir -p ~/.appstoreconnect/private_keys
+          printf '%s' "$ASC_API_KEY_P8_B64" | base64 --decode \
+            > ~/.appstoreconnect/private_keys/"AuthKey_$ASC_KEY_ID.p8"
+          action=--upload-app verdict=UPLOAD
+          case "$GITHUB_REF_NAME" in *-*) action=--validate-app verdict=VERIFY ;; esac
+          xcrun altool "$action" -f app/Mqvpn.ipa -t ios \
+            --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" 2>&1 | tee "$RUNNER_TEMP/altool.log"
+          # altool can print an error and still exit 0 (Xcode 26.3 does for an
+          # archive it cannot read), so its verdict line decides.
+          grep -Eq "$verdict( '.*')? SUCCEEDED" "$RUNNER_TEMP/altool.log" \
+            || { echo "::error::altool did not report $verdict SUCCEEDED"; exit 1; }

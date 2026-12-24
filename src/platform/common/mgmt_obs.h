@@ -5,11 +5,8 @@
  * mgmt_obs.h — what the management endpoint reports about the session and
  * cannot read back from libmqvpn: when it connected, how often it
  * reconnected, the last error, the retry deadline. Fed from the platform's
- * existing callbacks; times are passed in so it can be tested. Durations come
- * from the monotonic clock (mgmt_obs_mono_ms()), so no step of the wall clock
- * changes them. The two instants (connected, next retry) are the wall-clock
- * time recorded at the event: kept as recorded while the wall clock agrees
- * with the monotonic clock to within the tolerance, replaced once when not.
+ * callbacks; times are passed in so it can be tested (clock rules: see
+ * mgmt_obs_times_t).
  */
 #ifndef MQVPN_MGMT_OBS_H
 #define MQVPN_MGMT_OBS_H
@@ -75,14 +72,11 @@ void mgmt_obs_on_path_event(mgmt_obs_t *o, mqvpn_path_handle_t handle,
 void mgmt_obs_on_redundant(mgmt_obs_t *o, int paused, uint64_t wall_ms);
 void mgmt_obs_on_tunnel_info(mgmt_obs_t *o, const mqvpn_tunnel_info_t *info);
 
-/* What a snapshot reports, from one monotonic and one wall reading taken
- * together. The uptimes are monotonic differences and never see a wall-clock
- * change. The two instants (UTC epoch ms, 0 = unset) are the wall time
- * recorded at the event, returned unchanged while it agrees with the
- * monotonic clock to within 2 s (the two samples are taken apart and
- * truncated to ms); when the wall clock was stepped they are replaced once by
- * the value the monotonic clock implies, so they move with the clock and
- * stay stable afterwards. */
+/* What a snapshot reports, from one monotonic and one wall reading. Uptimes
+ * are monotonic differences. The two instants (UTC epoch ms, 0 = unset) are
+ * the wall time recorded at the event, kept while it agrees with the
+ * monotonic clock to within 2 s (sampling noise); after a wall-clock step
+ * they are replaced once by the value the monotonic clock implies. */
 typedef struct {
     uint64_t process_uptime_ms, session_uptime_ms;
     uint64_t connected_at_ms, next_retry_at_ms;

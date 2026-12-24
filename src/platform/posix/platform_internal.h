@@ -51,10 +51,8 @@ typedef struct platform_path {
     struct event *ev;           /* read event; non-NULL implies fd >= 0 */
     mqvpn_path_handle_t handle; /* last successfully registered incarnation */
     void *bind_ctx;             /* current transport ctx; NULL once finalised */
-    /* Consecutive re-add failures. Pure backpressure, NOT a state mirror —
-     * lifecycle state is queried via mqvpn_client_get_paths(). Bounds the
-     * busy-loop on transient xquic errors. Reset on success or Level-2
-     * reconnect. */
+    /* Consecutive re-add failures: bounds retries, not a state mirror (the
+     * library's path list is). Reset on success or reconnect. */
     int recover_failures;
     int route_gate_blocked; /* consecutive route-gate blocks, warn debounce */
     /* What add_path is told about this path, kept so a re-add registers the
@@ -123,10 +121,8 @@ struct platform_ctx {
     int pmtud;               /* 1=PMTUD: path sockets send with DF set */
     int status_interval_sec; /* [STATUS] log period, 0=off */
 #if defined(__linux__)
-    /* [Advanced] UdpGro — effective RX GRO mode. Config-derived state kept
-     * here (pattern: manage_routes above) so the netlink re-add path can
-     * reproduce startup behavior on the fresh fd it creates. Linux-only:
-     * GRO is a Linux sockopt and Darwin would carry a dead field. */
+    /* [Advanced] UdpGro, kept so a re-add reproduces it on the new fd.
+     * Linux-only. */
     int udp_gro;
     int udp_gso;     /* [Advanced] UdpGso policy, reproduced on re-add */
     int tun_offload; /* [Advanced] TunOffload, applied on every TUN create */
@@ -212,17 +208,13 @@ struct platform_ctx {
 #define PLATFORM_FATAL_PATH_RELEASE 2
 #define PLATFORM_FATAL_CLOSED       3
 
-/* platform_{linux,darwin}.c (netmon_common.c, and netlink_mon.c on Linux or
- * route_mon.c on Darwin, call schedule_next_tick; on_socket_read is the read
- * callback platform_path_arm() installs) */
+/* platform_{linux,darwin}.c; on_socket_read is platform_path_arm()'s callback */
 void on_socket_read(evutil_socket_t fd, short what, void *arg);
 void schedule_next_tick(platform_ctx_t *p);
 
-/* netmon_common.c — a slot's bind RX counters (cumulative since ctx
- * creation). Must run BEFORE the ctx is finalised (on_platform_path_released
- * / client_destroy); the accessor is invalid afterwards. Callers add the
- * values to the gro_* totals only once the ctx is definitely gone (released()
- * returned OK, or at teardown). */
+/* netmon_common.c — a slot's bind RX counters. Read BEFORE the ctx is
+ * finalised (path_released / client_destroy); add them to the gro_* totals
+ * only once it is gone. */
 void platform_read_rx_stats(const platform_path_t *s, uint64_t *receives,
                             uint64_t *datagrams, uint64_t *queue_drops);
 
@@ -301,16 +293,10 @@ int iface_has_route_to_server(const char *ifname, const struct sockaddr_storage 
 int route_dst_is_local(const struct sockaddr_storage *dst);
 
 /* darwin/routing.c — (re)installs ifname's RTF_IFSCOPE host route to the
- * server via that interface's own default gateway (follow-up #F1: without
- * it, a recovered path whose interface flap flushed the unscoped server
- * pin gets ENETUNREACH on every scoped send and parks in VALIDATING —
- * rationale block at the definition). Called from setup_routes for every
- * configured path iface and from route_mon.c before a path re-add /
- * reactivate hands the socket back to xquic. Returns 0 on success, -1 if
- * routing is not configured, the interface has no default route, or
- * route(8) failed — callers treat failure as best-effort (log + continue).
- * Darwin-only (Linux never compiles darwin/routing.c; declaration here is
- * inert on Linux). */
+ * server via its own default gateway, so a recovered path does not get
+ * ENETUNREACH (rationale at the definition). Called from setup_routes and
+ * before a re-add or reactivate. 0, or -1 (best effort: callers log and go
+ * on). Darwin-only. */
 int darwin_scoped_server_pin(platform_ctx_t *p, const char *ifname);
 
 /* per-OS socket-to-interface pinning (platform_linux.c / platform_darwin.c) */
@@ -350,13 +336,9 @@ int platform_list_paths(platform_ctx_t *p, char names[][IFNAMSIZ], int max);
 int platform_set_path_weight(platform_ctx_t *p, const char *iface, uint32_t weight);
 int platform_set_path_dscp_mask(platform_ctx_t *p, const char *iface, uint64_t dscp_mask);
 
-/* darwin/killswitch.c — flushes the pf anchor unconditionally, independent
- * of any platform_ctx_t / killswitch_active state. Darwin-only: called from
- * the startup stale-recovery block (client_session_start in platform_darwin.c) to
- * self-heal a pf anchor left live by a prior crash — for why this is a startup step
- * rather than part of setup_killswitch(), see this function's doc comment
- * in darwin/killswitch.c. Declaration is inert on Linux (never called
- * there; linux/killswitch.c does not define it). */
+/* darwin/killswitch.c — flushes the pf anchor whatever the ctx state, at
+ * startup, to clear one a crashed run left (rationale at the definition).
+ * Darwin-only. */
 void kill_switch_flush_stale_anchor(void);
 
 #endif /* MQVPN_PLATFORM_INTERNAL_H */

@@ -17,11 +17,10 @@
 # conditions R1-R4 (see the end of main). The server scheduler stays wlb
 # (the default a shared server runs), so only the client's choice varies.
 # Metric: unique stream loss = (pktSentUnique - pktRecvUnique) / pktSentUnique
-#         Receiver-side drop alone is NOT arm-comparable: loss can migrate
-#         to sender-side TLPKTDROP (pktSndDrop), and a bufferbloated arm can
-#         deliver 100% seconds-late with zero drops (both observed in smoke).
-#         rcvDrop/sndDrop are reported as secondary columns; msRTT indicates
-#         delay health.
+#         Receiver drop alone is not comparable across arms: loss can move to
+#         sender-side TLPKTDROP, and a bufferbloated arm can deliver all of it
+#         seconds late with zero drops. rcvDrop/sndDrop and msRTT are
+#         secondary columns.
 #
 # Usage: sudo SRT_XTRANSMIT=/path/to/srt-xtransmit ./benchmark_srt.sh [mqvpn-binary]
 
@@ -37,13 +36,10 @@ case "$SUITE" in
     *) echo "error: SRT_BENCH_SUITE must be 'default' or 'redundant'" >&2; exit 1 ;;
 esac
 SRT_PORT=4200
-# Unified recommended config, settled by the diagnostic rounds (2026-08-01):
-# mqvpn defaults (scheduler=wlb, reorder shim OFF) + SRT receiver
-# lossmaxttl=32. Measured at practical scale (2x100Mbit):
-#   - P2 120Mbps bonding: 0.000% loss x3 (direct single link: ~30%)
-#   - C3 burst loss: ~1% (the shim's real-loss head-of-line collapse — 87-93%
-#     — only happens with the shim ON; lossmaxttl handles reordering at the
-#     SRT layer, whose latency buffer is the right place for it)
+# Recommended config: mqvpn defaults (scheduler=wlb, reorder shim OFF) plus
+# SRT receiver lossmaxttl=32, which handles reordering in SRT's latency
+# buffer (the shim ON collapses under real burst loss). At 2x100Mbit: P2
+# 0.000% loss (one link alone ~30%), C3 ~1%.
 # Overrides for comparison: SRT_BENCH_SCHED / SRT_BENCH_REORDER /
 # SRT_BENCH_LOSSMAXTTL / SRT_BENCH_CC.
 SCHEDULER="${SRT_BENCH_SCHED:-wlb}"
@@ -131,17 +127,12 @@ run_srt() {
     local snd_uri="srt://${target_ip}:${SRT_PORT}?latency=${latency}&maxbw=0&inputbw=${inputbw}&oheadbw=25"
     # (This run's stale artifacts were already cleared by run_arm.)
 
-    # statsfreq 100ms bounds the tail lost at shutdown to <=100ms of data
-    # (csv_metric prefers cumulative *Total columns where available anyway).
-    # No --enable-metrics: jitter/delay metrics would need sender-side
-    # metadata too and feed no headline number — dropped as YAGNI.
-    # SRT_BENCH_LOSSMAXTTL wires SRTO_LOSSMAXTTL (receiver-side reorder
-    # tolerance: how many later packets to wait before NAKing a gap).
-    # Default 32 — part of the recommended config: absorbs multipath
-    # reordering at the SRT layer and cuts spurious retransmissions
-    # (measured 1500 -> 183-731 at P2). Applied to ALL arms for fairness
-    # (single-path arms see no reordering, so it is a no-op there).
-    # Set to 0 for libsrt default behaviour.
+    # statsfreq 100ms bounds the tail lost at shutdown to <=100ms of data.
+    # No --enable-metrics: no headline number uses it.
+    # SRT_BENCH_LOSSMAXTTL sets SRTO_LOSSMAXTTL (how many later packets to
+    # wait before NAKing a gap); 32 cuts spurious retransmissions from
+    # multipath reordering. Applied to all arms (a no-op on one path); 0 is
+    # the libsrt default.
     local lmttl="${SRT_BENCH_LOSSMAXTTL:-32}"
     local rcv_uri="srt://:${SRT_PORT}?latency=${latency}"
     [ "$lmttl" != "0" ] && rcv_uri="${rcv_uri}&lossmaxttl=${lmttl}"
@@ -226,8 +217,7 @@ run_srt() {
 
     if [ ! -s "${raw}/${run_id}.snd.csv" ] || [ ! -s "${raw}/${run_id}.rcv.csv" ]; then
         echo "    ERROR: missing/empty stats CSV for ${run_id} (logs in ${WORK_DIR})"
-        # Don't leave partial CSVs where Step 7.4's `git add` would sweep
-        # them into the tracked archive.
+        # Don't leave partial CSVs to be committed to the tracked archive.
         rm -f "${raw}/${run_id}.rcv.csv" "${raw}/${run_id}.snd.csv"
         return 1
     fi
@@ -297,9 +287,8 @@ run_arm() {
     local run_id="${key}"
     RUNS+=("$key")
 
-    # Clear this run's artifacts up front: even a setup failure below must
-    # not leave a stale CSV (from an earlier invocation) under this run ID,
-    # where Step 7.4's `git add` would archive it as current data.
+    # Clear this run's artifacts first, so even a setup failure leaves no
+    # stale CSV under this run ID to be archived as current data.
     rm -f "${OUT_DIR}/raw/${run_id}.rcv.csv" "${OUT_DIR}/raw/${run_id}.snd.csv"
 
     echo "    [${arm}] latency=${latency}ms rate=${rate_mbps}Mbps rep=${rep} ..."
@@ -326,10 +315,7 @@ run_arm() {
 
     local raw="${OUT_DIR}/raw"
     local sent recvu rcvdrop snddrop retrans rtt rate belated
-    # Headline: unique stream loss = unique packets sent but never delivered
-    # to the receiving app. Robust across arms — receiver drop alone misses
-    # sender-side TLPKTDROP, and a bufferbloated arm can deliver everything
-    # seconds late with zero "drops" (both observed in smoke).
+    # Headline: unique stream loss (see the header for why not receiver drop).
     sent=$(csv_metric "${raw}/${run_id}.snd.csv" pktSentUnique)
     recvu=$(csv_metric "${raw}/${run_id}.rcv.csv" pktRecvUnique)
     rcvdrop=$(csv_metric "${raw}/${run_id}.rcv.csv" pktRcvDrop)
@@ -361,16 +347,14 @@ run_arm() {
 
 declare -A COND_LOSS_NOTE
 
-# Sanity-measure actual loss on shaped path A for stochastic netem (gemodel):
-# spec requires recording measured loss, not just the configured string.
-# The qdisc is applied in BOTH directions, so ping (round trip) sees
-# roughly 1-(1-p)^2 — note that when interpreting the number.
+# Measure the actual loss on shaped path A for stochastic netem (gemodel),
+# recorded next to the configured string. The qdisc is on both directions,
+# so ping sees roughly 1-(1-p)^2.
 measure_path_loss() {
     local cond="$1"
     local out
-    # ping exits nonzero when packets were lost — which is EXPECTED here —
-    # and the awk must read to EOF (no early exit: SIGPIPE would 141 the
-    # writer under pipefail). Hence the END-print form and the || true.
+    # ping exits nonzero on loss (expected here), and awk reads to EOF so
+    # pipefail sees no SIGPIPE: hence END and || true.
     out=$(ip netns exec "$NS_CLIENT" ping -q -i 0.01 -c 500 -W 2 \
               "$PATH_A_SERVER_IP" 2>&1 \
           | awk '/packet loss/ { l = $0 } END { print l }') || true
@@ -379,11 +363,9 @@ measure_path_loss() {
 }
 
 # run_condition <cond> <label> <rate_a> <netem_a> <rate_b> <netem_b> <latency> <sendrate-mbps> <repeats> [arms...]
-# Stochastic conditions (gemodel loss, jitter) pass repeats=3 so the summary
-# shows dispersion, not a single draw; deterministic bandwidth conditions
-# pass 1 — their effect is not sampling noise. Arms run sequentially in
-# fixed order: netem state is reset by apply_tc_full per condition, and
-# randomizing order would buy nothing here.
+# Stochastic conditions (gemodel loss, jitter) pass repeats=3 to show
+# dispersion; deterministic bandwidth conditions pass 1. Arms run in fixed
+# order (apply_tc_full resets netem per condition).
 run_condition() {
     local cond="$1" label="$2" rate_a="$3" netem_a="$4" rate_b="$5" netem_b="$6"
     local latency="$7" sendrate="$8" repeats="$9"; shift 9
@@ -447,8 +429,7 @@ echo "================================================================"
 setup_netns
 generate_cert
 
-# GEMODEL (C3 burst loss) is defined in benchmark_srt_common.sh — shared
-# with tier 2 so the two tiers can never drift apart on C3 shaping.
+# GEMODEL (C3 burst loss) is in benchmark_srt_common.sh, shared with tier 2.
 
 # Practical suite: 2 x 100 Mbit links (real-world shape). Send rates follow
 # the rule "max single link < send rate <= 0.70-0.75 x total capacity":
@@ -459,10 +440,10 @@ generate_cert
 # without it netem's default 1000-pkt queue distorts every arm (measured).
 #   100mbit/1316B ≈ 9500 pps → 100ms ≈ 950 pkts.
 # C3/C4 use a higher base delay (RTT ≈ 100ms vs budget 120ms) so SRT gets
-# roughly one retransmission chance — severity is tuned at smoke.
+# roughly one retransmission chance.
 
 if [ "$SUITE" = "default" ]; then
-# NOTE: P1/P2 の direct-B は direct-A と同一条件 — 行が一致するのは正常。
+# P1/P2 shape both links alike, so direct-B rows matching direct-A is expected.
 run_condition P1 "practical quality (fits one link)" \
     "100mbit" "delay 20ms limit 1150" "100mbit" "delay 20ms limit 1150" 120 25 1
 run_condition P2 "bonding (exceeds any single link)" \
@@ -475,11 +456,9 @@ run_condition C4 "heavy jitter on path A" \
 # with different capacity, RTT, jitter and residual loss. 42 Mbps exceeds
 # the best single link (40M); retrans ceiling 52.5 = 0.75 x 70M total.
 # latency 250ms is a realistic-tight field budget (~1.5 retransmission
-# rounds at RTT ~160ms). Note for video interpretation: the residual ~1%
-# unique loss this leaves is invisible at packet level but damages nearly
-# every frame at 42 Mbps (~175 packets/frame) — clean pictures at this
-# rate want a larger latency and lossmaxttl (see report §5 guidance).
-# netem limits model deep-ish LTE buffers (~150ms of queue).
+# rounds at RTT ~160ms). The residual ~1% unique loss damages nearly every
+# frame at 42 Mbps (~175 packets/frame); clean video at this rate needs a
+# larger latency and lossmaxttl. netem limits model ~150ms LTE buffers.
 run_condition C5 "dual-cellular bonding (asym jitter)" \
     "40mbit" "delay 40ms 20ms limit 750 loss 0.2%" \
     "30mbit" "delay 60ms 30ms limit 600 loss 0.4%" 250 42 3
@@ -487,11 +466,10 @@ fi
 
 if [ "$SUITE" = "redundant" ]; then
 # Redundant mode: every datagram on both paths, so the send rate must fit
-# the slower path (30M in the C5 shape); 10 Mbps is a typical phone uplink
-# stream. The question is what Redundant = true buys over
-# the plain default (wlb, off). Low-latency budgets
-# (120ms) leave SRT little or no time to retransmit, so the second copy is
-# the only recovery.
+# the slower path (30M in the C5 shape); 10 Mbps is a typical phone uplink.
+# Compares Redundant = true with the default (wlb, off). A 120ms budget
+# leaves SRT little time to retransmit, so the second copy is the only
+# recovery.
 read -ra RED_ARMS <<< "${SRT_BENCH_ARMS:-mq-wlb-off mq-wlb-redundant}"
 RED_RATE="${SRT_BENCH_RED_RATE:-10}"
 C5_A="delay 40ms 20ms limit 750 loss 0.2%"

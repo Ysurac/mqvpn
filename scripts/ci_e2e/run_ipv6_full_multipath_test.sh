@@ -18,7 +18,7 @@
 #   IPv4: 10.0.0.0/24     (server .1, client .2)
 #   IPv6: fd00:b6::/112   (server ::1, client ::2)
 #
-# Usage: sudo ./scripts/run_ipv6_full_multipath_test.sh [path-to-mqvpn-binary] [--log-level LEVEL]
+# Usage: sudo ./scripts/ci_e2e/run_ipv6_full_multipath_test.sh [path-to-mqvpn-binary] [--log-level LEVEL]
 
 set -e
 

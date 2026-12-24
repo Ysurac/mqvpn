@@ -23,11 +23,9 @@ _dump_sanitizer_log() {
     echo "--- end ${desc} log ---" >&2
 }
 
-# Residence-warning postcondition: a path stuck in PENDING (or a retry
-# overdue) at the end of ANY e2e test is a recovery bug the test body
-# didn't assert on. The library already warns — make CI listen.
-# Opt out per-test with MQVPN_E2E_ALLOW_RESIDENCE_WARN=1 (e.g. for a
-# future test that deliberately parks a path).
+# A path stuck in PENDING (or a retry overdue) at the end of any e2e test is
+# a recovery bug the test did not assert on; fail on the library warning.
+# Opt out per test with MQVPN_E2E_ALLOW_RESIDENCE_WARN=1.
 _check_residence_warnings() {
     local desc="$1" log_file="$2"
 
@@ -44,7 +42,7 @@ _check_residence_warnings() {
 
 # A client that reached CLOSED on its own (no reconnect) exits 1 with
 # "exiting: connection closed" by design, and ASan/UBSan exit 1 too, so the
-# status alone tells them apart from nothing: reap it and check for both.
+# status alone cannot tell them apart: reap it and check for both.
 # Callers clear their PID afterwards so stop_and_check_sanitizer in cleanup
 # does not wait it again (bash would hand back the same status 1).
 _SANITIZER_RE='ERROR: (Address|Leak|Memory|Thread)Sanitizer|runtime error:|SUMMARY: (Address|Leak|Memory|Thread|Undefined)'

@@ -84,8 +84,7 @@ mqvpn_log(mqvpn_log_level_t level, const char *fmt, ...)
 
     mqvpn_log_fn sink = g_log_sink;
     if (sink) {
-        /* Bounded buffer on the sink path only; the stderr path below keeps
-         * streaming through vfprintf as it always has. */
+        /* Bounded buffer on the sink path only; stderr streams via vfprintf. */
         char buf[1024];
         va_list ap;
         va_start(ap, fmt);

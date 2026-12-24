@@ -24,11 +24,8 @@
  *   max(1, 3 * 0.1) = max(1, 0.3) = 1 repair / 3 source ≈ 33% overhead.
  * Lowering CODE_RATE further has no effect until BLOCK_SIZE grows past 1/CODE_RATE.
  *
- * To experiment: change values, rebuild, re-run perf-weekly bench.
- *
- * TODO: Task 14 (FEC-downgrade warning at ESTABLISHED) was deferred — xquic
- * has no public API to query negotiated FEC status post-handshake. Revisit
- * when xquic exposes one (or via xqc_conn_get_lastest_settings()-style API).
+ * TODO: warn at ESTABLISHED when FEC was not negotiated, once xquic has a
+ * public API to query it after the handshake.
  * =========================================================================== */
 #if defined(XQC_ENABLE_FEC) && defined(XQC_ENABLE_XOR)
 #  define MQVPN_FEC_SCHEME     XQC_XOR_CODE
@@ -36,8 +33,7 @@
 #  define MQVPN_FEC_BLOCK_SIZE 3    /* max source symbols per FEC block */
 #endif
 
-/* Apply scheduler-specific xquic conn settings (callback + FEC params).
- * Used by both client (mqvpn_client.c) and server (mqvpn_server.c). */
+/* Apply scheduler-specific xquic conn settings (callback + FEC params). */
 MQVPN_INTERNAL void mqvpn_apply_scheduler(xqc_conn_settings_t *cs,
                                           mqvpn_scheduler_t sched);
 
@@ -60,13 +56,9 @@ mqvpn_sched_effective(mqvpn_scheduler_t s)
 #endif
 }
 
-/* Map scheduler choice → DATAGRAM send-time QoS level.
- *
- * xquic only enables FEC encoding for DATAGRAMs when qos > XQC_DATA_QOS_HIGH
- * (xqc_write_datagram_frame_to_packet() in
- * third_party/xquic/src/transport/xqc_packet_out.c). On FEC-enabled
- * builds with MQVPN_SCHED_BACKUP_FEC selected, return NORMAL so repair packets
- * actually get generated. All other cases keep HIGH (current default).
+/* DATAGRAM QoS level for a scheduler. xquic FEC-encodes DATAGRAMs only when
+ * qos > XQC_DATA_QOS_HIGH (xqc_write_datagram_frame_to_packet()), so
+ * backup_fec gets NORMAL on FEC builds; everything else gets HIGH.
  */
 static inline xqc_data_qos_level_t
 mqvpn_dgram_qos_level(mqvpn_scheduler_t s)

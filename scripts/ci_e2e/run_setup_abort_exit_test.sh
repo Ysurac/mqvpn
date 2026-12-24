@@ -4,25 +4,21 @@
 # run_setup_abort_exit_test.sh — a client whose tunnel setup aborts must exit
 #
 # cb_tunnel_config_ready()'s fail: path runs when the platform cannot build
-# the tunnel the server just handed it — TUN creation, addressing, routes or
-# the kill switch. It used to disconnect and stay in the event loop: no
-# tunnel, no retry (mqvpn_client_disconnect() is a user disconnect, so
-# cb_h3_conn_close's Reconnect branch is skipped) and no exit, so
-# Restart=on-failure never fired. It now exits non-zero and lets the
-# supervisor decide.
+# the tunnel the server handed it (TUN, addressing, routes, kill switch). It
+# exits non-zero so the supervisor (Restart=on-failure) decides. Only
+# disconnecting would leave a process with no tunnel and no retry:
+# mqvpn_client_disconnect() is a user disconnect, so cb_h3_conn_close skips
+# its Reconnect branch.
 #
-# The trigger here is TUN creation: --tun-name names a device that already
-# exists in the client namespace, so TUNSETIFF fails with EINVAL. It fires
-# after the handshake, inside the callback, on every kernel and libc — no
-# missing binary, no timing. Test 1 is the control: an ordinary client on the
-# same rig comes up and stays up.
+# Trigger: --tun-name names a device that already exists in the client
+# namespace, so TUNSETIFF fails with EINVAL after the handshake, on every
+# kernel, with no timing involved. Test 1 is the control: an ordinary client
+# on the same rig comes up and stays up.
 #
-# Runs in both e2e jobs, including the sanitizer one: the abort path reaches
-# exit() for the first time, so that is where a leak on it would show. The
-# aborting client is the one process in the suite whose exit status is the
-# assertion, so it is kept away from stop_and_check_sanitizer (which reads any
-# non-zero status as a sanitizer failure) and Test 2 checks the status and the
-# sanitizer reports itself.
+# Also runs in the sanitizer job, where a leak on the exit path would show.
+# The aborting client's exit status is the assertion, so it is kept away
+# from stop_and_check_sanitizer (which reads any non-zero status as a
+# sanitizer failure); Test 2 checks the status and the reports itself.
 #
 # Topology (same as run_test.sh):
 #   vpn-client                vpn-server
@@ -222,11 +218,8 @@ if ! grep -q "exiting: tunnel setup failed" "${WORK_DIR}/abort.log"; then
     tail -20 "${WORK_DIR}/abort.log"
     exit 1
 fi
-# ASan and UBSan also exit 1, and "exiting: tunnel setup failed" is printed
-# before the process leaves main, so a sanitizer report lands *after* it in the
-# same log: neither the status nor that line rules one out. Look for the
-# reports themselves. This is the only e2e client whose status is asserted
-# rather than handed to stop_and_check_sanitizer, so nothing else covers it.
+# ASan and UBSan also exit 1, and a report would land after the "exiting:
+# tunnel setup failed" line, so neither rules one out: grep for the reports.
 SAN_RE='ERROR: (Address|Leak|Memory|Thread)Sanitizer|runtime error:|SUMMARY: (Address|Leak|Memory|Thread|Undefined)'
 if grep -qE "$SAN_RE" "${WORK_DIR}/abort.log"; then
     echo "=== Test 2: FAIL — sanitizer diagnostic on the abort path ==="

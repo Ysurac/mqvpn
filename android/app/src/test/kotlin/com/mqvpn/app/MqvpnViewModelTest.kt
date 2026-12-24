@@ -86,9 +86,8 @@ class MqvpnViewModelTest {
 
     @Test
     fun `onCleared must not sever the singleton manager`() {
-        // regression guard: onCleared() used to sever the manager's service
-        // binding, which froze the dashboard and broke disconnect once the
-        // activity died while the VPN kept running
+        // the activity can die while the VPN runs: onCleared() must leave the
+        // session alone
         val onCleared = androidx.lifecycle.ViewModel::class.java.getDeclaredMethod("onCleared")
         onCleared.isAccessible = true
         onCleared.invoke(viewModel)

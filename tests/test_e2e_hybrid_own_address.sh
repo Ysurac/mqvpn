@@ -18,12 +18,10 @@
 # the same python3 http.server listener ([::], dual stack).
 #
 #   Phase 1, no EgressAllow: the server's addresses are refused (the client
-#     sees the lane's reset), the neighbours answer. The address the client
-#     dialed (198.18.9.1, also outside the default-deny ranges), routed into
-#     the tunnel as a mobile client does, answers with the client's tunnel
-#     address as the peer: the client keeps it on the raw lane. An address added to the server at
-#     runtime is refused; the same address moved to the neighbour then
-#     answers, with the same server process.
+#     sees the lane's reset), the neighbours answer. The dialed server
+#     address (198.18.9.1), routed into the tunnel as a mobile client does,
+#     answers via the raw lane. An address added to the server at runtime is
+#     refused; moved to the neighbour, it answers, with no server restart.
 #   Phase 2, EgressAllow for the server's ranges: they all answer.
 #
 # Requires: root, netns support, curl, python3.
@@ -198,13 +196,11 @@ expect 198.18.1.1 refused
 expect 198.19.0.7 refused
 expect 2001:db8:18::1 refused
 
-# The server address the client dialed. A mobile client routes it into the
-# tunnel (Android adds 0.0.0.0/0 with no exclusion); the Linux client pins
-# it outside, so route it into the TUN here to stand in for one (the QUIC
-# sockets are bound to the veth and keep their path). The client keeps TCP
-# to it off the lane, so it answers although the server refuses its own
-# addresses on the lane, and the listener sees the client's tunnel address
-# as the peer: the request came through the tunnel on the raw lane.
+# The dialed server address. Android routes it into the tunnel (0.0.0.0/0,
+# no exclusion); the Linux client pins it outside, so route it into the TUN
+# here (the QUIC sockets stay bound to the veth). The client keeps TCP to it
+# on the raw lane, so it answers and the listener sees the client's tunnel
+# address as the peer.
 TUN_DEV="$(ip netns exec "$NS_CLIENT" ip -o link show type tun | awk -F': ' 'NR == 1 {print $2}')"
 TUN_IP="$(ip netns exec "$NS_CLIENT" ip -o -4 addr show dev "$TUN_DEV" |
     awk 'NR == 1 {split($4, a, "/"); print a[1]}')"

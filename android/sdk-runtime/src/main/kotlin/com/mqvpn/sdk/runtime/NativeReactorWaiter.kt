@@ -8,14 +8,12 @@ import com.mqvpn.sdk.native_.NativeBridge
 /**
  * [Waiter] over the native reactor (mqvpn_jni reactor* entry points).
  *
- * The reactor is owned by the executor, not by a client: it is created here,
- * before the poller thread starts, and freed by that thread in [close] after
- * its loop exited — so the client's lifetime (a session) and the reactor's
- * (the service) are independent, and [wake] never touches a client pointer.
+ * The reactor lives as long as the executor, not a session: created here
+ * before the poller thread starts, freed by that thread in [close]. [wake]
+ * never touches a client pointer.
  *
- * [wake] and [close] share one lock and [close] zeroes the handle: an
- * `enqueue` on another thread that passed the poller's accepting check just
- * before shutdown finds a closed waiter (no-op), never a freed reactor.
+ * [wake] and [close] share one lock and [close] zeroes the handle, so a wake
+ * racing shutdown hits a closed waiter (no-op), never a freed reactor.
  */
 class NativeReactorWaiter : Waiter {
     private val lock = Any()

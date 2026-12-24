@@ -12,16 +12,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
  * The session's observable state, process-wide. The live service instance is
- * the only writer (from its engine thread, through [publish]); [MqvpnManager]
- * only reads. The service and the UI share the process, so a recreated UI
- * or ViewModel sees the live state at once, with no binding to keep alive
- * or replay.
+ * the only writer (engine thread, through [publish]); [MqvpnManager] only
+ * reads. A recreated UI sees the live state at once, with no binding.
  *
- * Ownership spans onCreate → onDestroy, not the engine thread's life: the
- * stop join is bounded (2 s), so a destroyed service's engine can still run
- * — and finish a queued start or its teardown — after a replacement
- * instance took over. Once retired, nothing it does reaches the store or
- * the app callbacks.
+ * Ownership spans onCreate → onDestroy, not the engine thread's life: after a
+ * timed-out stop join the old engine may still run next to a replacement, but
+ * once retired nothing it does reaches the store or the app callbacks.
  */
 internal object SessionStore {
     val state = MutableStateFlow<MqvpnState>(MqvpnState.Disconnected)

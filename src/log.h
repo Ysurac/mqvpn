@@ -11,20 +11,14 @@
 
 void mqvpn_log_set_level(mqvpn_log_level_t level);
 
-/* Process-wide sink for every global log line: the bundled binds, the Android
- * reactor, addr_pool, the hybrid lwIP glue, auth's genkey errors and the CLI
- * platform code (config, the per-OS layers). Lines about one client
- * (the path state machine's included) or one server go through that object's
- * log callback instead. NULL restores the stderr writer, which is the
- * default. The sink receives the formatted message with no timestamp or
- * level prefix and no trailing newline (at most 1023 bytes; longer lines are
- * truncated), on the thread that logged, after the level filter; it must be
- * safe from any thread and must not log through mqvpn_log() itself. Set it
- * once, before any client exists. Hidden in libmqvpn.so like mqvpn_log
- * itself. Its users are the processes whose stderr goes nowhere or is not
- * wanted: the static-archive consumers (Android JNI -> logcat, iOS
- * extension -> os_log) and, on Linux, macOS and Windows, the CLI's log file
- * (--log-file, and a Windows service by default; log_file.c). */
+/* Process-wide sink for global log lines (binds, platform layers, CLI code);
+ * lines about one client or server go through that object's log callback
+ * instead. NULL restores the default stderr writer. The sink gets the
+ * formatted message without timestamp, level prefix or newline (at most 1023
+ * bytes, longer lines truncated), on the logging thread, after the level
+ * filter. It must be thread-safe and must not call mqvpn_log(). Set it once,
+ * before any client exists. Hidden in libmqvpn.so. Used where stderr goes
+ * nowhere: Android logcat, iOS os_log, and the CLI's log file (log_file.c). */
 void mqvpn_log_set_sink(mqvpn_log_fn fn, void *user_ctx);
 /* Sets the sink like mqvpn_log_set_sink() and returns the previous callback
  * and context in *old_fn and *old_ctx (either may be NULL), so a caller can

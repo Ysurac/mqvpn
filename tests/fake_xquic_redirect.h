@@ -2,14 +2,17 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 /* tests/fake_xquic_redirect.h — renames the stateful xquic calls of
- * src/mqvpn_client.c to the scripted fake in tests/fake_xquic.c.
+ * src/mqvpn_client.c and src/dgram_tx.c to the scripted fake in
+ * tests/fake_xquic.c.
  *
  * Include it before any xquic header: the renamed names then also rename
  * xquic's own declarations, so each fake_xqc_* definition is type-checked
  * against the real signature and an xquic signature change is a compile
- * error. Used by tests/mbt_client_tu.c and tests/fake_xquic.c only.
+ * error. Used by tests/mbt_client_tu.c, tests/mbt_dgram_tx_tu.c and
+ * tests/fake_xquic.c only.
  *
- * Classification of every xqc_*( token in src/mqvpn_client.c:
+ * Classification of every xqc_*( token in src/mqvpn_client.c and
+ * src/dgram_tx.c:
  *
  *   faked (state, or an engine/conn/h3/request object the fake owns):
  *     xqc_engine_create  xqc_engine_destroy  xqc_engine_main_logic
@@ -17,6 +20,9 @@
  *     xqc_h3_engine_set_local_settings  xqc_h3_connect  xqc_h3_conn_close
  *     xqc_h3_conn_get_errno  xqc_h3_conn_get_xqc_conn  xqc_conn_close
  *     xqc_conn_create_path  xqc_conn_close_path  xqc_conn_get_stats
+ *     xqc_conn_mark_path_standby  xqc_conn_set_path_weight
+ *     xqc_conn_set_path_dscp_mask  xqc_h3_conn_get_ssl
+ *     xqc_conn_set_dscp
  *     xqc_conn_set_dgram_flow_hash  xqc_h3_ext_datagram_get_mss
  *     xqc_h3_ext_datagram_set_user_data  xqc_h3_ext_datagram_send
  *     xqc_h3_ext_datagram_send_on_path  xqc_h3_request_create
@@ -25,12 +31,13 @@
  *     xqc_h3_request_recv_body  xqc_h3_stream_id
  *   real libxquic (pure functions of their arguments):
  *     xqc_engine_get_default_config  xqc_h3_ext_capsule_decode
+ *     xqc_h3_ext_capsule_encode
  *     xqc_h3_ext_connectip_parse_address_assign
  *     xqc_h3_ext_connectip_validate_route_advertisement
  *     xqc_h3_ext_masque_udp_mss  xqc_h3_ext_masque_unframe_udp
  *     xqc_h3_ext_masque_frame_udp (reached through the inline in
  *     src/dgram_frame.h)
- *   not xquic (mqvpn_client.c's own code under test):
+ *   not xquic (mqvpn's own inline in src/mqvpn_path_stats.h):
  *     xqc_find_path_metrics
  *   not a call (named in a comment only):
  *     xqc_conn_should_close
@@ -52,6 +59,11 @@
 #define xqc_conn_create_path              fake_xqc_conn_create_path
 #define xqc_conn_close_path               fake_xqc_conn_close_path
 #define xqc_conn_get_stats                fake_xqc_conn_get_stats
+#define xqc_conn_mark_path_standby        fake_xqc_conn_mark_path_standby
+#define xqc_conn_set_path_weight          fake_xqc_conn_set_path_weight
+#define xqc_conn_set_path_dscp_mask       fake_xqc_conn_set_path_dscp_mask
+#define xqc_conn_set_dscp                 fake_xqc_conn_set_dscp
+#define xqc_h3_conn_get_ssl               fake_xqc_h3_conn_get_ssl
 #define xqc_conn_set_dgram_flow_hash      fake_xqc_conn_set_dgram_flow_hash
 #define xqc_h3_ext_datagram_get_mss       fake_xqc_h3_ext_datagram_get_mss
 #define xqc_h3_ext_datagram_set_user_data fake_xqc_h3_ext_datagram_set_user_data

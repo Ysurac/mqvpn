@@ -4,24 +4,20 @@
 #
 # test_cli_closed_exits.sh — a client that reaches CLOSED by itself must exit.
 #
-# CLOSED that no shutdown asked for means the connection ended and the library
-# will not retry it (--no-reconnect here; a rejected certificate does the same).
-# The client used to stay in its event loop on a dead client until signalled;
-# a supervisor (systemd, the desktop GUI) then never saw the failure. It must
-# exit non-zero and say why.
+# An unrequested CLOSED means the library will not retry (--no-reconnect here;
+# a rejected certificate does the same). The client must exit non-zero and say
+# why, so a supervisor (systemd, the desktop GUI) sees the failure.
 #
-# Getting into CLOSED without root, a server or a TUN: --no-reconnect plus a
-# server address nothing answers on; the handshake is abandoned and
-# cb_h3_conn_close takes its no-retry branch.
+# No root, server or TUN needed: --no-reconnect plus a server address nothing
+# answers on makes cb_h3_conn_close take its no-retry branch.
 #
 # Usage: test_cli_closed_exits.sh [path-to-mqvpn-binary]
 
 set -u
 
 MQVPN="${1:-${MQVPN:-./mqvpn}}"
-# Any UDP port on loopback that does not answer with QUIC will do. If something
-# on a CI image does answer, the client never reaches CLOSED and the test fails
-# below saying that — a wrong guess is loud, not a silently different scenario.
+# Any loopback UDP port without a QUIC server. If one answers, the test fails
+# below and says so.
 PORT="${MQVPN_TEST_DEAD_PORT:-39547}"
 EXIT_WAIT=40 # seconds to wait for the failed handshake and the exit
 
@@ -67,9 +63,8 @@ wait "$PID" 2>/dev/null
 status=$?
 PID=""
 
-# ASan and UBSan also exit 1, and "exiting: connection closed" is printed
-# before the teardown, so a sanitizer report would land after it: look for the
-# reports themselves (as run_setup_abort_exit_test.sh does).
+# Sanitizers also exit 1, and their report comes after the "exiting" line, so
+# look for the reports themselves (as run_setup_abort_exit_test.sh does).
 SAN_RE='ERROR: (Address|Leak|Memory|Thread)Sanitizer|runtime error:|SUMMARY: (Address|Leak|Memory|Thread|Undefined)'
 if grep -qE "$SAN_RE" "$LOG"; then
     echo "FAIL: sanitizer diagnostic on the exit path (status ${status})" >&2

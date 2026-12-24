@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
-/* src/bind/winsock.c — bundled Winsock transport (see
- * include/mqvpn_bind_winsock.h). With src/bind/posix*.c, the only place in
- * the library that issues socket calls, apart from the Linux-only hybrid
- * server egress lane src/hybrid/tcp_egress.c (by design; the sans-I/O gate's
- * named exclusion). */
+/* Bundled Winsock transport (see include/mqvpn_bind_winsock.h). Like
+ * src/bind/posix*.c, exempt from the sans-I/O lint. */
 
 #include "mqvpn_bind_winsock.h"
 #include "log.h"
@@ -30,9 +27,9 @@ void *mqvpn_seam_ws_calloc(size_t n, size_t sz);
 #  define WS_CALLOC calloc
 #endif
 
-/* what the core applied to every Windows path before ABI 3 */
+/* SO_SNDBUF/SO_RCVBUF when opts leave it 0 */
 #define BIND_WINSOCK_DEFAULT_SOCKBUF (7 * 1024 * 1024)
-/* largest UDP payload; the platform's pre-bind read loop used the same */
+/* largest UDP payload */
 #define BIND_WINSOCK_RX_BUF 65536
 
 /* mstcpip.h in the Windows SDK, mswsock.h in mingw-w64: define it here */
@@ -113,8 +110,7 @@ ws_ops_send(void *vctx, const mqvpn_datagram_t *bufs, unsigned n,
         c->tx.tx_datagrams++;
     }
     if (sent > 0) return (int)sent;
-    /* Nothing accepted. No log line: the core logged none for this before
-     * ABI 3, and a dead interface would otherwise print one per packet. */
+    /* Nothing accepted. No log: a dead interface would print one per packet. */
     return err == WSAEWOULDBLOCK ? MQVPN_TX_WOULD_BLOCK : MQVPN_TX_FAILED;
 }
 
@@ -145,9 +141,8 @@ mqvpn_bind_winsock_path_new(SOCKET sock, const mqvpn_bind_winsock_opts_t *opts,
     if (!WS_OPT_HAS(opts, socket_buf_bytes)) return MQVPN_ERR_INVALID_ARG;
     bind_winsock_ctx_t *c = WS_CALLOC(1, sizeof(*c));
     if (!c) return MQVPN_ERR_NO_MEMORY;
-    /* DF after the allocation and before anything else changes the socket,
-     * so a failure leaves it as it was: PMTUD cannot work on a socket that
-     * fragments, so the bind is refused (as the POSIX bind) */
+    /* DF before anything else changes the socket, so a failure leaves it as it
+     * was. PMTUD cannot work on a socket that fragments: refuse the bind. */
     if (WS_OPT_HAS(opts, dont_fragment) && opts->dont_fragment) {
         struct sockaddr_storage ss;
         int ss_len = (int)sizeof(ss);
@@ -217,7 +212,7 @@ mqvpn_bind_winsock_path_drain(void *vctx, mqvpn_client_t *client,
              * queued. */
             return -1;
         }
-        if (r == 0) break; /* zero-length datagram: stop, as the old loop did */
+        if (r == 0) break; /* zero-length datagram: stop */
         receives++;
         if (handle >= 0)
             mqvpn_client_on_socket_recv(client, handle, (const uint8_t *)buf, (size_t)r,

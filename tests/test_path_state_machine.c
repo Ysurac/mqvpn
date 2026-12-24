@@ -16,11 +16,8 @@
 #include <string.h>
 #include <assert.h>
 
-/* PR4 — path_state_machine.c now references three accessors that
- * mqvpn_client.c normally provides. Stubs keep this standalone unit-test
- * binary linkable without dragging in the full client. The struct is
- * declared opaquely (mqvpn_client.c owns the full definition), so the
- * stubs can ignore *c entirely. */
+/* Stubs for the three client accessors path_state_machine.c calls, so this
+ * test links without mqvpn_client.c. They ignore the opaque client. */
 struct mqvpn_client_s;
 uint64_t
 client_now_us(const struct mqvpn_client_s *c)
@@ -46,9 +43,8 @@ path_fsm_fire_path_event(struct mqvpn_client_s *c, const path_entry_t *p)
     g_fired_fail = p->fail;
 }
 
-/* A slot that still owes an ops.release(). Callers that need it to look
- * attached set transport_attached themselves — this helper deliberately
- * leaves that to the test, since not every caller runs an invariant check. */
+/* A slot that still owes an ops.release(). Callers that need it attached set
+ * transport_attached themselves. */
 static path_entry_t
 make_slot(void)
 {
@@ -222,10 +218,8 @@ test_should_warn_pending_below_threshold(void)
 static void
 test_should_warn_pending_at_threshold_exact(void)
 {
-    /* Boundary: condition is `since_anchor > PATH_RESIDENCE_PENDING_WARN_US`
-     * (strict greater). At exactly the threshold we MUST stay silent — pin
-     * this so a future relaxation to `>=` does not silently double-trigger
-     * around timer wake-ups that land on the boundary. */
+    /* The condition is strict (`since_anchor > PATH_RESIDENCE_PENDING_WARN_US`):
+     * exactly at the threshold stays silent. */
     path_entry_t p = make_slot();
     p.status = MQVPN_PATH_PENDING;
     p.transport_attached = 1;
@@ -281,9 +275,7 @@ test_should_warn_active_never(void)
 static void
 test_should_warn_standby_never(void)
 {
-    /* STANDBY hits the default-case `return 0`; pin so a future addition of
-     * an explicit STANDBY arm cannot accidentally start emitting warnings on
-     * the deliberately-quiescent path. */
+    /* STANDBY is quiescent: the default case returns 0. */
     path_entry_t p = make_slot();
     p.status = MQVPN_PATH_STANDBY;
     p.transport_attached = 1;
@@ -296,9 +288,7 @@ test_should_warn_standby_never(void)
 static void
 test_should_warn_closed_never(void)
 {
-    /* CLOSED is terminal — the slot is either retries-exhausted or
-     * platform-removed. The residence check must never fire; the lifecycle
-     * has already ended and observers were notified via path_event. */
+    /* CLOSED is terminal (retries exhausted or removed): never warn. */
     path_entry_t p = make_slot();
     p.status = MQVPN_PATH_CLOSED;
     p.transport_attached = 1;
@@ -335,11 +325,9 @@ test_should_warn_degraded_within_grace(void)
 static void
 test_should_warn_degraded_no_retry_armed(void)
 {
-    /* The DEGRADED arm gates on `recreate_after_us != 0`. If a defensive
-     * caller ever lands on DEGRADED with the timer cleared (invariant
-     * violation, but the helper is pure and must not depend on the
-     * invariant holding), the check must stay silent rather than divide
-     * `now_us > 0 + GRACE` against an arbitrary now. */
+    /* The DEGRADED arm gates on `recreate_after_us != 0`: with the timer
+     * cleared (an invariant violation) it stays silent instead of comparing
+     * now against 0 + GRACE. */
     path_entry_t p = make_slot();
     p.status = MQVPN_PATH_DEGRADED;
     p.transport_attached = 1;
@@ -351,10 +339,8 @@ test_should_warn_degraded_no_retry_armed(void)
 static void
 test_should_warn_degraded_debounce(void)
 {
-    /* Symmetric to the PENDING debounce: once a DEGRADED warn has fired,
-     * a follow-up tick still inside the grace window from last_warn must
-     * suppress. Without this, the residence-warn could fan out per-tick
-     * and flood the log on a stuck DEGRADED slot. */
+    /* As for PENDING: a tick inside the grace window from last_warn does not
+     * warn again, so a stuck DEGRADED slot does not warn every tick. */
     path_entry_t p = make_slot();
     p.status = MQVPN_PATH_DEGRADED;
     p.transport_attached = 1;
@@ -369,9 +355,7 @@ test_should_warn_degraded_debounce(void)
 static void
 test_should_warn_degraded_rewarn_after_debounce(void)
 {
-    /* After a debounce window expires, the next overdue tick MUST re-warn.
-     * Pins the rearm side of debounce so a future change to "warn at most
-     * once per state entry" is caught here. */
+    /* After the debounce window the next overdue tick warns again. */
     path_entry_t p = make_slot();
     p.status = MQVPN_PATH_DEGRADED;
     p.transport_attached = 1;
@@ -383,7 +367,7 @@ test_should_warn_degraded_rewarn_after_debounce(void)
     assert(path_should_warn_residence(&p, 1000 + 135ULL * 1000000) == 1);
 }
 
-/* ─── PR2: state field zero-init + denormalization invariant ─── */
+/* ─── state field zero-init + denormalization invariant ─── */
 
 static void
 test_state_field_zero_init(void)
@@ -420,7 +404,7 @@ test_public_status_mapping(void)
     printf("  test_public_status_mapping: OK (9 cases)\n");
 }
 
-/* ─── PR2 Chunk 4: 9-state path_invariant_check ─── */
+/* ─── 9-state path_invariant_check ─── */
 
 static void
 test_invariant_pending_pass(void)
@@ -463,7 +447,7 @@ test_invariant_validating_pass(void)
     p.transport_attached = 1;
     p.xquic_path_live = 1;
     p.transport_released = 0;
-    p.xqc_path_id = 0; /* primary path keeps id=0 (PR2 carryover) */
+    p.xqc_path_id = 0; /* primary path keeps id=0 */
     p.recreate_after_us = 0;
     p.path_stable_since_us = 0;
     path_invariant_check(&p);
@@ -586,32 +570,21 @@ test_is_real_transition_self_loop_after_entry(void)
 static void
 test_is_real_transition_first_entry_zero_init(void)
 {
-    /* Same state, state_entered_at_us == 0 → first entry to fresh slot,
-     * MUST be treated as real transition.
-     *
-     * This pins down the I1 bug fix: mqvpn_client_add_path memsets the
-     * slot (status == MQVPN_PATH_PENDING == 0, state_entered_at_us == 0)
-     * then calls set_path_status_with_log(..., PENDING, ADD). Without
-     * the first-entry exception, this is suppressed as a self-loop and
-     * state_entered_at_us never gets recorded — so the "stuck in PENDING"
-     * residence-warn never fires. */
+    /* Same state with state_entered_at_us == 0 is a first entry, so a real
+     * transition: a zero-filled slot is already PENDING (0), and treating its
+     * first PENDING as a self-loop would never record the entry time the
+     * residence warn needs. */
     assert(path_is_real_transition(MQVPN_PATH_PENDING, MQVPN_PATH_PENDING, 0) == 1);
-    /* Also for any other zero-init case (defensive — currently only PENDING
-     * happens via memset, but the contract holds for all values). */
+    /* The rule holds for every state, not only PENDING. */
     assert(path_is_real_transition(MQVPN_PATH_ACTIVE, MQVPN_PATH_ACTIVE, 0) == 1);
 }
 
 static void
 test_should_warn_state_entered_zero_is_silent(void)
 {
-    /* state_entered_at_us == 0 means "not yet recorded". The function must
-     * short-circuit with no warn — but mqvpn_client.c's set_path_status_with_log()
-     * is responsible for ensuring this state is transient (it must call
-     * path_mark_state_entry() on first entry, even when old==new is the
-     * trivially-true MQVPN_PATH_PENDING==0 zero-init case).
-     *
-     * This test pins down the contract here so the integration site cannot
-     * regress without one of these tests changing. */
+    /* state_entered_at_us == 0 means "not yet recorded": no warn. The caller
+     * (set_path_state_with_log) records it on first entry, see
+     * test_is_real_transition_first_entry_zero_init. */
     path_entry_t p = {0};
     p.transport_released = 0;
     p.status = MQVPN_PATH_PENDING;
@@ -620,13 +593,11 @@ test_should_warn_state_entered_zero_is_silent(void)
     assert(path_should_warn_residence(&p, 1000 + 3600ULL * 1000000) == 0);
 }
 
-/* ─── PR4: path_on_event() dispatch table coverage ───
+/* ─── path_on_event() dispatch table coverage ───
  *
- * Pins the 9-state × 10-event matrix at the entry points that matter for
- * Chunk 4 callsite migration. Each case seeds a `path_entry_t p` with
- * stack-local `p.field = ...` (dot, NOT arrow — the lint regex looks for
- * arrow only, so these seeds don't trip check_lifecycle_field_writes.sh).
- * After path_on_event, asserts on out_state + recreate_retries delta. */
+ * Cases of the state × event matrix: seed a slot, run path_on_event, check
+ * out_state and the recreate_retries delta. Seeds use `p.field` (dot), which
+ * check_lifecycle_field_writes.sh does not match. */
 
 typedef struct {
     const char *name;
@@ -811,10 +782,8 @@ test_dispatch_table(void)
          {.now_us = 1000},
          PATH_LC_CLOSED_DROPPED,
          -1},
-        /* PR5: EVENT_TRANSPORT_RELEASED handler - spec sec 5.1 + sec 8.4 ordering combos.
-         * Using designated initializers because the existing dispatch_case_t has
-         * 12 fields (mixed int/uint64) and positional truncation lands on the
-         * wrong field. The case name documents the intent. */
+        /* TRANSPORT_RELEASED orderings. Designated initializers: positional
+         * ones are easy to misalign across dispatch_case_t's 12 fields. */
         {.name = "CLOSED_DROPPED + TRANSPORT_RELEASED (xquic still live) -> self",
          .in_state = PATH_LC_CLOSED_DROPPED,
          .in_transport_attached = 0, /* CLOSED_DROPPED invariant */
@@ -858,15 +827,12 @@ test_dispatch_table(void)
     printf("  test_dispatch_table: OK (%zu cases)\n", sizeof(cases) / sizeof(cases[0]));
 }
 
-/* PR5: spec sec 8.4 explicitly requires multi-event ordering tests.
- * Validates the full CLOSED_DROPPED -> CLOSED_FREE path through both
- * XQUIC_REMOVED and TRANSPORT_RELEASED in sequence. */
+/* CLOSED_DROPPED -> CLOSED_FREE through XQUIC_REMOVED, then
+ * TRANSPORT_RELEASED. */
 static void
 test_transport_released_sequence_to_free(void)
 {
-    /* mqvpn_client_t is opaque; the stubs above ignore the client pointer
-     * entirely, so passing NULL through the FSM is safe in this unit-test
-     * harness (same pattern as run_dispatch_case). */
+    /* NULL client: the stubs above ignore it. */
     path_entry_t p = {0};
     p.state = PATH_LC_ACTIVE;
     p.status = MQVPN_PATH_ACTIVE;
@@ -929,11 +895,9 @@ test_transport_released_before_xquic_removed(void)
     assert(p.xquic_path_live == 0 && p.xqc_path_id == 0);
 }
 
-/* Reconnect fallback for when xquic never delivers the removal callback:
- * CONN_RESET clears the xquic-side fields itself, so an already-released
- * dropped slot reaches CLOSED_FREE through that path instead. The dispatch
- * table's CLOSED_DROPPED + CONN_RESET case only covers transport_released
- * == 0, where the slot correctly stays put. */
+/* When xquic never delivers the removal callback, CONN_RESET clears the
+ * xquic-side fields, so an already-released dropped slot reaches CLOSED_FREE.
+ * (The dispatch table covers transport_released == 0, where it stays.) */
 static void
 test_conn_reset_frees_released_dropped_slot(void)
 {
@@ -977,14 +941,9 @@ test_fail_cleared_before_active_event(void)
     printf("  test_fail_cleared_before_active_event: OK\n");
 }
 
-/* Spec sec 6.3: after 30s ACTIVE/STANDBY residency triggers the retry-reset,
- * the timer MUST re-arm to `now` so subsequent 30s windows continue to fire.
- * Pre-fix code wrote `path_stable_since_us = 0` which disarmed the timer
- * until the path bounced back through VALIDATING. Resulting bug: a path
- * flapping multiple times within 60s+ would burn retry budget unnecessarily.
- *
- * This test pins the re-arm by running two consecutive 30s windows and
- * verifying both fire. */
+/* After 30 s of ACTIVE/STANDBY resets the retries, the timer re-arms to `now`
+ * so later 30 s windows fire too; a disarmed timer would let a path that
+ * flaps again burn its retry budget. Two consecutive windows must both fire. */
 static void
 test_stable_reset_rearms_timer(void)
 {
@@ -1016,11 +975,8 @@ test_stable_reset_rearms_timer(void)
     assert(p.recreate_retries == 0);
     assert(p.path_stable_since_us == t1); /* re-armed at t1 (NOT 0) */
 
-    /* Simulate a subsequent flap event that pushed retries back up. The
-     * path stays ACTIVE (e.g. quick xquic recovery without state transition
-     * is unusual but we are testing the reset cadence; in practice retries
-     * would only increment on EVENT_XQUIC_REMOVED which leaves ACTIVE).
-     * Force the counter to exercise the second reset path. */
+    /* Force retries up again to exercise the second window (in practice they
+     * rise only on XQUIC_REMOVED, which leaves ACTIVE). */
     p.recreate_retries = 2;
 
     /* Before second 30s window, no reset. */

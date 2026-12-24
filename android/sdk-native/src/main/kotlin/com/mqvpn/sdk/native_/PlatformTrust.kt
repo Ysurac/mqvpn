@@ -17,11 +17,10 @@ import javax.net.ssl.X509TrustManager
  * handshake (via mqvpn_jni.c). Identity is decided here (RFC 9525 rules for
  * ASCII identifiers: SAN only, no CN, no IDNA), then trust is delegated to
  * the platform's X509TrustManager (system CA store plus the app's network
- * security config). Stateless by design: nothing here can be swapped at run
- * time by other code in the process.
+ * security config). Stateless: nothing here can be swapped at run time.
  *
- * Resolved from C by literal name ("verify"), so this object is public and
- * its JVM name must not be mangled — kept by @Keep and by consumer-rules.pro.
+ * C resolves [verify] by name, so this object is public and kept unmangled
+ * by @Keep and consumer-rules.pro.
  */
 object PlatformTrust {
     /** Trust step. Throws when the chain is not trusted for [host]. */
@@ -105,9 +104,10 @@ object PlatformTrust {
         return ref.name.substring(dot) == suffix
     }
 
-    // Exercised only on a device: under isReturnDefaultValues the android.net.http stub would
-    // accept everything, so JVM tests must inject a fake through verifyWith.
-    /** Created lazily on first use so JVM unit tests (which inject a fake) never touch android.net.http. */
+    /**
+     * Device only, created lazily: on the JVM the android.net.http stub would
+     * accept everything, so tests inject a fake through [verifyWith].
+     */
     private object PlatformChecker : TrustChecker {
         private val ext: X509TrustManagerExtensions by lazy {
             val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
@@ -117,8 +117,8 @@ object PlatformTrust {
         }
         override fun check(chain: Array<X509Certificate>, host: String) {
             // authType is a dummy: Android only requires it non-empty, and Chromium passes "RSA" too.
-            // host selects the app's network-security-config <domain-config> (per-domain trust
-            // anchors and pins), not identity (decided before this).
+            // host only selects the app's network-security-config <domain-config>; identity
+            // was decided above.
             ext.checkServerTrusted(chain, "RSA", host)
         }
     }

@@ -22,29 +22,21 @@ typedef uintptr_t mem_ptr_t;
 #define S32_F PRId32
 #define X32_F PRIx32
 
-/* lwIP's arch.h already auto-detects byte order via __BYTE_ORDER__ on
- * GCC/Clang, and glibc's endian.h (pulled in via stdlib.h above) defines
- * BYTE_ORDER itself. This #ifndef-guarded define therefore only matters
- * for compilers lacking __BYTE_ORDER__ (e.g. MSVC, for the future Windows
- * port), where little-endian is correct on all supported targets. */
+/* Only for compilers without __BYTE_ORDER__ (MSVC); every supported target
+ * there is little-endian. */
 #ifndef BYTE_ORDER
 #  define BYTE_ORDER LITTLE_ENDIAN
 #endif
 
-/* Struct packing. GCC/Clang: lwIP's own PACK_STRUCT_* defaults apply
- * __attribute__((packed)) (vendored arch.h gates on __GNUC__/__clang__).
- * MSVC: those defaults silently produce NO packing — define the pragma
- * bracket pair explicitly so wire-format structs stay byte-exact. */
+/* lwIP's PACK_STRUCT_* defaults do not pack on MSVC; use pragmas so
+ * wire-format structs stay byte-exact. */
 #if defined(_MSC_VER) && !defined(__clang__)
 #  define PACK_STRUCT_BEGIN __pragma(pack(push, 1))
 #  define PACK_STRUCT_END   __pragma(pack(pop))
 #  define PACK_STRUCT_STRUCT
-/* ssize_t: vendored arch.h (lwip/arch.h) does `typedef int ssize_t` when
- * SSIZE_MAX is undefined — a 32-bit type that clashes (C2371) with xquic's
- * and tcp_lane.h's __int64 ssize_t in any TU that sees both. Define
- * SSIZE_MAX so arch.h skips that typedef, and LWIP_NO_UNISTD_H=1 so it does
- * not then #include <unistd.h> (absent on MSVC). lwip_core itself never uses
- * ssize_t; the lane TUs get their __int64 ssize_t from tcp_lane.h / xquic. */
+/* lwip/arch.h typedefs a 32-bit ssize_t when SSIZE_MAX is undefined, which
+ * clashes (C2371) with the __int64 ssize_t of xquic and tcp_lane.h. Defining
+ * SSIZE_MAX skips it; LWIP_NO_UNISTD_H avoids the missing <unistd.h>. */
 #  include <limits.h>
 #  ifndef SSIZE_MAX
 #    define SSIZE_MAX _I64_MAX
@@ -54,9 +46,8 @@ typedef uintptr_t mem_ptr_t;
 #  endif
 #endif
 
-/* Route lwIP's internal LWIP_PLATFORM_DIAG through mqvpn's logger. Declared
- * here, defined in lwip_glue.c (must not pull src/log.h into every lwIP
- * translation unit — keeps the port layer decoupled from mqvpn's log macros). */
+/* LWIP_PLATFORM_DIAG goes to mqvpn's logger; defined in lwip_glue.c so lwIP
+ * TUs need not include src/log.h. */
 #if defined(__GNUC__)
 __attribute__((format(printf, 1, 2)))
 #endif

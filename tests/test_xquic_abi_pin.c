@@ -2,25 +2,15 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 /*
- * test_xquic_abi_pin.c — compile-time pin for xquic private-enum values
- * that libmqvpn depends on by numeric value.
+ * test_xquic_abi_pin.c — compile-time pins; the _Static_asserts are the test.
  *
- * The library links shared xquic and includes only its PUBLIC header
- * (<xquic/xquic.h>), which types xqc_path_metrics_t.path_state as a bare
- * uint8_t. mqvpn depends on ALL of that private enum's values by number:
- * mqvpn_path_state_label() (mqvpn_server.c) maps every value to a string,
- * the validation poll (mqvpn_client.c) and mp-state label test ACTIVE, and
- * the raw value is surfaced through the public control API
- * (mqvpn_path_stat_t.state). So every value is mirrored in mqvpn_internal.h
- * as MQVPN_XQC_PATH_STATE_*.
- *
- * This test TU is the ONE place that includes xquic's private
- * src/transport/xqc_multipath.h, so it can assert each mqvpn-side mirror
- * still equals the real xqc_path_state_t enumerator at compile time. If a
- * future xquic merge renumbers the enum, this file fails to compile and the
- * mirror must be updated in lockstep.
- *
- * There is no runtime behaviour here — the _Static_asserts are the test.
+ * xquic's public header types xqc_path_metrics_t.path_state as a bare
+ * uint8_t, but mqvpn uses every value of the private xqc_path_state_t
+ * (mqvpn_path_state_label(), the client's validation poll, and the raw value
+ * in the public mqvpn_path_stat_t.state). mqvpn_internal.h mirrors them as
+ * MQVPN_XQC_PATH_STATE_*; this TU alone includes the private
+ * src/transport/xqc_multipath.h to check each mirror, so an xquic merge that
+ * renumbers the enum fails to compile here.
  */
 
 #include "mqvpn_internal.h"              /* MQVPN_XQC_PATH_STATE_* */

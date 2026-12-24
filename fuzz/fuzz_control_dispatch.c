@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
-/* libFuzzer target: control-API request bytes -> dispatch() -> JSON command
- * parsing (yyjson) + per-command argument extraction + error-response
- * building.
+/* libFuzzer target: control-API request bytes -> dispatch() (yyjson parsing,
+ * per-command argument extraction, error replies). The control socket is
+ * unauthenticated and can bind any address, so the parser must survive
+ * arbitrary bytes.
  *
  * Scope: the control socket accepts TCP connections (127.0.0.1 by default,
  * but --control-addr can bind any address and the API is unauthenticated),
@@ -52,8 +53,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     memcpy(req, data, size);
     req[size] = '\0';
 
-    /* server=NULL / gro pointers NULL: both are handled (NULL guards in every
-     * mqvpn_server_* call; get_stats reports 0 for NULL counter pointers). */
+    /* NULL server and gro pointers are safe: see the file comment. */
     ctrl_socket_t cs;
     memset(&cs, 0, sizeof(cs));
 

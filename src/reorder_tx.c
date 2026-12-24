@@ -2,8 +2,7 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 /*
- * reorder_tx.c — sender-side send_flow table + peek-commit stamping
- * (design spec v2.5 §10, §14.2(a'), §15.1).
+ * reorder_tx.c — sender-side send_flow table and peek/commit stamping.
  */
 
 #include "reorder_tx.h"
@@ -38,10 +37,8 @@ struct mqvpn_reorder_tx {
     mqvpn_reorder_tx_stats_t stats;
 };
 
-/* Power-of-two bucket count chosen from max_flows (load factor ~1).
- * Capped at 2^20 buckets: beyond that we intentionally accept load factor >1
- * (chains lengthen) rather than growing — max_flows bounds the table anyway,
- * so the cap is deliberate, not an oversight. No runtime resize. */
+/* Power-of-two bucket count for a load factor of about 1, capped at 2^20
+ * (longer chains beyond that). No runtime resize. */
 static uint32_t
 pick_buckets(uint32_t max_flows)
 {
@@ -91,12 +88,9 @@ mqvpn_reorder_tx_free(mqvpn_reorder_tx_t *tx)
     free(tx);
 }
 
-/* §15.1: eligibility is port/proto rule only, evaluated bidirectionally (src OR
- * dst port match), cached at flow creation. A flow is eligible iff the first
- * matching rule's profile carries a reorder preset (shared matcher + preset
- * helper keep TX/RX in lockstep). When no rules are defined (n_rules == 0) and
- * the master gate is not OFF, all flows are implicitly eligible — matching the
- * RX side's fallback to global max_wait_ms. */
+/* Eligible iff the first matching rule (src or dst port) has a profile
+ * preset; with no rules, every flow is eligible unless mode is OFF. Uses the
+ * same matcher as RX. */
 static uint8_t
 compute_eligible(const mqvpn_reorder_config_t *cfg, const mqvpn_flow_key_t *key)
 {
@@ -209,7 +203,7 @@ get_or_create(mqvpn_reorder_tx_t *tx, const mqvpn_flow_key_t *key, uint64_t now_
             tx->stats.table_full_raw++;
             return NULL; /* full, all active → caller sends RAW */
         }
-        /* bucket index unchanged (same n_buckets); re-fetch head below. */
+        /* bucket stays valid: n_buckets is fixed. */
     }
     f = calloc(1, sizeof(*f));
     if (!f) {
@@ -235,13 +229,13 @@ mqvpn_reorder_tx_peek(mqvpn_reorder_tx_t *tx, const uint8_t *pkt, size_t len,
     memset(out, 0, sizeof(*out));
     out->flow = NULL;
 
-    /* §10.2: master gate off → RAW. */
+    /* Master gate off → RAW. */
     if (tx->cfg.mode == MQVPN_REORDER_OFF) {
         out->action = MQVPN_REORDER_TX_RAW;
         return out->action;
     }
 
-    /* parse fail / fragment / non-UDP (§4.1) → RAW. */
+    /* Parse fail / fragment / non-UDP. */
     mqvpn_flow_key_t key;
     if (mqvpn_reorder_parse_5tuple(pkt, len, &key) != 0) {
         out->action = MQVPN_REORDER_TX_RAW;
@@ -261,17 +255,14 @@ mqvpn_reorder_tx_peek(mqvpn_reorder_tx_t *tx, const uint8_t *pkt, size_t len,
         return out->action;
     }
 
-    /* §9 MTU guard: header-inclusive size must fit the DATAGRAM payload.
-     * Compare HDR_LEN+len against max_inner_without_reorder (the header is subtracted
-     * once). */
+    /* The packet plus header must fit the DATAGRAM payload. */
     if ((uint64_t)MQVPN_REORDER_HDR_LEN + len > (uint64_t)max_inner_without_reorder) {
         out->action = MQVPN_REORDER_TX_DROP_MTU;
         out->flow = flow;
         return out->action;
     }
 
-    /* Build header. FLOW_RESET on the first K packets (§10.5). peek only — do
-     * NOT advance next_seq / reset_marks_left (§10.3); commit does. */
+    /* FLOW_RESET on the first K packets; commit advances the flow. */
     uint8_t flags = 0;
     if (flow->reset_marks_left > 0) {
         flags |= MQVPN_REORDER_FLAG_RESET;

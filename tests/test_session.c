@@ -2,12 +2,8 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 /*
- * test_session.c — unit tests for IP-offset based session table lookup
- *
- * Validates the offset calculation used in svr_tun_read_handler
- * for O(1) session routing.
- *
- * Build: cc -o tests/test_session tests/test_session.c src/addr_pool.c src/log.c -Isrc
+ * test_session.c — unit tests for the address pool and the IP offset the
+ * server uses to index its session table.
  */
 #include "addr_pool.h"
 #include <stdio.h>

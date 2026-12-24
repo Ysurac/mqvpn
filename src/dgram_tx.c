@@ -158,7 +158,7 @@ mqvpn_dgram_tx_drain(mqvpn_dgram_tx_t *tx, uint64_t now)
 {
     if (!tx_fq_waiting(tx)) return;
     tx->drain_now = now;
-    mqvpn_dgram_fq_drain(tx->dgram_fq, tx_fq_send, tx);
+    mqvpn_dgram_fq_drain(tx->dgram_fq, now, tx_fq_send, tx);
 }
 
 /* Usable slots for a redundant copy into out[] (count returned), each slot's
@@ -302,7 +302,7 @@ mqvpn_dgram_tx_send(mqvpn_dgram_tx_t *tx, const uint8_t *pkt, size_t len,
          * dropped from the queue leaves no gap. */
         uint32_t key = flow_hash_pkt(pkt, (int)len, true);
         size_t stamp_off = ext_len ? frame_written - len - ext_len : 0;
-        mqvpn_dgram_fq_enqueue(tx->dgram_fq, key, fh, stamp_off, frame_buf,
+        mqvpn_dgram_fq_enqueue(tx->dgram_fq, now, key, fh, stamp_off, frame_buf,
                                frame_written);
         if (frame_buf != stack_buf) free(frame_buf);
         uint64_t dropped = mqvpn_dgram_fq_dropped(tx->dgram_fq);
@@ -329,7 +329,7 @@ mqvpn_dgram_tx_send(mqvpn_dgram_tx_t *tx, const uint8_t *pkt, size_t len,
         return MQVPN_ERR_ENGINE;
     }
 
-    /* §10.3: only advance the send_flow sequence on a successful datagram. */
+    /* Only advance the send_flow sequence on a successful datagram. */
     if (stamp && tx->gen == gen) mqvpn_reorder_tx_commit(tx->reorder_tx, stamp, now);
     if (dedup) tx->dedup_next_seq++;
 

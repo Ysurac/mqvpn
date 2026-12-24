@@ -5,21 +5,12 @@
 #define MQVPN_REORDER_RX_H
 
 /*
- * reorder_rx.h — receiver-side engine for the flow-aware reorder-only datagram
- * shim (design spec v2.5 §11, §12, §13).
+ * reorder_rx.h — receiver side of the reorder shim.
  *
- * The RX side owns a 5-tuple-keyed reorder_flow table, a per-flow elastic ring
- * (§13), and the §11.1 invariant (gap timer active ⟺ buffer non-empty). It never
- * writes to TUN directly: in-order delivery is routed through an injected
- * `deliver` callback so the engine is unit-testable with a mock recorder and no
- * platform/tx linkage.
- *
- * TX and RX are zero-coupled: they share ONLY reorder.h (wire format, flow key,
- * config). This header must never include any tx header.
- *
- * Time is injected: every API that observes time takes `now_us`. There is no
- * wall-clock read inside reorder_rx.c (test determinism). Timeout/eviction is
- * driven by mqvpn_reorder_rx_tick().
+ * Packets leave through the injected `deliver` callback, never TUN directly.
+ * Shares only reorder.h with the TX side; do not include a tx header here.
+ * Time is passed in as `now_us` (no clock reads inside); timeouts and eviction
+ * run from mqvpn_reorder_rx_tick().
  */
 
 #include <stddef.h>
@@ -35,7 +26,7 @@ typedef struct mqvpn_reorder_rx mqvpn_reorder_rx_t;
 typedef void (*mqvpn_reorder_deliver_fn)(const uint8_t *pkt, size_t len, void *ctx);
 
 /*
- * Create/destroy. cfg is copied; hash_seed seeds the keyed flow hash (§6.2).
+ * Create/destroy. cfg is copied; hash_seed seeds the keyed flow hash.
  * `deliver` is invoked for every in-order delivery with `deliver_ctx`.
  * Returns NULL on allocation failure or invalid config.
  */
@@ -49,11 +40,9 @@ mqvpn_reorder_rx_t *mqvpn_reorder_rx_new(const mqvpn_reorder_config_t *cfg,
 void mqvpn_reorder_rx_free(mqvpn_reorder_rx_t *rx);
 
 /*
- * Receive one de-framed reorder datagram `payload[0..len)` =
- * [type][flags][seq48][inner IP]. Decodes the header, extracts the inner-IP
- * 5-tuple (§6), finds/creates the reorder_flow, and runs the §11.3 dispatch.
- * Malformed (len < 8 / non-REORDER type / unparseable inner) datagrams are
- * dropped. now_us is injected (no wall-clock inside).
+ * Receive one MQVPN_CTX_REORDER payload, [flags][seq48][inner IP], and run the
+ * Dispatch on its flow. Drops a payload shorter than the header, an empty
+ * or oversized inner packet, and an inner packet that is not parseable UDP.
  */
 void mqvpn_reorder_rx_on_packet(mqvpn_reorder_rx_t *rx, const uint8_t *payload,
                                 size_t len, uint64_t now_us);
@@ -74,19 +63,11 @@ void mqvpn_reorder_rx_tick(mqvpn_reorder_rx_t *rx, uint64_t now_us);
  */
 uint64_t mqvpn_reorder_rx_next_deadline_us(const mqvpn_reorder_rx_t *rx);
 
-/*
- * §17 statistics snapshot. Aggregates lifetime counters across every flow
- * (including flows already evicted) into *out. The §17 accounting identity
- * gap_count == gap_filled + gap_timeout + gap_overflow + gap_demote + gap_reset
- * holds over the aggregate. No-op if rx or out is NULL.
- */
+/* Lifetime counters over every flow, evicted ones included. No-op if rx or
+ * out is NULL. */
 void mqvpn_reorder_rx_get_stats(const mqvpn_reorder_rx_t *rx, mqvpn_reorder_stats_t *out);
 
-/*
- * INTERNAL eval knob (§24 determinism): when set, the ACK-direction classifier
- * never demotes a flow, so reorder behaviour is deterministic under evaluation.
- * Deliberately NOT a public MQVPN_API and NOT exposed via INI/JSON config.
- */
+/* Internal eval knob: never demote a flow. Not public API or config. */
 void mqvpn_reorder_rx_set_force_no_demotion(mqvpn_reorder_rx_t *rx, int force);
 
 #endif /* MQVPN_REORDER_RX_H */

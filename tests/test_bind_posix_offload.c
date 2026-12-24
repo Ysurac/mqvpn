@@ -61,12 +61,8 @@ seam_pktinfo(const struct cmsghdr *cm)
 ssize_t
 mqvpn_seam_sendmsg(int fd, const struct msghdr *msg, int flags)
 {
-    /* Every case in this suite drives mqvpn_udp_send_batch() with the same
-     * fake fd (3) and an AF_INET peer (port 4433) — pin all of fd, address
-     * family, namelen, and port, since a mismatch on any of them would mean
-     * the peer/fd arguments were not propagated from the batch call through
-     * to the underlying syscall unchanged (a truncated msg_namelen or a
-     * mangled port would not be caught by the family check alone). */
+    /* Every case sends on fd 3 to an AF_INET peer on port 4433: check that fd,
+     * family, namelen and port all reach the syscall unchanged. */
     assert(fd == 3);
     assert(flags & MSG_DONTWAIT);
     assert(msg->msg_name != NULL);
@@ -126,10 +122,7 @@ mqvpn_seam_sendmmsg(int fd, struct mmsghdr *mv, unsigned int vlen, int flags)
         errno = seam_fail_errno;
         return -1;
     }
-    /* Peer propagation check (mmsg equivalent of mqvpn_seam_sendmsg's): the
-     * fallback path fans one peer out to every mmsghdr entry — check all of
-     * them, not just the first, for family, namelen, AND port (see the
-     * comment in mqvpn_seam_sendmsg for why all four fields matter). */
+    /* Same peer check as mqvpn_seam_sendmsg, on every mmsghdr entry. */
     for (unsigned int i = 0; i < vlen; i++) {
         assert(mv[i].msg_hdr.msg_name != NULL);
         assert(mv[i].msg_hdr.msg_namelen == sizeof(struct sockaddr_in));
@@ -404,9 +397,8 @@ test_gso_error_einval_resends(void)
 static void
 test_gso_error_enotsup_resends(void)
 {
-    /* Mirror of test_gso_error_einval_resends with ENOTSUP instead of
-     * EINVAL: pins gso_class_error()'s set membership for all three
-     * documented GSO-class errnos (EIO/EINVAL/ENOTSUP). */
+    /* Mirror of test_gso_error_einval_resends with ENOTSUP: pins its
+     * membership in gso_class_error(). */
     seam_reset();
     struct iovec iov[4] = {iv(1400), iv(1400), iv(1400), iv(1400)};
     struct sockaddr_in peer;
@@ -431,14 +423,8 @@ test_gso_error_enotsup_resends(void)
 static void
 test_gso_error_emsgsize_resends(void)
 {
-    /* EMSGSIZE joins the GSO-class set (found on a real network): the
-     * kernel refuses a GSO superpacket whose per-segment wire size exceeds
-     * the route's cached PMTU, while the same datagrams without the cmsg
-     * are locally fragmented and delivered. Without this classification the
-     * engine retried the failing burst forever (uplink collapsed to ~1
-     * Mbps); with it, the sticky sendmmsg fallback restores delivery. The
-     * failed run is resent one datagram at a time: all of them get through,
-     * so it was GSO that failed. */
+    /* EMSGSIZE is a GSO failure (see gso_class_error): the failed run is
+     * resent one datagram at a time, all get through, and GSO is disabled. */
     seam_reset();
     struct iovec iov[4] = {iv(1400), iv(1400), iv(1400), iv(1400)};
     struct sockaddr_in peer;
@@ -537,12 +523,8 @@ test_gso_error_after_progress_stops(void)
 static void
 test_eintr_retries(void)
 {
-    /* The generic seam_fail_call/seam_fail_errno mechanism already models
-     * EINTR correctly with no extra seam state: seam_calls increments on
-     * every physical invocation (success or failure), so failing exactly
-     * call 1 with EINTR is inherently one-shot — the retried call (call 2,
-     * driven by src/bind/posix_offload.c's own `while (r < 0 && errno == EINTR)`
-     * loop) does not match seam_fail_call again and proceeds normally. */
+    /* Failing call 1 with EINTR is one-shot: the bind's EINTR retry is call 2,
+     * which seam_fail_call does not match. */
     seam_reset();
     struct iovec iov[4] = {iv(1400), iv(1400), iv(1400), iv(1400)};
     struct sockaddr_in peer;
@@ -567,14 +549,8 @@ test_eintr_retries(void)
 static void
 test_fallback_eintr_retries(void)
 {
-    /* Fallback (use_gso=0) counterpart of test_eintr_retries: pins the
-     * OTHER EINTR retry loop — send_batch_mmsg's own
-     * `do { r = OFFLOAD_SENDMMSG(...); } while (r < 0 && errno == EINTR);`
-     * (src/bind/posix_offload.c, inside send_batch_mmsg) — which was previously
-     * untested; only the GSO sendmsg loop's EINTR retry was pinned before
-     * this. Same one-shot-via-seam_calls reasoning as test_eintr_retries
-     * applies here, just against mqvpn_seam_sendmmsg instead of
-     * mqvpn_seam_sendmsg. */
+    /* Fallback (use_gso=0) counterpart of test_eintr_retries: pins the EINTR
+     * retry loop in send_batch_mmsg. */
     seam_reset();
     struct iovec iov[4] = {iv(1400), iv(1400), iv(1400), iv(1400)};
     struct sockaddr_in peer;
@@ -713,12 +689,9 @@ test_run1_gso_errno_no_sticky(void)
 static void
 test_sticky_short_circuit(void)
 {
-    /* *gso_disabled already set from a prior call (holding the errno that
-     * classified it, per the storage contract): the `|| *gso_disabled` term
-     * in mqvpn_udp_send_batch must take the sendmmsg fallback even though
-     * use_gso == 1 and this run would otherwise qualify for GSO (deleting
-     * that term passes every other case in this suite). The stored value
-     * must also survive the call untouched. */
+    /* *gso_disabled already holds an errno: the call must take the sendmmsg
+     * fallback despite use_gso == 1 and leave the stored errno untouched. Only
+     * this case covers the `|| *gso_disabled` term in mqvpn_udp_send_batch. */
     seam_reset();
     struct iovec iov[4] = {iv(1400), iv(1400), iv(1400), iv(1400)};
     struct sockaddr_in peer;
@@ -766,10 +739,8 @@ test_full_32_burst(void)
 static void
 test_fallback_32_burst(void)
 {
-    /* Fallback (use_gso=0) counterpart of test_full_32_burst: pins the
-     * sendmmsg path's cap headroom now that MQVPN_OFFLOAD_MAX_BATCH (32)
-     * replaced the old mv[64] margin — a full 32-datagram burst must still
-     * fit in one sendmmsg() call with no truncation. */
+    /* Fallback (use_gso=0) counterpart of test_full_32_burst: a full
+     * MQVPN_OFFLOAD_MAX_BATCH (32) burst fits one sendmmsg() call. */
     seam_reset();
     struct iovec iov[32];
     for (int i = 0; i < 32; i++)
@@ -795,10 +766,8 @@ static void
 test_counters_flat_when_no_run_forms(void)
 {
     /* Strictly increasing sizes: every datagram starts a new run, so GSO is
-     * enabled and yet each packet costs its own sendmsg. The counters must
-     * report a batching factor of exactly 1.0 — the state the startup
-     * "udp-gso: GSO enabled" marker cannot distinguish from a fully batched
-     * run, and the reason the udp-tx teardown line exists. */
+     * on yet each packet costs its own sendmsg. The counters must show a
+     * batching factor of 1.0, which the "udp-gso: GSO enabled" marker cannot. */
     seam_reset();
     struct iovec iov[4] = {iv(100), iv(200), iv(300), iv(400)};
     struct sockaddr_in peer;
@@ -820,11 +789,8 @@ test_counters_flat_when_no_run_forms(void)
 static void
 test_counters_accumulate_across_calls(void)
 {
-    /* The counters accumulate (+=), never assign: one struct spans a
-     * socket's lifetime across every callback invocation, which is what
-     * makes the teardown ratio a whole-run figure rather than a last-burst
-     * one. Deleting the += in either the GSO or the sendmmsg branch shows up
-     * here and nowhere else in this suite. */
+    /* The counters accumulate across calls (one struct per socket lifetime),
+     * so the teardown ratio covers the whole run, not the last burst. */
     struct sockaddr_in peer;
     memset(&peer, 0, sizeof peer);
     peer.sin_family = AF_INET;

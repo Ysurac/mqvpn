@@ -2,27 +2,16 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 /*
- * test_dns_state_darwin.c — PATH-stub integration tests for the Darwin DNS
- * state machine (src/platform/darwin/dns.c): mqvpn_dns_apply/restore/
- * restore_stale driven end to end against a fake `networksetup` on PATH
- * (see tests/fake_cmd.h). Unlike test_dns_backup_darwin.c (pure
- * format/parse function tests), this file exercises the full guard/fresh
- * apply paths, the FRESH-path subset rollback vs. GUARD-path full
- * rollback distinction, and the lock/backup lifecycle contract documented
- * at the top of dns.c.
+ * test_dns_state_darwin.c — mqvpn_dns_apply/restore/restore_stale
+ * (src/platform/darwin/dns.c) end to end against a fake `networksetup` on
+ * PATH (tests/fake_cmd.h): the fresh and guard apply paths, their subset vs
+ * full rollback, and the lock/backup lifecycle described at the top of dns.c.
  *
- * Fixture shared by every scenario: `networksetup -listallnetworkservices`
- * reports two enumerated services — "Wi-Fi" and "Thunderbolt Bridge" (the
- * latter exercises the space-in-service-name path) — plus a disabled
- * "*Disabled Svc" entry that list_services() must skip. Every enumerated
- * service's fake `-getdnsservers` reports the SAME pre-existing value
- * ("192.168.1.1") — sufficient for every scenario below, none of which
- * assert differing per-service original values. The VPN DNS servers
- * configured via mqvpn_dns_add_server are "10.0.0.1"/"10.0.0.2" — chosen
- * to never collide with the "192.168.1.1" original value, which several
- * scenarios rely on to fail a fresh-apply `-setdnsservers` call WITHOUT
- * also failing that same service's rollback/restore call (same verb, same
- * service name, different value argument).
+ * Fixture: `-listallnetworkservices` reports "Wi-Fi", "Thunderbolt Bridge"
+ * (a space in the name) and "*Disabled Svc" (must be skipped); every
+ * `-getdnsservers` reports "192.168.1.1". The VPN servers are 10.0.0.1 and
+ * 10.0.0.2, so a test can fail an apply `-setdnsservers` call by its value
+ * without also failing the same service's restore.
  */
 #include "dns.h"
 #include "fake_cmd.h"
@@ -221,10 +210,8 @@ test_fresh_apply_subset_rollback(fake_cmd_env_t *e)
     unlink(lock_path);
 }
 
-/* Writes a 3-line hand-crafted backup: the 2 currently-enumerated
- * services plus "Old Svc", which the current enumeration no longer
- * reports — simulating a backup left behind by an earlier run whose own
- * restore only partially completed. Used by both guard-path scenarios. */
+/* Writes a backup with the 2 enumerated services plus "Old Svc", which is no
+ * longer enumerated: what a run whose restore half-failed leaves behind. */
 static void
 write_guard_backup(const char *backup_path)
 {

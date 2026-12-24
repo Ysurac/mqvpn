@@ -2,29 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 mp0rta and mqvpn contributors
 #
-# Install the Android SDK packages the CI builds pin (the NDK and CMake),
-# check each install, and retry one that is not whole. The jobs that build
-# the APK run it before Gradle, and run Gradle with
-# -Pandroid.builder.sdkDownload=false, so that a package missing by then
-# fails the build instead of being downloaded by Gradle without these checks.
+# Install the Android SDK packages the CI builds pin (NDK, CMake), check each
+# install, and retry one that is not whole. Gradle then runs with
+# -Pandroid.builder.sdkDownload=false, so a missing package fails the build.
 #
-# sdkmanager's downloader reads an archive until the connection ends, without
-# comparing what it read with the archive's size, so a download that ends
-# early only fails once the zip will not open ("Error on ZipFile unknown
-# archive", "Archive is not a ZIP archive"). sdkmanager then exits 1 and
-# leaves the package directory holding only its .installer state, with the
-# partial zip in $ANDROID_HOME/.temp. Gradle's downloads go through the same
-# code.
+# sdkmanager does not check a download's size, so a truncated one fails only
+# when the zip will not open, leaving a package directory with just its
+# .installer state and a partial zip in $ANDROID_HOME/.temp.
 #
-# A package counts as installed when its source.properties gives the
-# requested Pkg.Revision, its package.xml is there (sdkmanager writes it once
-# the install is complete) and so are the files the build uses. Anything else
-# in the package directory is removed, together with the partial download its
-# .installer state names, and the package is installed again: at most three
-# attempts, 15 s before the second and 30 s before the third. Left in place,
-# such a directory would stay as it is: sdkmanager takes one that has a
-# package.xml for an installed package, and installs next to one that holds
-# more than its .installer state (in <dir>-2), where Gradle does not look.
+# Installed means: source.properties gives the requested Pkg.Revision,
+# package.xml exists (written last) and so do the files the build uses.
+# Otherwise the directory and its partial download are removed and the
+# install retried (3 attempts, 15 s then 30 s apart); a leftover directory
+# would be taken as installed, or make sdkmanager install into <dir>-2.
 #
 # Usage: ci_install_android_sdk.sh <package>...
 #   <package>     ndk;<version> or cmake;<version>, as sdkmanager names them

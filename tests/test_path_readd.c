@@ -3,13 +3,10 @@
 
 /*
  * test_path_readd.c — the re-add decision shared by the desktop path
- * monitors (src/platform/path_readd.h).
- *
- * Pins the decision table the two re-add bugs got wrong: a slot that still
- * owns a socket is never a re-add candidate (it belongs to reactivate), and
- * a handle the library no longer lists — its slot was recycled for another
- * path — is one. Own checks, not assert(), so the Release build that
- * Windows CI runs keeps them.
+ * monitors (src/platform/path_readd.h): a slot that still owns a socket is
+ * never a re-add candidate (it belongs to reactivate), and a handle the
+ * library no longer lists (its slot was recycled) is one. Own checks, not
+ * assert(), so the Release build that Windows CI runs keeps them.
  */
 #include "libmqvpn.h"
 #include "platform/path_readd.h"

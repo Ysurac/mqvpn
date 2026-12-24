@@ -10,7 +10,7 @@
 # Flow:
 #   1. Setup dual-path netns with netem (Path A = 300Mbps/10ms, Path B = 80Mbps/30ms)
 #   2. Start VPN server (wlb) + multipath client
-#   3. Run 1-hour iperf3 transfer (TCP, -P 4)
+#   3. Run the iperf3 transfer (TCP, -P 4; CI_STRESS_LONG_DURATION, default 900s)
 #   4. Monitor RSS/fd for both VPN processes every 10s
 #   5. Check for resource leaks after transfer completes
 #   6. Stop VPN (ASan leak detection runs on process exit)

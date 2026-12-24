@@ -3,56 +3,36 @@
 # Copyright (c) 2026 mp0rta and mqvpn contributors
 # run_reinjection_test.sh — E2E netns coverage for [Multipath] Reinjection.
 #
-# Reinjection (speculative multipath duplication of unacked data,
-# MQVPN_REINJ_* in include/libmqvpn.h) has no CLI flag — config file/JSON
-# only (see the reinjection block in main.c) — so every non-"off" scenario here drives
-# both endpoints via --config.
+# Reinjection (MQVPN_REINJ_* in include/libmqvpn.h) has no CLI flag, so every
+# non-"off" scenario configures both endpoints via --config.
 #
-# Traffic direction is server -> client in every scenario, so the SERVER
-# (the sender of the data that can go unacked / get duplicated) is where
-# the control API's per-path "reinject_tx_bytes" (control_socket.c
-# ctrl_cmd_get_status) accrues.
+# Data flows server -> client in every scenario, so the server's per-path
+# "reinject_tx_bytes" (control API get_status) is what counts.
 #
 # Scenarios (all 2-path netns):
-#   1. off       — default config (no [Multipath] Reinjection key). Asserts
-#                  every "reinject_tx_bytes" in the server's get_status stays
-#                  0, and that the "reinjection enabled: mode=" log marker
-#                  never appears on either end.
-#   2. deadline  — [Multipath] Reinjection = deadline on BOTH sides, with
-#                  [Hybrid] Enabled=true / Tcp=stream so the stream lane is
-#                  live (the post-build_conn_settings log blocks in mqvpn_client.c / mqvpn_server.c both warn
-#                  that deadline mode "protects only stream traffic" without
-#                  the hybrid lane enabled). A file is downloaded from the
-#                  server's egress target over the hybrid TCP lane (the HTTP
-#                  response body — i.e. the bulk bytes — flows server ->
-#                  client by construction of a GET). Midway through the
-#                  transfer, the ACTIVE path (the lower-RTT one under the
-#                  MinRTT fallback the stream lane uses — see AGENTS.md's
-#                  "hybrid TCP lane is scheduled by MinRTT" note) is
-#                  degraded with netem so its in-flight data goes late,
-#                  arming the deadline reinjection path. Asserts the
-#                  transfer still completes byte-identical and that at
-#                  least one server-side path shows reinject_tx_bytes > 0,
-#                  sampled while the client is still connected (closed
-#                  paths drop out of the get_status snapshot). Retry
-#                  rationale: see _deadline_body.
-#   3. dgram_unrecognized — [Multipath] Reinjection = dgram on BOTH sides.
-#                  The mode was removed: config files that still carry it
-#                  warn "Reinjection 'dgram' not recognized" and run with
-#                  reinjection off. Asserts the tunnel comes up, both logs
-#                  carry the warning and neither logs "reinjection enabled:".
-#   4. redundant — client-only [Multipath] Redundant = true (server default).
-#                  Asserts the client logs "redundant mode enabled:
-#                  ports=all", then sends an inner UDP flow client -> server
-#                  and compares the server-side veth rx_bytes of both paths:
-#                  each must carry at least 1.4 MB and min/max >= 0.8.
+#   1. off       — no Reinjection key. Every server "reinject_tx_bytes" stays
+#                  0 and neither end logs "reinjection enabled: mode=".
+#   2. deadline  — Reinjection = deadline on both sides, with the hybrid
+#                  stream lane on (deadline mode protects only stream
+#                  traffic). An HTTP download runs over the hybrid TCP lane;
+#                  mid-transfer the active path (lower RTT, picked by the
+#                  lane's MinRTT scheduling) is degraded with netem so its
+#                  in-flight data goes late. The file must arrive intact and
+#                  some server path must show reinject_tx_bytes > 0, sampled
+#                  while the client is connected (closed paths leave the
+#                  snapshot). Retries: see _deadline_body.
+#   3. dgram_unrecognized — Reinjection = dgram on both sides. The mode no
+#                  longer exists: both logs warn "Reinjection 'dgram' not
+#                  recognized", the tunnel comes up, and neither logs
+#                  "reinjection enabled:".
+#   4. redundant — client-only Redundant = true. The client logs "redundant
+#                  mode enabled: ports=all"; an inner UDP flow client ->
+#                  server must put at least 1.4 MB on each server-side veth,
+#                  with min/max >= 0.8.
 #
-# Every scenario ends with a sanitizer exit-code check (stop_and_check_sanitizer,
-# same as 22/25 sibling e2e scripts) on both the client and server PID —
-# without it, ASAN_OPTIONS=detect_leaks=1 in CI can never fail this step.
-# Sanitizer failures are tracked separately from functional PASS/FAIL (mirrors
-# run_backup_fec_test.sh's SANITIZER_FAIL) and force exit 1 at the very end
-# regardless of the scenario tally.
+# Each scenario sanitizer-checks both PIDs (stop_and_check_sanitizer);
+# without it, detect_leaks=1 could never fail this step. Sanitizer failures
+# set SANITIZER_FAIL and force exit 1 at the end, apart from the tally.
 #
 # REQUIRES: root, GNU/OpenBSD netcat (`nc -q`), python3, iperf3, curl.
 #
@@ -76,10 +56,8 @@ SANITIZER_FAIL=0
 # separate from bench_cleanup, which only knows about netns/veth/procs.
 SCENARIO_TMP_DIRS=()
 
-# Global HTTP test-server state (scenario "deadline" only), so a mid-run
-# operator abort (SIGINT/SIGTERM before the scenario's own teardown runs)
-# still gets reaped by the EXIT trap — mirrors tests/test_e2e_hybrid_h2.sh's
-# HTTP_PID + cleanup_http_server pattern exactly.
+# HTTP server state ("deadline" only) is global so the EXIT trap reaps it on
+# an abort (same pattern as tests/test_e2e_hybrid_h2.sh).
 HTTP_PID=""
 HTTP_TARGET_IP=""
 cleanup_http_server() {
@@ -93,10 +71,8 @@ cleanup_http_server() {
     fi
 }
 
-# Named-function trap (same shape as run_backup_fec_test.sh's cleanup() +
-# `trap cleanup EXIT`, not an inline string) so a mid-run operator abort
-# still reaps the HTTP server / netns / scratch dirs and the SANITIZER_FAIL
-# verdict is checked exactly once, regardless of which scenario was live.
+# On any exit, reap the HTTP server, netns and scratch dirs, and check
+# SANITIZER_FAIL once.
 cleanup() {
     local _rc=$?
     cleanup_http_server
@@ -218,11 +194,8 @@ start_server_with_flags() {
     kill "$_BENCH_SERVER_PID" 2>/dev/null || true
     wait "$_BENCH_SERVER_PID" 2>/dev/null || true
 
-    # --auth-key is NOT taken from the caller's argv: bench_start_vpn_server
-    # re-rolls $_BENCH_PSK on every call (--genkey internally), so a
-    # caller-supplied value would expand before the re-roll and pass either
-    # the empty initial value or a stale PSK. Always use the freshly-rolled
-    # $_BENCH_PSK here, after the re-roll above.
+    # bench_start_vpn_server re-rolls $_BENCH_PSK on every call, so a
+    # caller-supplied --auth-key would be stale; use the fresh one here.
     ip netns exec "$NS_SERVER" "$MQVPN" --mode server \
         --listen "0.0.0.0:${VPN_LISTEN_PORT}" \
         --subnet 10.0.0.0/24 \
@@ -300,11 +273,8 @@ apply_path_netem() {
     ip netns exec "$NS_SERVER" tc qdisc add dev "$vs" root netem ${netem}
 }
 
-# Parse the first client's assigned tunnel IP out of the server log's
-# "ADDRESS_ASSIGN: client=<ip>/32" marker (the ADDRESS_ASSIGN log in mqvpn_server.c — same
-# convention scripts/ci_e2e/run_ipv6_dataplane_test.sh greps for). Falls
-# back to the well-known first-client address (10.0.0.2) if the marker
-# hasn't landed yet.
+# The first client's tunnel IP from the server's "ADDRESS_ASSIGN:
+# client=<ip>/32" line, or 10.0.0.2 if that line is not logged yet.
 get_client_tunnel_ip() {
     local slog="$1"
     local ip
@@ -330,13 +300,10 @@ print(max(vals) if vals else -1)
 PY
 }
 
-# End-of-scenario teardown: sanitizer-check both endpoints (same idiom as
-# run_backup_fec_test.sh's cleanup_processes -> stop_and_check_sanitizer)
-# and clear the PID vars so the next scenario's bench_cleanup doesn't try
-# to re-kill an already-reaped process. A sanitizer failure is recorded in
-# the global SANITIZER_FAIL (checked once at final script exit) rather
-# than flipping this scenario's own PASS/FAIL — same separation of
-# concerns as the reference script.
+# Sanitizer-check both endpoints and clear the PID vars so the next
+# scenario's bench_cleanup does not re-kill a reaped process. A sanitizer
+# failure sets SANITIZER_FAIL (checked at exit) instead of failing the
+# scenario.
 finish_scenario() {
     local desc="$1" server_log="$2" client_log="$3"
     stop_and_check_sanitizer "$_BENCH_CLIENT_PID" "${desc} client" "$client_log" \
@@ -432,11 +399,8 @@ _deadline_body() {
     bench_cleanup
     bench_setup_netns
 
-    # Keys cross-checked against src/config.c cfg_keys[] (SEC_MULTIPATH,
-    # SEC_HYBRID) and src/mqvpn_sched_names.h's MQVPN_REINJ_LIST (exact
-    # accepted string is "deadline"). Both sides share one INI, mirroring
-    # tests/test_e2e_hybrid_h2.sh's INI_STREAM (server-only EgressAllow is
-    # harmless to also load on the client).
+    # One INI for both sides ("deadline" is the exact MQVPN_REINJ_LIST
+    # string). The server-only EgressAllow is harmless on the client.
     cat >"$ini" <<EOF
 [Multipath]
 Reinjection = deadline
@@ -470,11 +434,9 @@ EOF
         return 1
     fi
 
-    # Baseline shaping BEFORE the tunnel comes up: path 0 (idx 0) is the
-    # lower-RTT leg, so the stream lane's MinRTT fallback (AGENTS.md:
-    # "hybrid TCP lane is scheduled by MinRTT, not by WLB — by
-    # construction") prefers it. Rate-limited so a 16 MiB download takes
-    # long enough to degrade mid-transfer, not so fast it finishes first.
+    # Shape before the tunnel comes up: path 0 has the lower RTT, so the
+    # stream lane's MinRTT scheduling prefers it. The rate cap keeps a 16 MiB
+    # download running long enough to degrade it mid-transfer.
     local baseline_a="delay 5ms rate 12mbit"
     local baseline_b="delay 8ms rate 12mbit"
     apply_path_netem 0 "$baseline_a"
@@ -505,13 +467,9 @@ EOF
     fi
     echo "  deadline: marker present on both ends: OK"
 
-    # Download -> mid-transfer degrade -> sample reinject_tx_bytes, in a
-    # bounded 2-attempt retry. Arming a lateness-triggered reinjection path
-    # is inherently timing sensitive (scheduling jitter on a busy CI runner
-    # can let a transfer finish, or finish reinjecting, before/after the
-    # sample point); a single-shot version is the likeliest flake in this
-    # file, so a failed arming attempt restores the baseline netem on path
-    # 0 and retries once before failing the scenario.
+    # Download, degrade mid-transfer, sample reinject_tx_bytes; up to 2
+    # attempts. Arming is timing-sensitive on a busy runner, so a failed
+    # attempt restores path 0's baseline netem and retries once.
     local max_bytes=0
     local armed=0
     local attempt
@@ -522,10 +480,9 @@ EOF
             sleep 1
         fi
 
-        # Per-attempt baseline: the counter is cumulative across the
-        # connection, so without a baseline, attempt 2 could false-pass on
-        # attempt 1's bytes. A failed/unparseable capture fails the ATTEMPT
-        # (substituting 0 would resurrect the same false-pass).
+        # The counter is cumulative over the connection, so compare against
+        # this attempt's baseline. A failed capture fails the attempt
+        # (treating it as 0 could false-pass on attempt 1's bytes).
         local baseline_resp baseline_bytes
         if ! baseline_resp=$(ctrl_local '{"cmd":"get_status"}'); then
             echo "  deadline attempt ${attempt}: baseline capture failed; failing attempt" >&2
@@ -538,10 +495,8 @@ EOF
         fi
         if (( baseline_bytes < 0 )); then baseline_bytes=0; fi  # -1 = no paths yet
 
-        # Download in the background (server -> client bytes, by
-        # construction of an HTTP GET response body), then degrade the
-        # ACTIVE path (idx 0) mid-transfer so its in-flight stream data
-        # goes late and arms deadline reinjection onto path 1.
+        # Download in the background, then degrade path 0 so its in-flight
+        # stream data goes late and gets reinjected onto path 1.
         local dl_out="${LOG_DIR}/deadline_download_attempt${attempt}.bin"
         ip netns exec "$NS_CLIENT" curl -s --max-time 90 -o "$dl_out" \
             "http://${HTTP_TARGET_IP}:${http_target_port}/payload.bin" &
@@ -563,10 +518,9 @@ EOF
         fi
         echo "  deadline attempt $attempt: download completed byte-identical under path-A degradation"
 
-        # Sample reinject_tx_bytes WHILE paths are still live — the client
-        # is still connected at this point, so no path has dropped out of
-        # the get_status snapshot yet. Armed only if this SAME attempt's
-        # post-download counter exceeds its own pre-download baseline.
+        # Sample while the client is still connected (paths still in the
+        # snapshot). Armed only if the counter grew past this attempt's
+        # baseline.
         local resp
         resp=$(ctrl_local '{"cmd":"get_status"}') || continue
         max_bytes=$(max_reinject_tx_bytes "$resp")

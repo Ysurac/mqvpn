@@ -8,71 +8,53 @@
 # through a transport ops table (include/libmqvpn.h, ABI 3); every receive is
 # pushed in by the platform. This gate keeps it that way.
 #
-# What it enforces, exactly:
+# What it enforces:
 #
-#  1. Core sources - the RESOLVED source list of the mqvpn_lib target, which
-#     CMake writes to <build-dir>/mqvpn_lib_sources.txt at configure time so
-#     that the conditional appends (the hybrid lane files) are included - must
-#     contain none of:
+#  1. Core sources - the resolved mqvpn_lib source list CMake writes to
+#     <build-dir>/mqvpn_lib_sources.txt (so the hybrid lane files count) -
+#     must contain none of:
 #       * sendto|sendmsg|sendmmsg|recvfrom|recvmsg|recvmmsg|
 #         setsockopt|getsockopt|socket|close   immediately followed by `(`
 #       * the bare token SOCKET, UDP_SEGMENT or UDP_GRO
 #       * an #include of a bind header (udp_offload.h, bind/posix_offload.h,
 #         mqvpn_bind_posix.h, mqvpn_bind_winsock.h) in either delimiter,
 #         "..." or <...> - the core is bind-agnostic
-#     Exclusions, these two and no others:
+#     Exclusions, only these two:
 #       src/bind/*                the bundled transport implementations
 #       src/hybrid/tcp_egress.c   the server egress lane owns its TCP sockets
 #                                 (out of scope by design; see AGENTS.md)
-#     The other hybrid files are NOT excluded, so a regression there is caught.
-#     A listed source that is missing, or an entry with a stray CR, is itself
-#     a failure: the list has to describe the tree it is scanned against.
+#     A listed source that is missing, or an entry with a stray CR, fails.
 #
 #  2. Public header - include/libmqvpn.h must not contain the token SOCKET,
-#     and no `int fd` / `int tun_fd` parameter unless one of
-#     egress_fd_register, egress_fd_unregister,
-#     mqvpn_server_on_egress_fd_ready or mqvpn_client_set_tun_active appears
-#     on that line or within the two lines above it. The first three are the
-#     hybrid egress API (out of scope); tun_fd is a platform-owned TUN
-#     descriptor the core discards. The lookback exists because these are
-#     real declarations that clang-format wraps at ColumnLimit: a parameter
-#     can legitimately sit on a continuation line, away from its function
-#     name.
+#     nor an `int fd` / `int tun_fd` parameter unless egress_fd_register,
+#     egress_fd_unregister, mqvpn_server_on_egress_fd_ready (hybrid egress,
+#     out of scope) or mqvpn_client_set_tun_active (a TUN fd the core
+#     discards) is on that line or the two above (clang-format wraps them).
 #
-# The subject of the scan is the source tree the BUILD DIR was configured
-# from (CMAKE_HOME_DIRECTORY in its CMakeCache.txt), not whatever repository
-# the caller happens to stand in; `git rev-parse --show-toplevel` and then
-# the script's own location are only fallbacks. The tree actually scanned is
-# printed on every run.
+# The scanned tree is the one the build dir was configured from
+# (CMAKE_HOME_DIRECTORY), falling back to the git toplevel, then the
+# script's location. It is printed on every run.
 #
-# Deliberate limits, so the header claim stays exactly as large as the check:
-#   * Comments match too. A comment is where the next sendto() starts.
-#   * Word-boundary regexes, so XQC_SOCKET_EAGAIN, cb_write_socket( and
+# Limits:
+#   * Comments match too, on purpose.
+#   * Word boundaries, so XQC_SOCKET_EAGAIN, cb_write_socket( and
 #     xqc_conn_close( do NOT match.
-#   * It is a token gate, not a semantic one: I/O reached through a macro or
-#     a function pointer is invisible to it.
-#   * The subject is the library target only. Files that belong to the CLI
-#     targets - e.g. src/platform/posix/path_table.c (the platform's socket
-#     factory) and src/config.c - are outside "core" by construction and are
-#     not scanned. This is not a whole-src/ sweep.
-#   * The header check matches the literal spellings `int fd` and `int tun_fd`.
-#     A descriptor smuggled in as `int *fd`, `int sock` or inside a struct is
-#     not caught; only review is.
-#   * The two-line lookback trades a little strictness for not going red on a
-#     reflow: a NEW fd parameter added within two lines of an allow-listed
-#     declaration would be accepted. Widening it would trade the other way.
-#   * A run that scans zero files, or that cannot read a file it was told to
-#     scan, is "cannot run" - never a pass.
+#   * A token gate: I/O through a macro or function pointer is invisible.
+#   * Only the library target; CLI files such as
+#     src/platform/posix/path_table.c and src/config.c are not core.
+#   * Only the literal `int fd` / `int tun_fd`; `int *fd`, `int sock` or a
+#     struct member is left to review.
+#   * A new fd parameter within two lines of an allowed declaration passes.
+#   * Scanning zero files or failing to read one is "cannot run", not a pass.
 #
 # Exit status: 0 clean, 1 violation(s) reported, 2 cannot run.
 set -euo pipefail
 
 HDR_FD_LOOKBACK=2
 
-# grep with its exit status inspected. `if grep ...; then` folds "no match"
-# (1) and "cannot read the file" (>= 2) into the same false, which would
-# score an unreadable core source as clean; that is a vacuous pass, so an
-# I/O error is fatal instead. Sets GREP_OUT; returns 0 on match, 1 on none.
+# grep whose read errors (status >= 2) are fatal instead of "no match", so an
+# unreadable file never scores clean. Sets GREP_OUT; returns 0 on match, 1 on
+# none.
 GREP_OUT=
 grep_checked() {
     local file=$1
@@ -92,9 +74,8 @@ grep_checked() {
 BUILD_DIR=${1:-build}
 LIST="$BUILD_DIR/mqvpn_lib_sources.txt"
 
-# -f before -r: a directory is readable but is not a source list, and an
-# unreadable file must not fall through to the redirect below, where `set -e`
-# would turn it into a bare rc=1 outside the documented exit contract.
+# -f, then -r: a directory is not a list, and an unreadable one would exit 1
+# under `set -e` instead of 2.
 if [ ! -f "$LIST" ]; then
     echo "sansio-gate: source list not found: $LIST (cwd $PWD)"
     echo "sansio-gate: configure the build first, e.g. cmake -S . -B $BUILD_DIR"
@@ -105,19 +86,14 @@ if [ ! -r "$LIST" ]; then
     exit 2
 fi
 
-# Absolutise the list before the cd below, so a relative <build-dir> keeps
-# meaning what it meant on the command line no matter where we are invoked
-# from.
+# Absolute before the cd below, so a relative <build-dir> still resolves.
 list_dir=$(cd -- "$(dirname -- "$LIST")" && pwd -P) || {
     echo "sansio-gate: cannot resolve the directory of $LIST"
     exit 2
 }
 LIST="$list_dir/$(basename -- "$LIST")"
 
-# Which tree to scan. The build dir knows: CMake records the source dir it
-# was configured from, and that is the tree whose file list we are holding.
-# Deriving it from the caller's cwd instead would scan a different checkout
-# than the one the list describes.
+# The tree the list describes is the one CMake configured from, not the cwd.
 CACHE="$list_dir/CMakeCache.txt"
 REPO_ROOT=
 root_from=
@@ -127,9 +103,8 @@ if [ -r "$CACHE" ]; then
         root_from="CMAKE_HOME_DIRECTORY in $CACHE"
     fi
 fi
-# Fallback 1: the caller's repository. Checked rather than interpolated bare -
-# unchecked it either aborts with git's own 128 (outside the documented 0/1/2)
-# or, wrapped in a `cd`, silently makes the cwd the "repo root".
+# Fallback 1: the caller's repository, checked so a git failure does not exit
+# 128 or make the cwd the root.
 if [ -z "$REPO_ROOT" ]; then
     REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || true)
     if [ -n "$REPO_ROOT" ]; then
@@ -168,9 +143,7 @@ rc=0
 checked=0
 excluded=0
 
-# `|| [ -n "$src" ]`: read returns false on a final line with no terminating
-# newline, and the body must still run for it - otherwise the last entry of a
-# list written without a trailing newline is silently never scanned.
+# `|| [ -n "$src" ]`: also scan a last line without a trailing newline.
 while IFS= read -r src || [ -n "$src" ]; do
     [ -n "$src" ] || continue
     case "$src" in
@@ -229,9 +202,8 @@ if grep_checked "$HDR" -nE '\bint (fd|tun_fd)\b'; then
     fd_matches=$GREP_OUT
 fi
 if [ -n "$fd_matches" ]; then
-    # A window per hit rather than `grep | grep -v` over single lines: the
-    # allow-listed declarations are wrapped at ColumnLimit, so the function
-    # name can sit up to HDR_FD_LOOKBACK lines above its own parameter.
+    # A window per hit: a wrapped declaration's name can sit up to
+    # HDR_FD_LOOKBACK lines above its parameter.
     while IFS= read -r m; do
         ln=${m%%:*}
         start=$((ln > HDR_FD_LOOKBACK ? ln - HDR_FD_LOOKBACK : 1))

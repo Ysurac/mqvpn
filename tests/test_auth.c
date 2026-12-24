@@ -320,10 +320,7 @@ test_ct_compare_prefix(void)
 static void
 test_genkey_format_and_uniqueness(void)
 {
-    /* Primary: both outputs have correct format (44-char valid base64).
-     * Secondary (informational): they should differ.  Collision probability
-     * is 2^-256 so this never flakes in practice, but we log instead of
-     * failing to keep CI deterministic. */
+    /* Format is asserted; two equal keys (p = 2^-256) are only logged. */
     char buf1[128], buf2[128];
     int ret1 = capture_genkey(buf1, sizeof(buf1));
     int ret2 = capture_genkey(buf2, sizeof(buf2));

@@ -12,12 +12,8 @@
 #include "libmqvpn.h"
 #include <xquic/xquic.h>
 
-/* Look up xquic per-path metrics by path_id in a stats snapshot.
- *
- * xqc_conn_stats_t.paths_info is a dynamically allocated buffer of
- * paths_info_count entries (xquic PR3 §4.3 Rev 4). Returns NULL if
- * path_id is not found. Read-only — caller may inspect any pm->* field
- * but must not write through the pointer. */
+/* Find path_id's metrics in a stats snapshot (paths_info has
+ * paths_info_count entries). NULL if not found. Read-only. */
 static inline const xqc_path_metrics_t *
 xqc_find_path_metrics(const xqc_conn_stats_t *stats, uint64_t path_id)
 {

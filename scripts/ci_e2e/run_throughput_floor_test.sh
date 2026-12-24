@@ -5,11 +5,9 @@
 #
 # Runs the WLB scheduler over a 2-path netem topology and asserts:
 #   1. single-path throughput is sane    (catches gross tunnel breakage)
-#   2. multipath >= 0.8 × single-path    (catches the class of bugs where
-#                                          multi tanks below single — e.g.
-#                                          the get_interest stability-timer
-#                                          extend bug that pinned the
-#                                          libevent tick 30 seconds out)
+#   2. multipath >= 0.8 × single-path    (catches bugs where multi tanks
+#                                          below single, e.g. a libevent
+#                                          tick scheduled far too late)
 #
 # Topology:
 #   Path A:  300 Mbps / 10 ms one-way
@@ -17,12 +15,9 @@
 #   Sum cap ≈ 380 Mbps; healthy multi gain ~+5..+15% over single.
 #   Regression signature: multi at ~0.3 × single (3-4x throughput drop).
 #
-# The ratio assertion is build-type invariant: ASan/UBSan slow single and
-# multi uniformly, so the regression ratio is preserved. The absolute
-# floor (60 Mbps) is generous enough that even a sanitizer build clears
-# it on a healthy binary, while a regressed build (~25 Mbps multi under
-# ASan) trips it. CI nevertheless runs this only in the release netns-tests
-# job to keep the assertion margins wide.
+# The ratio holds across build types (ASan/UBSan slow single and multi
+# alike), and the 60 Mbps floor clears even a sanitizer build of a healthy
+# binary. CI still runs this only in the release netns-tests job, for margin.
 #
 # Runtime: ~35 seconds (netns/cert setup + one 10s iperf3 single + one
 # 10s iperf3 multi + teardown).
@@ -85,13 +80,10 @@ NETEM_B="delay 30ms rate 80mbit"
 IPERF_DURATION=10
 IPERF_STREAMS=4
 
-# Floor thresholds. Healthy on this machine sees single ~260 Mbps and
-# multi ~280 Mbps. The regression we are guarding against produced
-# multi ~84 Mbps (single unchanged). The ratio assertion is what
-# actually catches the regression class (healthy ~1.08 vs regressed
-# ~0.32 — wide margin against either floor). The absolute floors are
-# only a sanity check; relax them to ~30 if a noisy CI runner trips
-# them on a healthy build.
+# Healthy: single ~260 Mbps, multi ~280 Mbps (ratio ~1.08); the guarded
+# regression gave multi ~84 Mbps (~0.32). The ratio catches it; the
+# absolute floors are a sanity check (relax to ~30 if a noisy runner trips
+# them on a healthy build).
 FLOOR_SINGLE_MBPS=60
 FLOOR_MULTI_MBPS=60
 FLOOR_MULTI_OVER_SINGLE_RATIO=0.8
@@ -170,10 +162,9 @@ setup_topology() {
     ip netns exec "$NS_CLIENT" ip link set lo up
     ip netns exec "$NS_SERVER" ip link set lo up
 
-    # Same rp_filter relaxation + lo /32 pattern as ci_bench_aggregate.sh, so
-    # Path B traffic destined to SERVER_ADDR (owned by veth-a1) is accepted
-    # when it arrives on veth-b1. See scripts/ci_benchmarks/ci_bench_env.sh
-    # for the long-form rationale.
+    # rp_filter relaxation + lo /32, as in ci_bench_aggregate.sh, so Path B
+    # traffic to SERVER_ADDR (owned by veth-a1) is accepted on veth-b1 (see
+    # scripts/ci_benchmarks/ci_bench_env.sh).
     ip netns exec "$NS_SERVER" sysctl -w net.ipv4.ip_forward=1 >/dev/null
     for iface in all default lo "$VETH_A1" "$VETH_B1"; do
         ip netns exec "$NS_SERVER" \
@@ -252,11 +243,8 @@ wait_tunnel() {
     return 1
 }
 
-# Run one iperf3 TCP DL run and print Mbps as a single number to stdout.
-# The `|| true` on the client and the silenced `wait` are intentional:
-# garbage JSON or a torn-down server feed into the python parser which
-# returns 0.0, letting the throughput-floor assert step fail cleanly
-# rather than the script aborting under `set -e`.
+# One iperf3 TCP DL run; prints Mbps. A failed client or bad JSON yields
+# 0.0 so the floor assertion fails cleanly instead of `set -e` aborting.
 run_iperf3_mbps() {
     local json_file
     json_file="$(mktemp)"

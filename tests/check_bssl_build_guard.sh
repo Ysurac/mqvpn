@@ -4,24 +4,16 @@
 #
 # scripts/bssl_build_guard.sh behaviour.
 #
-# Two halves. First, the provenance contract itself (stamp, keep, wipe, loud
-# reject). Second, the two properties that made provenance content-derived
-# rather than `git rev-parse HEAD`:
+# Covers the provenance contract (stamp, keep, wipe, loud reject) and why it is
+# content-derived rather than `git rev-parse HEAD`:
+#   - a tree with no git metadata must work (`tar --exclude=.git` drops a
+#     submodule's gitlink file; android-repro.yml and release tarballs build
+#     from such trees).
+#   - a modified source tree must invalidate the build dir (rev-parse would
+#     report the clean pin).
 #
-#   - a tree with no git metadata must still work. A submodule's .git is a
-#     gitlink FILE, so `tar --exclude=.git` drops it; that is what
-#     android-repro.yml builds from and what a release tarball looks like. The
-#     commit-based guard aborted there ("fatal: not a git repository") and took
-#     the whole build with it.
-#   - a MODIFIED source tree must invalidate the build dir. The commit-based
-#     guard could not see this at all: rev-parse reports the committed
-#     revision, so archives built from a patched tree were stamped as if they
-#     came from the clean pin.
-#
-# Throwaway trees in a temp dir — no submodules, no network, no BoringSSL
-# build. Functions are called the way the consumers call them (sourced, under
-# `set -e`), because there "returns nonzero" and "aborts the build" are the
-# same event and only the second is observable to a user.
+# Throwaway trees in a temp dir: no submodules, network or BoringSSL build.
+# Functions are sourced and called under `set -e`, as the consumers do.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 GUARD="$ROOT/scripts/bssl_build_guard.sh"
@@ -116,8 +108,7 @@ else
 fi
 
 # ── 2. no git metadata (the android-repro / tarball case) ─────────────────
-# Nothing here is a git repo: make_src never runs `git init`. The old guard
-# aborted at this point.
+# Nothing here is a git repo: make_src never runs `git init`.
 src="$(make_src src2)"
 bdir="$(make_build_dir build2)"
 
@@ -146,8 +137,7 @@ else
 fi
 
 # ── 3. a modified source invalidates the build dir ────────────────────────
-# The property `git rev-parse HEAD` cannot have: this edit is uncommitted, so
-# a commit-based stamp would still read as a match.
+# This edit is uncommitted, so a commit-based stamp would still match.
 echo "int ssl_patched(void);" >> "$src/ssl.h"
 rc="$(run_guarded bssl_guard_build_dir "$src" "$bdir")"
 if [ "$rc" -ne 0 ]; then
@@ -170,10 +160,8 @@ else
 fi
 
 # ── 4. the digest ignores what android-repro deliberately varies ──────────
-# Two copies of one source, differing in mtimes, ownership bits we can change
-# unprivileged (mode), and directory-entry order, must stamp identically —
-# otherwise the reproducibility gate's two trees would disagree about their
-# own source.
+# Two copies differing in mtimes, mode and directory-entry order must stamp
+# identically, or the reproducibility gate's two trees would disagree.
 a="$(make_src copyA)"
 b="$WORK/copyB"
 mkdir -p "$b"
@@ -189,14 +177,10 @@ else
 fi
 
 # ── 5. build dirs INSIDE the source tree ──────────────────────────────────
-# build.sh puts its build dir at boringssl/build and ios/build-ios.sh at
-# boringssl/build-ios; only scripts/build_android.sh builds out of tree. The
-# cases above all used a sibling build dir, i.e. the out-of-tree layout only,
-# and so missed the in-tree one entirely: a digest that walks into the build
-# dir also walks over the stamp file living there, so the stamp is false the
-# moment it is written. That shipped — the iOS CI job failed at
-# `build-ios.sh mqvpn` with "build dir is stale or unstamped", and every
-# build.sh run silently re-built BoringSSL from scratch.
+# build.sh builds in boringssl/build and ios/build-ios.sh in
+# boringssl/build-ios (only scripts/build_android.sh builds out of tree). A
+# digest that walked into the build dir would cover its own stamp file, so the
+# stamp would be stale as soon as it was written.
 src="$(make_src src5)"
 bdir="$(make_build_dir src5/build-ios)"
 
@@ -214,9 +198,8 @@ else
     fi
 fi
 
-# A second in-tree build dir (build.sh's, next to the iOS one) must not
-# invalidate this one — otherwise two consumers on one machine wipe each
-# other's BoringSSL build on every run.
+# A second in-tree build dir must not invalidate this one, or two consumers on
+# one machine wipe each other's build.
 other="$(make_build_dir src5/build)"
 echo "more output" > "$other/extra.o"
 rc="$(run_guarded bssl_verify_build_dir "$src" "$bdir")"
@@ -227,13 +210,10 @@ else
     ok "a sibling in-tree build dir does not invalidate the stamp"
 fi
 
-# The exclusion must stay as narrow as the consumers require. Anything wider
-# drops real source from provenance, and the guard then reports a match across
-# a pin bump that only touched the dropped files — the "the bump never landed"
-# failure it exists to prevent. Two ways to get that wrong, one case each:
-# excluding by NAME would take BoringSSL's real util/build/ source dir with it,
-# and a './build*' wildcard would take any top-level dir upstream adds under
-# that prefix.
+# The exclusion must stay narrow: a wider one drops real source from the
+# digest, so a pin bump touching only those files would read as a match.
+# Excluding by name would drop BoringSSL's util/build/; a './build*' wildcard
+# would drop any new top-level dir with that prefix.
 for probe in util/build build-support; do
     mkdir -p "$src/$probe"
     echo "package build" > "$src/$probe/build.go"

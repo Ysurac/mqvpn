@@ -4,34 +4,26 @@
 # shellcheck shell=bash
 # RTMP bench helpers layered on the SRT bench netns foundation.
 # Source this file; do not execute. Caller must set: MQVPN, WORK_DIR, PSK.
-# See docs: RTMP arms use product-default scheduler/CC (no --scheduler/--cc
-# overrides): the hybrid stream lane is MinRTT by construction, and the
-# datagram arm deliberately shows default WLB flow-pinning behaviour.
+# RTMP arms use the default scheduler and CC: the hybrid stream lane is
+# MinRTT by construction, and the datagram arm shows default WLB pinning.
 
 # shellcheck source=scripts/benchmark_srt_common.sh
 . "$(dirname "${BASH_SOURCE[0]}")/benchmark_srt_common.sh"
 
 RTMP_PORT=1935
-# Single source of truth for the module path — used by write_nginx_conf's
-# load_module AND both drivers' preflight checks (they source this file
-# first), so the two can never drift.
+# Used by write_nginx_conf's load_module and both drivers' preflight.
 NGINX_RTMP_MODULE=/usr/lib/nginx/modules/ngx_rtmp_module.so
-# Stream-lane egress target for the mqvpn arms. MUST be outside the tunnel
-# subnet: the server egress ACL rejects tunnel-subnet targets BEFORE
-# EgressAllow is consulted (src/hybrid/tcp_egress.c,
-# svr_tcp_egress_acl_decide — same constraint, and same 10.222 lo-alias
-# pattern, as tests/test_e2e_hybrid_h2.sh). Both mqvpn arms publish to this
-# alias for target parity; direct-a publishes to the raw path-A address.
+# Stream-lane egress target for the mqvpn arms. Must be outside the tunnel
+# subnet, which svr_tcp_egress_acl_decide rejects before EgressAllow (as in
+# tests/test_e2e_hybrid_h2.sh). direct-a publishes to the path-A address.
 RTMP_TARGET_IP=10.222.0.1
 TUN_DEV=mqvpn0
 INGEST_PID=""
 SAMPLER_PID=""
 FLAP_PID=""
 
-# write_rtmp_inis — one INI per mqvpn arm, passed to BOTH sides (EgressAllow
-# is only meaningful on the server; harmless on the client). Format mirrors
-# tests/test_e2e_hybrid_h2.sh (keys cross-checked against src/config.c).
-# NOTE: EgressAllow's subnet below must stay in sync with RTMP_TARGET_IP.
+# write_rtmp_inis — one INI per mqvpn arm, passed to both sides (EgressAllow
+# matters only on the server). Keep EgressAllow in step with RTMP_TARGET_IP.
 write_rtmp_inis() {
     cat >"${WORK_DIR}/hybrid-stream.conf" <<EOF
 [Hybrid]
@@ -143,13 +135,9 @@ write_nginx_conf() {
     mkdir -p "$dir/dvr" "$dir/nginx-logs" "$dir/nginx-prefix"
     cat >"$dir/nginx.conf" <<EOF
 load_module ${NGINX_RTMP_MODULE};
-# Workers must stay root: they default to an unprivileged user (nobody
-# with this build — no --user configure flag; www-data only when the
-# distro conf sets it), which cannot traverse into ~/... (Ubuntu ships
-# /home/USER as 750), so the record module fails with "record: failed to
-# open file ... (13: Permission denied)" even when the dvr dir itself is
-# 0777 (observed). Bench-only conf inside the bench netns; the usual
-# privilege-drop rationale does not apply — never reuse this conf outside.
+# Workers stay root: the default unprivileged user cannot enter a 750 home
+# directory, so recording fails with EACCES. Bench netns only; never reuse
+# this conf elsewhere.
 user root;
 error_log "$dir/nginx-logs/error.log" info;
 pid "$dir/nginx.pid";
@@ -173,8 +161,7 @@ EOF
 # start_ingest <cell-dir> — nginx in NS_SERVER, waits for the listen socket
 start_ingest() {
     local dir
-    # absolute path required: nginx resolves a relative -c against the -p
-    # prefix (observed: prefix + relative conf path concatenated → ENOENT)
+    # Absolute: nginx resolves a relative -c against the -p prefix.
     dir="$(readlink -f "$1")"
     write_nginx_conf "$dir"
     ip netns exec "$NS_SERVER" nginx -c "$dir/nginx.conf" -p "$dir/nginx-prefix" \
@@ -183,7 +170,7 @@ start_ingest() {
     local i
     # shellcheck disable=SC2034  # loop counter only; the bound (40 tries) is the point
     for i in $(seq 1 40); do
-        # awk reads ss output to EOF — safe under pipefail (G19)
+        # awk reads ss output to EOF, so no SIGPIPE under pipefail
         if ip netns exec "$NS_SERVER" ss -ltn 2>/dev/null \
             | awk -v p=":${RTMP_PORT}\$" '$4 ~ p {found=1} END {exit !found}'; then
             return 0
@@ -245,9 +232,8 @@ stop_flv_sampler() {
 # Recipe from scripts/ci_e2e/run_admin_down_test.sh: admin down + addr flush
 # (platform treats as immediate path drop), restore = up + addr re-add.
 # netem qdisc survives down/up (attached to the device).
-# NOTE: the subshell inherits set -e — if the down half fails, the up half
-# is skipped and bench-a0 stays down. The tier-1 driver's post-cell restore
-# (ip link set up + ip addr replace) is the recovery for that case; keep it.
+# The subshell inherits set -e, so a failed down skips the up; the tier-1
+# driver's post-cell restore covers that.
 
 # schedule_flap <down-at-s> <up-at-s> <flap-log>
 schedule_flap() {
@@ -276,9 +262,8 @@ wait_flap() {
     FLAP_PID=""
 }
 
-# stop_flap — kill + wait + reset FLAP_PID (symmetric with stop_ingest /
-# stop_flv_sampler), for snappy abort cleanup instead of waiting out the
-# scheduled up-time.
+# stop_flap — kill, wait and reset FLAP_PID, so an abort need not wait for
+# the scheduled up-time.
 stop_flap() {
     if [ -n "$FLAP_PID" ]; then
         kill "$FLAP_PID" 2>/dev/null || true
@@ -346,10 +331,8 @@ run_publisher() {
             cur=$(progress_out_time_us "$prog")
             printf '%s,%s\n' "$(date +%s.%3N)" "$cur" >>"$lagcsv"
             if [ "$cur" -gt "$last_out" ]; then
-                # ok_since = FIRST advance; deliberately not reset on later
-                # stalls ("advanced ≥3s after first advance"). Against the
-                # 10 s watchdog at 0.5 s polling this cannot materially
-                # miscount; keep the definition in sync with rtmp_analyze.py.
+                # ok_since = first advance, not reset on later stalls. Keep
+                # in step with rtmp_analyze.py.
                 if [ "$ok_since" -lt 0 ]; then ok_since=$SECONDS; fi
                 if [ "$session" -gt 1 ] && [ "$confirmed" -eq 0 ] \
                    && [ $((SECONDS - ok_since)) -ge "$RECONNECT_CONFIRM_S" ]; then
@@ -367,9 +350,8 @@ run_publisher() {
             fi
         done
         if [ "$SECONDS" -ge "$end" ] && kill -0 "$fpid" 2>/dev/null; then
-            # TERM, poll up to 5s, then KILL — ffmpeg blocked in a socket
-            # write can ignore TERM; unbounded wait hangs the whole matrix
-            # (same pattern as kill_vpn in benchmark_srt_common.sh).
+            # TERM, poll up to 5s, then KILL: ffmpeg blocked in a write can
+            # ignore TERM.
             kill "$fpid" 2>/dev/null || true
             local deadline=$((SECONDS + 5))
             while kill -0 "$fpid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do

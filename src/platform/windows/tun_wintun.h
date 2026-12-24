@@ -32,7 +32,7 @@
 typedef struct _WINTUN_ADAPTER *WINTUN_ADAPTER_HANDLE;
 typedef struct _TUN_SESSION *WINTUN_SESSION_HANDLE;
 
-/* mqvpn_tun_write() returns this when the ring is full. */
+/* mqvpn_tun_win_write() returns this when the ring is full. */
 #  define MQVPN_TUN_EAGAIN (-2)
 
 typedef struct {

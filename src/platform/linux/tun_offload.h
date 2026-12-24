@@ -7,16 +7,11 @@
 /*
  * Userspace half of the Linux TUN offloads (IFF_VNET_HDR + TUNSETOFFLOAD).
  *
- * With TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6 (and TUN_F_USO4 | TUN_F_USO6 on
- * kernels that accept them) the kernel hands the TUN reader TCP segmentation
- * super-packets of up to 64 KiB and leaves transport checksums unfinished
- * (partial checksum), each packet prefixed by a struct virtio_net_hdr. The
- * functions here finish the checksums and cut a super-packet into MTU-sized
- * IP packets, so everything behind the TUN read (MASQUE framing, the reorder
- * stamp, the datagram send) still sees one ordinary IP packet at a time and
- * the wire format does not change.
- *
- * Pure functions on memory, no I/O: unit-testable without root or a TUN.
+ * With TUN_F_CSUM and TSO (and USO where accepted) the kernel hands the TUN
+ * reader super-packets of up to 64 KiB with partial checksums, each behind a
+ * struct virtio_net_hdr. These functions finish the checksums and cut them
+ * into MTU-sized IP packets, so everything after the TUN read still sees one
+ * ordinary IP packet at a time. Pure functions, no I/O.
  */
 
 #include <stddef.h>
@@ -63,27 +58,20 @@ int mqvpn_gso_begin(mqvpn_gso_iter_t *it, const uint8_t *pkt, size_t len,
 int mqvpn_gso_next(mqvpn_gso_iter_t *it, uint8_t *out, size_t out_cap);
 
 /*
- * Receive side: TCP and UDP GRO. Packets headed for the TUN are held briefly
- * and consecutive data segments of one flow are merged into a single
- * super-packet that the kernel receives with a virtio_net_hdr
- * (VIRTIO_NET_HDR_GSO_TCPV4/6, partial checksum), the same shape a NIC GRO
- * produces. Once mqvpn_gro_set_udp() allows it, consecutive UDP datagrams of
- * one flow with the same payload size (the last one may be shorter) are
- * merged the same way into a VIRTIO_NET_HDR_GSO_UDP_L4 packet, which a socket
- * with UDP_GRO receives whole and the kernel splits back into the same
- * datagrams for any other socket or for forwarding. Pure ACKs are held
- * the same way, and one that a later cumulative ACK of its flow makes
- * redundant (same headers and options, ACK number strictly ahead) is replaced
- * by it, so a burst of ACKs reaches the kernel as one, as from a receiver
- * that ACKs each GRO packet once; duplicate ACKs and window updates are all
- * delivered. Each push() may emit packets through the callback; flush() must
- * run before the caller returns to its event loop. Order within a flow is
- * preserved: a packet that cannot join what its flow holds flushes it first.
+ * Write side: TCP and UDP GRO. Consecutive data segments of one flow headed
+ * for the TUN are merged into one super-packet with a virtio_net_hdr
+ * (GSO_TCPV4/6, partial checksum), as a NIC GRO produces. With
+ * mqvpn_gro_set_udp(), same-size UDP datagrams of one flow (the last may be
+ * shorter) merge into a GSO_UDP_L4 packet, which the kernel splits back for
+ * a socket without UDP_GRO or when forwarding. A pure ACK made redundant by a later
+ * cumulative ACK of its flow (same headers and options, ACK number ahead) is replaced by
+ * it; duplicate ACKs and window updates are all delivered. Order within a
+ * flow is preserved. push() may emit through the callback; flush() must run
+ * before returning to the event loop.
  *
- * Inner checksums are not verified here (QUIC already authenticates the
- * packet), so a coalesced packet is accepted even if its own TCP checksum was
- * wrong; packets that are not merged are written untouched and checked by the
- * kernel as before.
+ * Inner checksums are not verified (QUIC authenticates the packet), so a
+ * merged packet is accepted even if a segment's TCP checksum was wrong;
+ * packets that are not merged are written untouched for the kernel to check.
  */
 typedef struct mqvpn_gro mqvpn_gro_t;
 

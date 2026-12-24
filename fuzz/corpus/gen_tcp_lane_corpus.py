@@ -42,10 +42,7 @@ def tcp_hdr(sport, dport, seq, ack, flags, src, dst, win=8192, data=b""):
     hdr = struct.pack("!HHIIHHHH", sport, dport, seq, ack, doff_res_flags,
                       win, 0, 0)
     if len(src) == 16:
-        # IPv6 pseudo-header (RFC 8200 §8.1): src(16) + dst(16) + u32
-        # upper-layer packet length + 3 zero bytes + u8 next header (TCP=6).
-        # "3x" is struct padding (no argument consumed), giving the 3 zero
-        # bytes the pseudo-header format requires.
+        # IPv6 pseudo-header (RFC 8200 §8.1); "3x" is the 3 zero bytes.
         pseudo = src + dst + struct.pack("!I3xB", len(hdr) + len(data), 6)
     else:
         # IPv4 pseudo-header (RFC 793 §3.1): src(4) + dst(4) + zero(1) +
@@ -60,11 +57,7 @@ def udp_hdr(sport, dport, data):
 
 
 def ip6_hdr(next_header, payload_len, src, dst, hop_limit=64):
-    # Fixed 40-byte IPv6 header (RFC 8200 §3): version(4)/traffic
-    # class(8)/flow label(20) packed into one u32, then payload length,
-    # next header, hop limit, and the two 16-byte addresses. Version=6,
-    # traffic class=0, flow label=0 — no extension headers (next_header is
-    # the BASE next header, e.g. 6 for TCP directly after this header).
+    # Fixed 40-byte IPv6 header (RFC 8200 §3), no extension headers.
     ver_tc_fl = 6 << 28
     return struct.pack("!IHBB16s16s", ver_tc_fl, payload_len, next_header,
                        hop_limit, src, dst)

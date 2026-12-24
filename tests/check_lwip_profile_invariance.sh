@@ -16,13 +16,9 @@ dump() {
      -include "$ROOT/src/hybrid/lwip_port/lwipopts.h" -x c /dev/null
 }
 
-# Read the whole dump with awk rather than piping it into `grep -q`: grep -q
-# exits the moment it matches, and under `set -o pipefail` a writer that is
-# still filling the pipe then fails the pipeline, so the check reports a
-# missing macro that is in fact present. That is what made this test fail
-# intermittently on macOS — twice on the same commit, naming a different
-# macro each time. Comparing values (not the exact line the preprocessor
-# printed) also stops the check depending on how a toolchain spaces -dM.
+# awk reads the whole dump: `grep -q` exits on the first match, and under
+# pipefail the writer's SIGPIPE then fails the pipeline (an intermittent false
+# "missing macro"). Comparing values also ignores how a toolchain spaces -dM.
 macro_value() {  # $1 = dump, $2 = macro name
   printf '%s\n' "$1" | awk -v name="$2" '
     $1 == "#define" && $2 == name {
@@ -69,7 +65,7 @@ PBUF_POOL_SIZE|64
 TCP_SND_BUF|(2 * 1024 * 1024)
 PINS
 
-# Android keeps the pre-v0.14 pools (flow ceiling 256) but the desktop windows.
+# Android: smaller pools (flow ceiling 256), desktop windows.
 check "Android" "-D__ANDROID__" <<'PINS'
 MQVPN_LWIP_RCV_SCALE|3
 TCP_RCV_SCALE|MQVPN_LWIP_RCV_SCALE
@@ -82,10 +78,9 @@ TCP_SND_BUF|(2 * 1024 * 1024)
 PINS
 
 # The iOS profile must win over __ANDROID__ if both are ever set.
-# MQVPN_LWIP_IOS_RCV_SCALE is pinned to its CONCRETE default (2), not just the
-# symbolic TCP_RCV_SCALE indirection: with only the symbolic pin, bumping the
-# default scale would pass every check in the tree while silently doubling the
-# iOS windows and PBUF ladder against the NE memory ceiling.
+# MQVPN_LWIP_IOS_RCV_SCALE is pinned to its value (2), not only through
+# TCP_RCV_SCALE: raising the default would otherwise pass every check while
+# doubling the iOS windows against the Network Extension memory limit.
 check "iOS" "-DMQVPN_LWIP_IOS_PROFILE" <<'PINS'
 TCP_RCV_SCALE|MQVPN_LWIP_IOS_RCV_SCALE
 MQVPN_LWIP_IOS_RCV_SCALE|2

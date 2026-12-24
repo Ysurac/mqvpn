@@ -3,20 +3,13 @@
 # Copyright (c) 2026 mp0rta and mqvpn contributors
 # run_g_p14_path_abandon_altpath_test.sh -- G-P14: PATH_ABANDON via alt-path.
 #
-# ACTIVE (un-skipped 2026-07-08). Formerly SKIPped on the belief that a netns
-# link-down (drop_path) emits no PATH_ABANDON wire frame. That is false: since
-# commit 0cd4136, drop_path() -> on_platform_path_dropped() calls
-# xqc_conn_close_path() -> xqc_path_immediate_close(), which writes a
-# PATH_ABANDON frame and sends it on a surviving alt-path. This test brings
-# path A down inside the client netns and asserts the server receives
-# PATH_ABANDON for path_id=0 via the alt-path -- exactly the G-P14 scenario.
+# Taking path A's link down in the client netns drops it via drop_path() ->
+# on_platform_path_dropped() -> xqc_conn_close_path(), which writes
+# PATH_ABANDON and sends it on a surviving path. The server must receive
+# PATH_ABANDON for path_id=0 via that alt-path.
 #
-# Confirmed on a real network (0% loss on the survivor, "G-P14 abandon on
-# alt-path" logged and processed by the server). The PR8 test-only
-# remove_path() hook is therefore unnecessary for this scenario.
-#
-# xquic-side helper unit tests xqc_test_mp21_gp14_pick_alt_active_path[_single]
-# still cover the alt-path selection logic; this e2e covers wire emission.
+# xquic's xqc_test_mp21_gp14_pick_alt_active_path[_single] unit tests cover
+# the alt-path choice; this test covers the wire emission.
 #
 # Usage: sudo ./run_g_p14_path_abandon_altpath_test.sh [mqvpn-binary] [--log-level LEVEL]
 

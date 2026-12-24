@@ -69,6 +69,7 @@ typedef struct mgmt_conn {
     struct event *deadline; /* handshake deadline, then drain deadline */
     mgmt_conn_state_t st;
     int draining; /* DRAINING_CLOSE: error line written, waiting for peer EOF */
+    int busy;     /* over the connection limit: counted in rejected_open, not open */
     lnode_t all;  /* listener's connection list */
     lnode_t wq;   /* endpoint's FIFO of connections with a complete line */
 } mgmt_conn_t;
@@ -135,7 +136,10 @@ conn_destroy(mgmt_conn_t *c)
     ln_unlink(&c->all);
     mgmt_conn_closed(c->l->ep->core, &c->st); /* before the connection state goes */
     bufferevent_free(c->bev);                 /* BEV_OPT_CLOSE_ON_FREE closes the fd */
-    c->l->cnt.open--;
+    if (c->busy)
+        c->l->cnt.rejected_open--;
+    else
+        c->l->cnt.open--;
     free(c);
 }
 
@@ -208,6 +212,30 @@ conn_oversized(mgmt_conn_t *c)
     yyjson_mut_doc_free(doc);
     /* Bound the drain even if the peer never reads the error line. */
     tv_from_ms(&tv, ep->lim.drain_deadline_ms);
+    evtimer_add(c->deadline, &tv);
+}
+
+/* Over the connection limit: the busy line, then the same drain as an oversized line,
+ * so the connection stays open until the peer closes it or the drain deadline passes.
+ * Closed earlier, a request the peer sends after the line makes Windows reset the
+ * connection, and the reset discards the line on the peer's side. */
+static void
+conn_busy(mgmt_conn_t *c)
+{
+    mgmt_line_t line = {NULL, 0};
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    struct timeval tv;
+
+    c->busy = 1;
+    c->draining = 1;
+    c->l->cnt.rejected_open++;
+    c->l->cnt.rejected_limit++;
+    log_note(c->l, &c->l->delta_limit);
+    if (doc && mgmt_rpc_error_line(doc, NULL, CMP_E_BUSY, NULL, NULL, &line) == 0)
+        bufferevent_write(c->bev, line.buf, line.len);
+    free(line.buf);
+    yyjson_mut_doc_free(doc);
+    tv_from_ms(&tv, c->l->ep->lim.drain_deadline_ms);
     evtimer_add(c->deadline, &tv);
 }
 
@@ -305,7 +333,8 @@ conn_deadline_cb(evutil_socket_t fd, short what, void *arg)
     conn_destroy(c);
 }
 
-/* Over the connection limit: one best-effort BUSY line, then close. */
+/* Over the connection limit with as many rejected connections still open: one
+ * best-effort BUSY line, then close at once. */
 static void
 reject_busy(mgmt_listener_t *l, evutil_socket_t fd)
 {
@@ -337,6 +366,7 @@ accept_cb(struct evconnlistener *lev, evutil_socket_t fd, struct sockaddr *sa, i
     mgmt_endpoint_t *ep = l->ep;
     mgmt_conn_t *c;
     struct timeval tv;
+    int busy = 0;
     (void)lev;
     (void)sa;
     (void)salen;
@@ -349,8 +379,12 @@ accept_cb(struct evconnlistener *lev, evutil_socket_t fd, struct sockaddr *sa, i
             evconnlistener_disable(x->lev);
     }
     if (l->cnt.open >= ep->lim.max_connections) {
-        reject_busy(l, fd);
-        return;
+        /* the rejected connections still open are bounded the same way */
+        if (l->cnt.rejected_open >= ep->lim.max_connections) {
+            reject_busy(l, fd);
+            return;
+        }
+        busy = 1;
     }
     c = calloc(1, sizeof(*c));
     if (!c) {
@@ -375,11 +409,15 @@ accept_cb(struct evconnlistener *lev, evutil_socket_t fd, struct sockaddr *sa, i
         return;
     }
     ln_push_tail(&l->conns, &c->all);
-    l->cnt.open++;
-    l->cnt.accepted++;
     bufferevent_setcb(c->bev, conn_read_cb, conn_write_cb, conn_event_cb, c);
-    tv_from_ms(&tv, ep->lim.handshake_deadline_ms);
-    evtimer_add(c->deadline, &tv);
+    if (busy) {
+        conn_busy(c);
+    } else {
+        l->cnt.open++;
+        l->cnt.accepted++;
+        tv_from_ms(&tv, ep->lim.handshake_deadline_ms);
+        evtimer_add(c->deadline, &tv);
+    }
     bufferevent_enable(c->bev, EV_READ | EV_WRITE);
 }
 

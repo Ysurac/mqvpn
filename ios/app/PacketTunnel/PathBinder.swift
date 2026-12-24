@@ -4,12 +4,10 @@
 import Foundation
 import Network
 
-/// Owns path sockets and their lifecycle. One instance per tunnel session.
-/// Mobile path model: add + remove only (no drop/reactivate — those are the
-/// desktop lifecycle). `slots` and `monitors` are confined to the tick
-/// thread: every mutation AND read happens on it (inside `engine.perform{}`
-/// or a loop periodic). Every datagram is read by the reactor on the tick
-/// thread, inside its wait; Swift never touches one.
+/// Owns the path sockets of one tunnel session. Mobile lifecycle: add +
+/// remove only (no drop/reactivate). `slots` and `monitors` are tick-thread
+/// confined (`engine.perform{}` or a loop periodic). The reactor reads every
+/// datagram; Swift never touches one.
 final class PathBinder {
     private struct PathSlot {
         var handle: mqvpn_path_handle_t
@@ -33,26 +31,18 @@ final class PathBinder {
         monitoredTypes = policy.enabledKinds.map(\.interfaceType)
         backupTypes = usesBackupPaths ? Set(policy.backup.map(\.interfaceType)) : []
     }
-    /// True before start() and after stop(), when there are no monitors: a
-    /// reconcile() the provider's defaultPath KVO queued before start() does
-    /// nothing. After the teardown nothing runs (it is the loop's last task
-    /// and later hops are refused). One predicate for both guards so adding
-    /// an interface type cannot desynchronize them (D8).
+    /// True before start() and after stop() (no monitors), so a reconcile()
+    /// queued before start() does nothing. The one predicate behind both
+    /// guards (reconcile, addPath).
     var isStopped: Bool { monitors.isEmpty }
 
     /// Tick thread (the provider performs it after publication).
     func start() {
-        // One monitor per interface type: a single default NWPathMonitor only
-        // reports the preferred path, so WiFi+cellular can never be held
-        // simultaneously with it.
-        //
-        // The persistent monitors are TRIGGERS, not state sources. Their
-        // update deliveries have been observed to stall for minutes inside
-        // an NE provider (a WiFi-off unsatisfied arrived ~110 s late on
-        // device), and a stalled monitor's currentPath is equally stale —
-        // it only advances when a delivery lands. So every trigger funnels
-        // into reconcile(), which probes FRESH state instead of trusting
-        // the delivered snapshot.
+        // One monitor per interface type: a default NWPathMonitor reports only
+        // the preferred path. The monitors are triggers, not state: inside an
+        // NE provider their deliveries (and currentPath) can stall for minutes
+        // (a Wi-Fi-off arrived ~110 s late on device), so reconcile() probes
+        // fresh state instead.
         for type in monitoredTypes {
             let m = NWPathMonitor(requiredInterfaceType: type)
             m.pathUpdateHandler = { [weak self] _ in
@@ -62,25 +52,17 @@ final class PathBinder {
             monitors[type] = m
             m.start(queue: monitorQueue)
         }
-        // Poll as the third trigger channel. Device measurement showed BOTH
-        // event channels silent on a WiFi-off (monitor delivery stalled;
-        // defaultPath unchanged because the tunnel stayed up via cellular),
-        // leaving the dead path to server-side timeout. Probes read fresh
-        // daemon state, so a 1 s cadence bounds off-detection at ~1-2 s
-        // regardless of delivery stalls. A loop periodic, like the metrics
-        // collector.
+        // A 1 s poll as well: on device both event channels stayed silent on a
+        // Wi-Fi-off (defaultPath unchanged while cellular carried the tunnel).
+        // Probes read fresh state, so a lost path is seen within ~1-2 s.
         engine.every(1.0) { [weak self] in self?.reconcile() }
     }
 
-    /// Re-derive add/remove state for the monitored interface types, WiFi
-    /// strictly before cellular: probes resolve asynchronously, so the
-    /// cellular probe only starts after the WiFi result was applied. This
-    /// keeps the first registration (and therefore the QUIC primary path)
-    /// deterministically on WiFi at session start. Called on the tick
-    /// thread from three trigger channels: persistent monitor deliveries,
-    /// the provider's NEProvider.defaultPath KVO, and the 1 s poll.
-    /// Overlapping triggers are safe: results funnel into
-    /// addPath/removePath, whose guards make repeats no-ops.
+    /// Re-derive add/remove for the monitored types, one probe after another
+    /// in order, so the first registration (the QUIC primary path) is Wi-Fi.
+    /// Tick thread; triggered by the monitors, the provider's defaultPath KVO
+    /// and the 1 s poll. Overlapping triggers are safe: addPath/removePath
+    /// ignore repeats.
     func reconcile() {
         guard !isStopped else { return }   // after stop(): no-op
         probeChain(monitoredTypes[...])
@@ -91,13 +73,10 @@ final class PathBinder {
         probe(first) { [weak self] in self?.probeChain(types.dropFirst()) }
     }
 
-    /// One-shot fresh path lookup. A NEW NWPathMonitor registration always
-    /// receives an initial update reflecting current daemon state on start,
-    /// independent of any stalled long-lived monitor — that first delivery
-    /// is taken as the truth, then the probe is cancelled. The probe object
-    /// is kept alive by its own handler's capture until it fires.
-    /// `then` runs on the tick thread after the result (or timeout) was
-    /// applied.
+    /// One-shot fresh lookup: a new NWPathMonitor gets an initial update with
+    /// the current state, even while long-lived monitors stall. That first
+    /// delivery is the truth; then the probe is cancelled. `then` runs on the
+    /// tick thread after the result was applied, or after the timeout.
     private func probe(_ type: NWInterface.InterfaceType,
                        then: (() -> Void)?) {
         let p = NWPathMonitor(requiredInterfaceType: type)
@@ -121,9 +100,8 @@ final class PathBinder {
             }
         }
         p.start(queue: monitorQueue)
-        // The initial delivery is documented behavior but this file exists
-        // because path-daemon deliveries can stall inside an NE provider —
-        // bound the probe's lifetime; the next trigger simply re-probes.
+        // Deliveries can stall even for a new monitor: bound the probe; the
+        // next trigger re-probes.
         monitorQueue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
             guard !fired else { return }
             fired = true
@@ -142,17 +120,14 @@ final class PathBinder {
         // 1. non-blocking (Darwin Swift imports fcntl with 3 args)
         let fl = fcntl(fd, F_GETFL, 0)
         _ = fcntl(fd, F_SETFL, fl | O_NONBLOCK)
-        // 2. Pre-set socket buffers. Darwin REJECTS oversize SO_SNDBUF/RCVBUF
-        //    with ENOBUFS and keeps the previous value (no clamping like
-        //    Linux); the bind later requests 7 MiB (socket_buf_bytes = 0) and
-        //    only logs a WARN on refusal, so this pre-set is what actually
-        //    survives if that request fails.
+        // 2. Pre-set socket buffers: Darwin rejects an oversize request with
+        //    ENOBUFS instead of clamping, so if the bind's 7 MiB request fails
+        //    (it only warns) this value is what stays.
         var buf: Int32 = 1 << 20
         setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, socklen_t(MemoryLayout<Int32>.size))
-        // 3. MANDATORY interface bind. Once the tunnel installs the default
-        //    route, an unbound provider socket would route into the tunnel
-        //    itself (self-capture) — binding is an invariant, not an option.
+        // 3. Mandatory interface bind: once the tunnel owns the default route
+        //    an unbound socket would route into the tunnel itself.
         var idx = UInt32(iface.index)
         guard setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx,
                          socklen_t(MemoryLayout<UInt32>.size)) == 0 else {
@@ -171,15 +146,11 @@ final class PathBinder {
         guard rc == 0 else { log.error("bind errno=\(errno)"); close(fd); return }
         // Failover: a backup carries traffic only while no other path does.
         let flags: UInt32 = backupTypes.contains(type) ? 1 : 0   // MQVPN_PATH_FLAG_BACKUP
-        // 5. register with the engine (we are on the tick thread already):
-        //    the reactor wraps the fd in the bundled bind, watches it and
-        //    hands it to the library
+        // 5. register through the reactor, which wraps the fd in the bundled bind
         let (handle, outcome) = engine.addPath(fd: fd, iface: iface.name, flags: flags)
         guard handle >= 0 else {
-            // Registration refused (bind construction failed or no handle
-            // slot; outcome is NOT written). Surface it — this is exactly
-            // what the failover-flap gate measures — and release the fd,
-            // which is still ours (no ctx holds it any more).
+            // Refused (bind construction failed or no handle; outcome not
+            // written). The fd is still ours.
             log.error("add_path failed iface=\(iface.name, privacy: .public) handle=\(handle)")
             close(fd)
             return
@@ -191,8 +162,7 @@ final class PathBinder {
         log.notice("path added type=\(String(describing: type), privacy: .public) fd=\(fd) handle=\(handle)")
     }
 
-    /// Failover teardown. Runs on the tick thread.
-    /// Order: orderly engine removal first, then close the fd, then report
+    /// Orderly removal on the tick thread: remove, close the fd, then report
     /// the release.
     private func removePath(type: NWInterface.InterfaceType) {
         guard let slot = slots.removeValue(forKey: type) else { return }

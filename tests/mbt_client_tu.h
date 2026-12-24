@@ -16,6 +16,19 @@ const path_entry_t *mbt_slot(const mqvpn_client_t *c, int idx);
 int mbt_n_paths(const mqvpn_client_t *c);
 int mbt_multipath_ready(const mqvpn_client_t *c);
 int mbt_hold(const mqvpn_client_t *c);
+int mbt_primary_idx(const mqvpn_client_t *c);
+uint32_t mbt_wait_mask(const mqvpn_client_t *c);
+int mbt_backup_flag_seen(const mqvpn_client_t *c);
+/* One slot as a caller that cannot see path_entry_t reads it; state is the
+ * lifecycle name (path_lifecycle_name). */
+typedef struct {
+    const char *state;
+    int live;
+    uint64_t id;
+    int attached;
+    mqvpn_path_handle_t handle;
+} mbt_slot_view_t;
+mbt_slot_view_t mbt_slot_view(const mqvpn_client_t *c, int idx);
 /* The assert canary: IDLE -> ESTABLISHED, an invalid transition that must
  * abort in this TU. */
 void mbt_canary_bad_transition(mqvpn_client_t *c);

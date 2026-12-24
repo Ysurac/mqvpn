@@ -21,12 +21,9 @@ struct LogEvent: Identifiable {
     }
 }
 
-/// View-independent event log: diffs consecutive `TunnelSnapshot`s into the
-/// three sparse event classes the dashboard shows (path add/remove, path status
-/// transition, core-state change) and keeps a fixed newest-first ring buffer.
-/// Deliberately silent about per-tick byte/rate churn — only structural changes
-/// are logged. `ingest` takes an injectable clock so the diff logic is fully
-/// deterministic under test.
+/// Diffs consecutive `TunnelSnapshot`s into the events the dashboard shows
+/// (path add/remove, path status, core state) and keeps a newest-first ring
+/// buffer. Byte counters are not events. `ingest` takes the clock for tests.
 final class EventLog: ObservableObject {
     @Published private(set) var events: [LogEvent] = []
     private let capacity = 20
@@ -40,12 +37,10 @@ final class EventLog: ObservableObject {
             append(LogEvent(time: now, kind: .coreState(snap.clientState)))
             prevState = label
         }
-        // Diff LIVE paths only. After a reconnect the core can transiently
-        // return a stale CLOSED slot (mqvpn_path_status_t CLOSED = 4) next to
-        // the live path for the same interface — get_paths never shrinks
-        // n_paths, so a reaped slot lingers a poll or two. Keyed by interface
-        // name, that duplicate would fabricate en0 active<->closed churn every
-        // tick. A path leaving the live set is logged as a removal instead.
+        // Diff live paths only: after a reconnect the core can briefly list a
+        // stale CLOSED slot next to the live path of the same interface, which,
+        // keyed by name, would log active<->closed churn every tick. A path
+        // leaving the live set is logged as a removal.
         let live = snap.paths.filter { $0.status != CorePathStatus.closed.rawValue }
         var cur: [String: Int32] = [:]
         for p in live { cur[p.name] = p.status }

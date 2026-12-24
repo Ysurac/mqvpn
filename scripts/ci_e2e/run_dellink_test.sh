@@ -243,11 +243,9 @@ else
     exit 1
 fi
 
-# `ip link del` on an UP interface makes the kernel emit a link-down
-# RTM_NEWLINK (IFF_UP cleared) BEFORE the RTM_DELLINK. Since admin down
-# drops the path immediately (v0.8.1), the drop usually fires on that
-# first event ("admin down") and the DELLINK-time call is an idempotent
-# no-op — so accept either wording for the interface-removal drop.
+# `ip link del` on an UP interface emits a link-down RTM_NEWLINK (IFF_UP
+# cleared) before RTM_DELLINK, so the drop usually logs "admin down" and the
+# DELLINK-time call is a no-op. Accept either wording.
 if grep -qiE "interface.*(removed|admin down), closing path" \
         "${WORK_DIR}/client.log" 2>/dev/null; then
     echo "OK: interface removal drop fired (admin-down or DELLINK)"

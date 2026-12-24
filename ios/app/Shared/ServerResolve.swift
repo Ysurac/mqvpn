@@ -44,12 +44,9 @@ func resolveServer(_ host: String, _ port: Int) -> ResolvedServerAddress? {
 }
 
 extension ResolvedServerAddress {
-    /// Dotted-decimal IPv4 literal for the resolved address. resolveServer
-    /// guarantees AF_INET/sockaddr_in, so this only returns nil on the
-    /// (theoretically impossible) inet_ntop failure. NEPacketTunnelNetworkSettings
-    /// requires tunnelRemoteAddress to be an IP literal — a hostname there
-    /// makes NE reject the settings apply ("Invalid NETunnelNetworkSettings
-    /// tunnelRemoteAddress"), even though the tunnel itself established fine.
+    /// Dotted-decimal IPv4 literal of the resolved address (resolveServer
+    /// returns AF_INET only; nil only if inet_ntop fails). NE requires
+    /// tunnelRemoteAddress to be an IP literal and rejects a hostname.
     var ipString: String? {
         var sa = storage
         return withUnsafeBytes(of: &sa) { raw -> String? in

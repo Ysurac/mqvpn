@@ -59,11 +59,9 @@ extern unsigned g_fake_stateless_sends;
 const mqvpn_server_transport_ops_t *fake_server_ops(void);
 
 /* ── POSIX-bind-only ──
- * The recorder forwards to mqvpn_bind_posix_server_ops(), which exists only on
- * POSIX: the Winsock bind has no server flavour (no server mode on Windows).
- * This file is linked into test targets that do not use the recorder at all
- * (test_api), so the guard keeps those free of the symbol. Targets that use the
- * recorder reference the bind directly anyway and stay POSIX-only. */
+ * The recorder forwards to mqvpn_bind_posix_server_ops(); the Winsock bind has
+ * no server flavour. The guard keeps that symbol out of targets that link this
+ * file without using the recorder (test_api). */
 #ifndef _WIN32
 
 #  include "mqvpn_bind_posix.h"

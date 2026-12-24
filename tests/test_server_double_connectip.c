@@ -2,79 +2,30 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 /*
- * test_server_double_connectip.c — Regression for the server admitting a
- * SECOND Extended CONNECT connect-ip request on an H3 connection that
- * already owns a tunnel.
+ * test_server_double_connectip.c — the server must reject a second
+ * connect-ip request on an H3 connection that already owns a tunnel.
  *
- * Root cause
- * ----------
- * The server had no guard against a second connect-ip request arriving on
- * one H3 connection that already owns a tunnel. The second request re-ran
- * mqvpn_addr_pool_alloc, overwrote conn->assigned_ip, and registered a
- * second sessions[] entry pointing at the same svr_conn_t while
- * incrementing n_sessions again. On connection close only the CURRENT
- * address's slot is released (mqvpn_addr_pool_release / sessions[] clear
- * both key off conn->assigned_ip, which by then is the SECOND address) —
- * so the first sessions[] entry is left pointing at a freed svr_conn_t:
- * heap use-after-free the next time a TUN packet routes to the old IP, or
- * at server destroy (sessions[] is walked and every non-NULL slot freed).
- * Plus an address-pool leak and an n_sessions over-count.
+ * Admitting it would re-allocate an address, overwrite conn->assigned_ip and
+ * add a second sessions[] entry for the same svr_conn_t; connection close
+ * releases only the current address, leaving the first entry dangling (UAF on
+ * the next TUN packet to the old IP or at server destroy). cb_request_read
+ * answers it with 409 Conflict and leaves the existing tunnel untouched.
  *
- * Fix (src/mqvpn_server.c, cb_request_read)
- * ------------------------------------------
- * Just before tagging the stream's role, reject a second connect-ip
- * request on a connection whose assigned_ip is already non-zero: log a
- * warning, send 409 Conflict via svr_masque_send_409(), and return without
- * touching the address pool, sessions[], or the stream's role. The
- * connection and its existing tunnel are left untouched.
+ * A real mqvpn server on loopback UDP (no PSK) is driven by a raw xquic H3
+ * client, since the mqvpn client cannot open a second connect-ip. On one H3
+ * connection:
+ *   1. request #2 duplicates request #1: #1 gets 200, #2 gets 409, one
+ *      session. The status pair is the real check: a broken guard that took
+ *      the re-establishment path would also leave one session.
+ *   2. closing request #1's stream releases the session at once
+ *      (cb_request_close), not at connection close.
+ *   3. request #3 on the same connection re-establishes (200, new address).
+ *   4. a datagram on request #1's stale stream id is dropped by
+ *      cb_dgram_read's qsid fence; the same packet on #3's stream is delivered.
+ * Then a TUN packet to the released first IP, a stateless reset, the
+ * tx-scope contract, and server destroy, all under ASan.
  *
- * What this test does
- * --------------------
- * Stands up a REAL mqvpn server on a loopback UDP socket (no PSK
- * configured, so no auth token is needed) and drives it with a RAW xquic
- * H3 client — built directly on the xquic public API, NOT the mqvpn
- * client, because the mqvpn client API has no way to open a second
- * connect-ip request on an already-tunneled connection. The raw client
- * completes a genuine QUIC+TLS+H3 handshake, then runs four phases on the
- * SAME H3 connection:
- *
- *   1. Duplicate rejection: request #1 establishes the tunnel, request #2
- *      (a second connect-ip on the same connection) must be rejected.
- *      Asserts mqvpn_server_get_n_clients() == 1, request #1's :status is
- *      MANDATORILY 200 and request #2's MANDATORILY 409 (not best-effort —
- *      a regressed 409 guard would route request #2 down the
- *      re-establishment path instead, which ALSO leaves n_clients==1, so
- *      the status pair is what actually discriminates the two), and the
- *      callback counts (on_client_connected==1, on_client_disconnected==0).
- *   2. Re-establishment (a): closes request #1's stream
- *      (xqc_h3_request_close) and asserts n_clients drops to 0 and
- *      on_client_disconnected fires exactly once — pins the EAGER release
- *      in cb_request_close (a lazy, conn-close-only release would leave
- *      n_clients==1 here).
- *   3. Re-establishment (b): sends a THIRD connect-ip request on the same
- *      connection and asserts it succeeds (:status 200, n_clients==1,
- *      on_client_connected total 2) — pins the re-establishment path in
- *      svr_connect_ip_on_request.
- *   4. qsid fence: frames one inner IPv4 packet (source = the second
- *      tunnel's assigned IP, to pass forward_inner_ip's anti-spoof check)
- *      as an HTTP Datagram twice — once under request #1's closed
- *      (stale-generation) stream id, once under request #3's live stream
- *      id — and asserts the server's tun_output fires exactly ONCE: the
- *      stale-generation datagram must be dropped by cb_dgram_read's qsid
- *      fence, not delivered.
- *
- * It then routes a TUN packet at the FIRST assigned IP (by now released
- * and not reallocated) through mqvpn_server_on_tun_packet() and destroys
- * the server, so ASan gets a chance to catch any lingering dangling
- * sessions[] pointer.
- *
- * The whole run is also, throughout, the original core security
- * assertion: the server process must survive every phase above and a
- * subsequent mqvpn_server_destroy with no ASan use-after-free / leak
- * report (this binary is built with ASan).
- *
- * No root, no TUN device, no elevated privileges: two loopback UDP
- * sockets only.
+ * No root or TUN device: two loopback UDP sockets only.
  */
 
 #include <stdio.h>
@@ -116,45 +67,31 @@ typedef struct {
 
 static cli_req_ctx_t g_req1 = {.status = -1};
 static cli_req_ctx_t g_req2 = {.status = -1};
-/* Third connect-ip request, sent in the re-establishment phase (§3b) after
+/* Third connect-ip request, sent in the re-establishment phase after
  * request #1's stream is closed and its session is eagerly released. */
 static cli_req_ctx_t g_req3 = {.status = -1};
 
-/* The client's H3 connection handle, captured in cli_h3_conn_create — needed
- * by the qsid-fence phase to call xqc_h3_ext_datagram_send() directly (the
- * request-level helpers above never need it). */
+/* Captured in cli_h3_conn_create, for the qsid-fence phase's
+ * xqc_h3_ext_datagram_send(). */
 static xqc_h3_conn_t *g_cli_h3_conn = NULL;
 
-/* First and second ADDRESS_ASSIGN'd IPv4 the server handed out (first
- * establishment via request #1, second via the re-establishment request
- * #3). Captured from the server's own on_client_connected callback rather
- * than by decoding the client's capsule stream — server and client both
- * live in this one process, so that is simpler and just as faithful to "the
- * Nth assigned IP" as parsing capsules would be. */
+/* IPv4 addresses assigned to request #1 and request #3, taken from the
+ * server's on_client_connected rather than by parsing capsules. */
 static uint8_t g_assigned_ip[4];
 static uint8_t g_assigned_ip2[4];
 static uint8_t g_last_assigned_ip[4]; /* the most recent on_client_connected */
 static int g_client_connected_calls = 0;
 static int g_client_disconnected_calls = 0;
-/* Times the server's tun_output callback fired — the qsid-fence phase's core
- * assertion is that this stays at exactly 1 after two datagrams are sent
- * (one on the closed generation-1 stream, one on the live generation-2
- * stream) — AND that the one delivered packet is the live-generation one.
- * The two datagrams carry distinguishable inner destination addresses;
- * the mock records the delivered packet's destination so an inverted fence
- * (stale accepted, live dropped — also exactly one call) cannot pass. */
+/* The qsid-fence phase expects exactly one tun_output call, and its
+ * destination must be the live stream's packet: an inverted fence would
+ * also deliver exactly one. */
 static int g_tun_output_calls = 0;
 static uint8_t g_tun_last_dst[4];
 
-/* xquic's internal clock (exported by the static lib, forward-declared here
- * as third_party/xquic/tests/masque_client.c does — it is not part of the
- * public xquic.h). It is process-wide: the mqvpn server engine sets it, and
- * engine_cbs below leaves realtime_ts/monotonic_ts unset, so this client
- * engine's idle-timeout/RTT bookkeeping runs on it too; a recv_time from any
- * other clock is a DIFFERENT epoch/magnitude from what that bookkeeping
- * compares against, which manifests as the connection's idle timer
- * appearing to have already expired and tearing the connection down before
- * the handshake completes. */
+/* xquic's internal clock: not in xquic.h, so declared here as
+ * third_party/xquic/tests/masque_client.c does. Both engines in this process
+ * run on it, so recv_time must come from it too; any other clock makes the
+ * idle timer look expired and kills the connection mid-handshake. */
 extern xqc_timestamp_pt xqc_monotonic_timestamp;
 
 static ssize_t
@@ -201,11 +138,8 @@ cli_cert_verify(const unsigned char *certs[], const size_t cert_len[], size_t ce
     return 0; /* self-signed test cert: accept anything */
 }
 
-/* Server may send a NEW_TOKEN frame and/or a TLS session ticket after a
- * real 1-RTT handshake completes; xquic invokes save_token/save_session_cb
- * unconditionally (unlike save_tp_cb, which is NULL-checked), so leaving
- * these unset would SIGSEGV this test client on a real handshake. No-ops —
- * this test never attempts 0-RTT resumption. */
+/* xquic calls save_token/save_session_cb without a NULL check (unlike
+ * save_tp_cb), so they must be set. No-ops: no 0-RTT here. */
 static void
 cli_save_token(const unsigned char *token, uint32_t token_len, void *conn_user_data)
 {
@@ -256,11 +190,9 @@ cli_h3_conn_handshake_finished(xqc_h3_conn_t *h3_conn, void *user_data)
     g_handshake_finished = 1;
 }
 
-/* Send the RFC 9484 Extended CONNECT connect-ip headers on a fresh H3
- * request already created on the shared connection. Mirrors
- * src/mqvpn_client.c's cli_masque_start_tunnel — the server has no PSK
- * configured, so no authorization header is sent, and reorder is off by
- * default server-side, so no mqvpn-reorder header either. */
+/* Send the RFC 9484 Extended CONNECT connect-ip headers on a new request, as
+ * cli_masque_start_tunnel does, minus authorization (no PSK) and
+ * mqvpn-reorder (off on the server). */
 static int
 cli_send_connect_ip(xqc_h3_request_t *req, int svr_port, const char *sched, int dedup)
 {
@@ -304,9 +236,7 @@ cli_send_connect_ip(xqc_h3_request_t *req, int svr_port, const char *sched, int 
     }
     xqc_http_headers_t headers = {.headers = hdrs, .count = n_hdrs, .capacity = 8};
 
-    /* fin=0: a real connect-ip tunnel keeps the stream open for capsules
-     * (and would carry DATAGRAMs); the rejected duplicate never gets a
-     * chance to send a body either way. */
+    /* fin=0: a connect-ip tunnel keeps the stream open for capsules. */
     return xqc_h3_request_send_headers(req, &headers, 0) < 0 ? -1 : 0;
 }
 
@@ -354,10 +284,7 @@ cli_h3_request_read(xqc_h3_request_t *h3_request, xqc_request_notify_flag_t flag
     }
 
     if (flag & XQC_REQ_NOTIFY_READ_BODY) {
-        /* Drain and discard capsule bytes (ADDRESS_ASSIGN etc.) — this test
-         * captures the assigned IP from the server's on_client_connected
-         * callback instead, so the client side never needs to decode
-         * capsules to make progress. */
+        /* Discard capsules: the assigned IP comes from on_client_connected. */
         unsigned char drain[4096];
         unsigned char fin = 0;
         while (xqc_h3_request_recv_body(h3_request, drain, sizeof(drain), &fin) > 0) {}
@@ -431,10 +358,8 @@ make_udp_loopback(struct sockaddr_in *out_addr)
     return fd;
 }
 
-/* One pump iteration shared by every wait loop below: flush the client's
- * queued sends, feed anything that arrived at either loopback socket into
- * the matching engine, and tick the server. Mirrors
- * test_server_preaccept_dos.c's manual pump (no libevent dependency). */
+/* One pump iteration: flush the client's sends, feed each socket's arrivals
+ * to its engine, tick the server. */
 static void
 pump_once(mqvpn_server_t *svr, void *svr_tctx, struct sockaddr_in *cli_addr, int cli_fd)
 {
@@ -473,19 +398,12 @@ pump_wait(mqvpn_server_t *svr, void *svr_tctx, int svr_fd, struct sockaddr_in *c
     }
 }
 
-/* One pump budget shared by every condition-based wait below: 1500 iterations
- * * a 5ms poll = 7.5s worst case per phase. This test has ~5 such waits, so a
- * simultaneous worst case across all of them (~37.5s) still leaves headroom
- * under the 60s CTest timeout — in practice every condition below resolves
- * within a handful of iterations on loopback with no induced delay, so this
- * ceiling only matters when a guard has regressed and the expected event
- * never arrives. */
+/* 1500 iterations × 5 ms poll = 7.5 s per wait; ~5 waits stay under the 60 s
+ * CTest timeout. On loopback each wait ends within a few iterations. */
 #define PUMP_BUDGET_ITERS 1500
 
-/* Flexible condition for pump_until below: every field defaults to "don't
- * care" (-1 / NULL) and must be set explicitly per use, since 0 is a
- * meaningful value for min_clients/eq_clients (e.g. "n_clients == 0") and a
- * zero-initialized field would silently change what is being waited for. */
+/* Condition for pump_until. Unused fields must be set to -1 / NULL ("don't
+ * care"): 0 is a real value for min_clients/eq_clients. */
 typedef struct {
     mqvpn_server_t *svr;
     int min_clients;    /* -1 = don't check; else require n_clients >= this */
@@ -510,11 +428,8 @@ pump_cond(void *vctx)
     return 1;
 }
 
-/* Pump until pump_cond(ctx) is true or max_iters is exhausted (checked before
- * pumping too, so an already-satisfied condition costs nothing). Returns the
- * final condition value — callers assert on that, not on the return value of
- * this function being "success", so a timed-out wait degrades to a normal
- * (informative) assertion failure below rather than a silent hang. */
+/* Pump until pump_cond(ctx) holds or max_iters runs out (checked before the
+ * first pump). Returns the final condition value; callers assert on it. */
 static int
 pump_until(mqvpn_server_t *svr, void *svr_tctx, int svr_fd, struct sockaddr_in *cli_addr,
            int cli_fd, int max_iters, pump_cond_ctx_t *ctx)
@@ -726,9 +641,7 @@ main(void)
         return 1;
     }
 
-    /* 3. Raw xquic H3 client engine — completes a REAL QUIC+TLS+H3
-     * handshake (unlike test_server_preaccept_dos.c, which deliberately
-     * never gets past ALPN selection). */
+    /* 3. Raw xquic H3 client engine (full QUIC+TLS+H3 handshake). */
     xqc_engine_ssl_config_t engine_ssl;
     memset(&engine_ssl, 0, sizeof(engine_ssl));
     engine_ssl.ciphers = XQC_TLS_CIPHERS;
@@ -783,10 +696,8 @@ main(void)
         return 1;
     }
 
-    /* enable_connect_protocol + h3_datagram: without these the server's own
-     * SETTINGS negotiation would refuse Extended CONNECT outright, before
-     * this test ever reaches the duplicate-request path it exists to
-     * exercise. */
+    /* Without enable_connect_protocol + h3_datagram the server refuses
+     * Extended CONNECT before the duplicate check. */
     xqc_h3_conn_settings_t h3s = {
         .max_field_section_size = 32 * 1024,
         .qpack_blocked_streams = 64,
@@ -817,15 +728,12 @@ main(void)
      * an explicit (const void *) source, matching mqvpn_client.c. */
     memcpy(&g_cli_cid, (const void *)cid, sizeof(g_cli_cid));
 
-    /* 4. Pump until the handshake finishes (bounded — QUIC PTO
-     * retransmission can be 1s+, so give this generous headroom), then fire
+    /* 4. Pump until the handshake finishes (PTO can exceed 1 s), then send
      * request #1. */
     pump_wait(svr, svr_tctx, svr_fd, &cli_addr, cli_fd, 2000, &g_handshake_finished);
 
     xqc_h3_request_t *req1 = NULL;
-    /* Captured immediately after creation, before req1 is ever closed — the
-     * qsid-fence phase (§10) needs this stream id after req1's stream (and
-     * possibly the request object itself) has been closed. */
+    /* Taken now: phase 10 needs it after req1 is closed. */
     uint64_t req1_stream_id = 0;
     if (!g_handshake_finished) {
         printf("FAIL: handshake never finished\n");
@@ -841,12 +749,9 @@ main(void)
         }
     }
 
-    /* 5. Pump until the server has established the first tunnel (session
-     * count reaches 1) AND request #1's response headers have arrived,
-     * then fire request #2 on the SAME H3 connection — the duplicate the
-     * fix guards against. Waiting on both (not just n_clients) is what
-     * makes the mandatory status assertion in phase 7 reliable instead of
-     * racy. */
+    /* 5. Wait for the first tunnel and request #1's response headers (both,
+     * so phase 7's status check is not racy), then send the duplicate
+     * request #2 on the same connection. */
     int n_after_first = 0;
     if (rc == 0) {
         pump_cond_ctx_t est1_cond = {
@@ -900,11 +805,7 @@ main(void)
         }
     }
 
-    /* 6. Pump until request #2's response headers arrive (or it closes) or
-     * a generous bounded budget expires. Under the (neutralized) bug this
-     * may instead surface as an ASan report before this loop ever returns
-     * — that is the point of the revert-check in the task, not something
-     * this loop needs to detect itself. */
+    /* 6. Pump until request #2's response headers arrive or it closes. */
     pump_cond_ctx_t req2_cond = {
         .svr = svr,
         .min_clients = -1,
@@ -922,12 +823,8 @@ main(void)
             n_clients, g_req1.status, g_req2.status, g_req2.closed,
             g_client_connected_calls, g_client_disconnected_calls);
 
-    /* 7. Core security assertion: exactly one session survives the
-     * duplicate request — the second was rejected, not admitted. On its
-     * own this no longer discriminates a regressed 409 guard (a
-     * re-establishment would also leave n_clients==1 — see the status and
-     * callback-count assertions right below), but it stays as the
-     * headline gate since it is what the fix's UAF is ultimately about. */
+    /* 7. One session survives the duplicate. Alone this does not tell
+     * rejection from re-establishment; the status check below does. */
     if (n_clients == 1) {
         printf("  n_clients == 1 after duplicate CONNECT-IP                  PASS\n");
     } else {
@@ -936,12 +833,7 @@ main(void)
         rc = 1;
     }
 
-    /* Mandatory status assertion (no longer best-effort/skippable): this is
-     * what actually discriminates "duplicate rejected" from "duplicate
-     * silently routed down the re-establishment path" — both leave
-     * n_clients==1, but only the first leaves req2_status==409. Phase 5's
-     * wait above makes status capture reliable, so an incomplete capture is
-     * now itself a FAIL rather than a skip. */
+    /* Only a rejected duplicate leaves req2 at 409; a missing status fails. */
     if (g_req1.status == 200 && g_req2.status == 409) {
         printf("  req1=200, req2=409                                         PASS\n");
     } else {
@@ -950,10 +842,8 @@ main(void)
         rc = 1;
     }
 
-    /* Callback-count assertions: the duplicate must not have fired a
-     * SECOND on_client_connected (that would mean it was admitted, not
-     * rejected) or ANY on_client_disconnected (nothing has torn down
-     * yet — the existing tunnel is untouched). */
+    /* The duplicate fired no second on_client_connected and no
+     * on_client_disconnected: the existing tunnel is untouched. */
     if (g_client_connected_calls == 1 && g_client_disconnected_calls == 0 &&
         n_clients == 1) {
         printf("  callback counts: connected=1 disconnected=0 n_clients=1        PASS\n");
@@ -964,13 +854,10 @@ main(void)
         rc = 1;
     }
 
-    /* 8. Re-establishment phase (a): close request #1's stream from the
-     * client. RFC 9484 §4.1 ties the tunnel's lifetime to its request
-     * stream, so the server must release the WHOLE session — sessions[]
-     * slot, pool address, on_client_disconnected — as soon as it sees the
-     * RESET_STREAM, not merely when the H3 connection itself later closes.
-     * This pins the EAGER release in cb_request_close: the lazy
-     * (conn-close-only) release alone would leave n_clients==1 here. */
+    /* 8. Close request #1's stream. RFC 9484 §4.1 ties the tunnel to its
+     * request stream, so cb_request_close must release the whole session
+     * (sessions[] slot, address, on_client_disconnected) now, not at
+     * connection close. */
     if (rc == 0) {
         xqc_h3_request_close(req1);
 
@@ -999,13 +886,9 @@ main(void)
         }
     }
 
-    /* 9. Re-establishment phase (b): a THIRD connect-ip request on the SAME
-     * H3 connection, after the previous tunnel stream closed. Per
-     * svr_connect_ip_on_request this is a legitimate re-establishment (NOT
-     * a duplicate — tunnel_established is 0 at this point), so it must
-     * succeed with a fresh 200/ADDRESS_ASSIGN and a second
-     * on_client_connected. This pins the re-establishment path itself,
-     * distinct from the reject-duplicate path pinned above. */
+    /* 9. Request #3 on the same connection: with no tunnel left
+     * (tunnel_established 0) svr_connect_ip_on_request re-establishes, so it
+     * gets 200, a new address and a second on_client_connected. */
     xqc_h3_request_t *req3 = NULL;
     uint64_t req3_stream_id = 0;
     if (rc == 0) {
@@ -1058,15 +941,11 @@ main(void)
         }
     }
 
-    /* 10. qsid-fence phase: build one inner IPv4 packet whose SOURCE is the
-     * SECOND tunnel's assigned IP (g_assigned_ip2 — required to pass
-     * forward_inner_ip's anti-spoof check) and frame it as an HTTP
-     * Datagram TWICE — once under req1's (closed, stale-generation) stream
-     * id and once under req3's (live, current-generation) stream id. Only
-     * the live-generation datagram should ever reach tun_output: cb_dgram_
-     * read's qsid fence drops any datagram whose quarter-stream-id does not
-     * match the CURRENT tunnel stream's, which is exactly what a late
-     * datagram from a closed prior generation looks like. */
+    /* 10. qsid fence: the same inner packet (source g_assigned_ip2, to pass
+     * forward_inner_ip's anti-spoof check) as an HTTP Datagram on req1's
+     * closed stream id and on req3's live one. cb_dgram_read drops a
+     * quarter-stream-id that is not the current tunnel stream's, so only the
+     * live copy reaches tun_output. */
     if (rc == 0) {
         uint8_t inner_pkt[40];
         memset(inner_pkt, 0, sizeof(inner_pkt));
@@ -1077,13 +956,8 @@ main(void)
         inner_pkt[9] = 17;   /* UDP */
         memcpy(inner_pkt + 12, g_assigned_ip2, 4); /* source: second tunnel's IP
                                                     * (anti-spoof) */
-        /* Distinguishable destinations: stale-generation copy goes to
-         * 8.8.8.8, live-generation copy to 8.8.8.9. tun_output records the
-         * delivered destination, so the assertion below can require that
-         * the ONE delivered packet is the live one — a count-only check
-         * would also pass with the fence inverted (stale accepted, live
-         * dropped). forward_inner_ip rewrites only TTL/checksum, never the
-         * destination. */
+        /* Stale copy to 8.8.8.8, live copy to 8.8.8.9, so the check can tell
+         * which one was delivered (forward_inner_ip keeps the destination). */
         inner_pkt[16] = 8; /* destination: 8.8.8.8 (stale marker) */
         inner_pkt[17] = 8;
         inner_pkt[18] = 8;
@@ -1147,9 +1021,8 @@ main(void)
                 };
                 pump_until(svr, svr_tctx, svr_fd, &cli_addr, cli_fd, PUMP_BUDGET_ITERS,
                            &tun_cond);
-                /* Extra drain: give a wrongly-delivered stale-generation
-                 * datagram a chance to surface as a SECOND tun_output call
-                 * before asserting the count is exactly one. */
+                /* Extra drain, so a wrongly delivered stale datagram shows up
+                 * before the count is checked. */
                 for (int i = 0; i < 20; i++) {
                     pump_once(svr, svr_tctx, &cli_addr, cli_fd);
                 }
@@ -1177,18 +1050,9 @@ main(void)
         rc |= dedup_same_connection_phases(&env, req3);
     }
 
-    /* 11. Route a TUN packet at the FIRST assigned IP, then destroy the
-     * server. Historically (pre-fix) the second, unrejected CONNECT-IP
-     * would have overwritten conn->assigned_ip and added a second
-     * sessions[] slot for the same svr_conn_t; only the CURRENT address's
-     * slot was released on connection close, leaving the slot keyed by
-     * THIS (first) IP dangling. By this point in the test the first IP has
-     * ALREADY been legitimately released (phase 8's eager release) and NOT
-     * reallocated (addr_pool.c's `next` cursor advanced past it — see
-     * phase 9's assigned_ip2), so this now exercises the more general
-     * invariant that routing to a released-and-unused address is a
-     * harmless no-op rather than a UAF. Destroying the server afterward
-     * walks every non-NULL sessions[] slot under ASan. */
+    /* 11. Route a TUN packet to the first IP, released in phase 8 and not
+     * reused (the pool's cursor moved past it): it must be a no-op, not a UAF.
+     * Server destroy later walks every sessions[] slot under ASan. */
     if (g_client_connected_calls > 0) {
         uint8_t tun_pkt[40];
         memset(tun_pkt, 0, sizeof(tun_pkt));

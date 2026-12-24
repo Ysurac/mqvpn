@@ -22,8 +22,7 @@ RESULTS_DIR="${RESULTS_DIR:-${BENCH_DIR}/../bench_results}"
 NS_SERVER="bench-server"
 NS_CLIENT="bench-client"
 
-# Slot 0/1 keep historical letters+octets (a/100, b/200) for 2-path
-# benchmark backward compat; slots 2..7 use the next free octets.
+# Slots 0/1 keep a/100 and b/200, which the 2-path scripts use.
 BENCH_PATH_LETTERS=(a b c d e f g h)
 BENCH_PATH_OCTETS=(100 200 110 120 130 140 150 160)
 BENCH_MAX_PATHS=${#BENCH_PATH_LETTERS[@]}
@@ -59,22 +58,14 @@ _BENCH_PSK=""
 # Used by sweep_reorder.sh and sweep_single_path.sh. Each value is
 # "<pathA netem>|<pathB netem>" (split on '|' for bench_apply_netem).
 #
-# Sourcing this once from a shared file is load-bearing: the 3-way comparison
-# in sweep_reorder_analyze.py joins the perf-sweep CSV, the OFF-baseline CSV
-# and the single-path CSV purely on env_name. Silent drift (raise jit_20
-# jitter in one sweep but not the other) would produce a meaningless
-# comparison with no error surface. Keep this table the single source of
-# truth; the analyzer's RTT_SPREAD_MS map mirrors the delays here.
+# Keep this the single source of truth: sweep_reorder_analyze.py joins the
+# sweeps' CSVs on env_name only, so a profile that drifted between sweeps
+# would compare silently wrong. Its RTT_SPREAD_MS map mirrors these delays.
 #
-# netem syntax notes:
-# - Jitter is the 2nd TIME arg to `delay` (`delay TIME JITTER`); netem has no
-#   literal `jitter` keyword (writing it crashes tc).
-# - Every jittered entry pins `distribution normal`: netem's implicit default
-#   is a bounded-uniform delay whose hard ±JITTER cutoff would bias the
-#   sweep's p99 (and the MaxWaitMs it picks) low; normal gives the heavier,
-#   more realistic tail. Random per-packet delay also induces the reordering
-#   that arms the reorder engine. (Requires /usr/lib*/tc/normal.dist, shipped
-#   with iproute2.)
+# Jitter is the 2nd TIME arg of `delay` (netem has no `jitter` keyword).
+# Jittered entries use `distribution normal`: the default bounded-uniform
+# delay cuts the tail at ±JITTER and would bias p99 (and the chosen
+# MaxWaitMs) low. Needs /usr/lib*/tc/normal.dist (iproute2).
 declare -gA BENCH_ENV_NETEM=(
   [baseline]="delay 20ms rate 50mbit|delay 20ms rate 50mbit"
   [rtt_40]="delay 20ms rate 50mbit|delay 40ms rate 50mbit"
@@ -94,10 +85,9 @@ declare -gA BENCH_ENV_NETEM=(
   [congested]="delay 50ms 20ms distribution normal loss 2% rate 20mbit|delay 60ms 25ms distribution normal loss 2% rate 15mbit"
 )
 
-# Lightweight dep check for e2e tests (deps differ from bench_check_deps which
-# requires iperf3/openssl). Verifies binaries listed in $@ exist; if "nc" is
-# requested, also verifies it's the OpenBSD variant (the only one whose
-# stdin-EOF semantics match the control API protocol). Sets MQVPN to realpath.
+# Dep check for e2e tests: binaries in $@ must exist; "nc" must be the
+# OpenBSD variant (its stdin-EOF handling matches the control API). Sets
+# MQVPN to its realpath.
 bench_check_test_deps() {
     if [ ! -f "$MQVPN" ]; then
         echo "error: mqvpn binary not found at $MQVPN" >&2
@@ -117,9 +107,8 @@ bench_check_test_deps() {
     done
 }
 
-# Add /32 host routes for the server VPN-listen address via every path so
-# the client can reach it through any of the path interfaces. Run after
-# bench_setup_netns_n.
+# Add a /32 host route to the server's listen address via every path. Run
+# after bench_setup_netns_n.
 bench_add_server_host_routes() {
     local n="$1"
     ip netns exec "$NS_SERVER" ip addr add "${IP_A_SERVER_ADDR}/32" dev lo
@@ -140,9 +129,8 @@ bench_query_control() {
         "echo '{\"cmd\":\"${cmd}\"}' | timeout 3 nc 127.0.0.1 ${port}" 2>/dev/null
 }
 
-# Poll get_status until clients[0].n_paths == target (or timeout). Echoes the
-# last observed n_paths value; returns 0 if matched, 1 on timeout, 2 if server
-# died (caller should distinguish — diagnostic differs).
+# Poll get_status until clients[0].n_paths == target. Echoes the last n_paths;
+# returns 0 on match, 1 on timeout, 2 if the server died.
 bench_wait_for_n_paths() {
     local target="$1"
     local timeout="${2:-30}"
@@ -197,8 +185,7 @@ bench_setup_netns_n() {
 
     echo "Setting up network namespaces with $n path(s)..."
 
-    # Clean any leftovers (try all possible slots so a previous higher-N
-    # run that crashed before cleanup doesn't leak veth pairs).
+    # Clean leftovers from every slot (a crashed larger-N run may have left some).
     ip netns del "$NS_SERVER" 2>/dev/null || true
     ip netns del "$NS_CLIENT" 2>/dev/null || true
     local i
@@ -229,9 +216,8 @@ bench_setup_netns_n() {
     ip netns exec "$NS_SERVER" ip link set lo up
 
     ip netns exec "$NS_SERVER" sysctl -w net.ipv4.ip_forward=1 >/dev/null
-    # Loose rp_filter so >2-path topologies with multiple /32 routes to the
-    # same server addr don't get their reverse-path replies dropped by the
-    # kernel on strict-mode hosts.
+    # Loose rp_filter: with several /32 routes to the same server address,
+    # strict mode drops the replies.
     ip netns exec "$NS_CLIENT" sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null
     ip netns exec "$NS_SERVER" sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null
 
@@ -410,10 +396,8 @@ bench_cleanup() {
     ip netns del "$NS_SERVER" 2>/dev/null || true
     ip netns del "$NS_CLIENT" 2>/dev/null || true
 
-    # Remove temp dir. Keep the if-form: a trailing `[ -n ] && rm` returns 1
-    # when the dir was already reaped by bench_stop_vpn, and that status
-    # aborts the callers' set -e EXIT traps, turning a passing suite into
-    # exit 1.
+    # Keep the if-form: `[ -n ] && rm` returns 1 when bench_stop_vpn already
+    # removed the dir, which fails the caller's set -e EXIT trap.
     if [ -n "$_BENCH_WORK_DIR" ]; then
         rm -rf "$_BENCH_WORK_DIR"
         _BENCH_WORK_DIR=""

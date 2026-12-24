@@ -17,7 +17,7 @@
 #   IPv4: 10.0.0.0/24  (client .2, server .1)
 #   IPv6: fd00:abcd::/112 (client ::2, server ::1)
 #
-# Usage: sudo ./scripts/run_ipv6_dataplane_test.sh [path-to-mqvpn-binary]
+# Usage: sudo ./scripts/ci_e2e/run_ipv6_dataplane_test.sh [path-to-mqvpn-binary]
 
 set -e
 

@@ -40,8 +40,7 @@ int win_platform_run_service(const mqvpn_client_cfg_t *cfg,
 int win_service_log_path(char *out, size_t out_len, char *err, size_t errlen);
 
 /*
- * Run the VPN server using the libmqvpn API + Windows platform layer.
- * Blocks until shutdown (Ctrl+C). Returns 0 on clean exit.
+ * Server mode is not implemented on Windows: logs an error and returns 1.
  */
 int win_platform_run_server(const mqvpn_server_cfg_t *cfg);
 

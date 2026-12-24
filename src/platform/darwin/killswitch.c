@@ -20,34 +20,9 @@
  * pass rule follows the utun: added at tunnel-up, dropped when the utun is
  * destroyed. cleanup_killswitch() runs on final shutdown only.
  *
- * VERIFIED on real macOS 26.5 (arm64) — three items, each also flagged at
- * its exact use site below:
- *   1. macOS's stock /etc/pf.conf DOES evaluate anchors under the
- *      "com.apple/" prefix: `pfctl -sr` lists a wildcard com.apple anchor in
- *      the main ruleset, and rules loaded into "com.apple/250.mqvpn" actually
- *      block traffic (curl bound to a physical IF fails while tunnel/lo0/
- *      QUIC-to-server pass). The whole wiring strategy works end to end.
- *   2. `pfctl -E`'s "Token : <N>" line is printed on STDERR (confirmed by
- *      redirecting stdout to /dev/null) with that exact "Token : " prefix;
- *      observed tokens are 19-20 decimal digits (uint64), well within
- *      ks_pf_token[24]. run_pfctl_capture merges both streams anyway.
- *   3. `pfctl -X <token>` precisely releases the enable reference (post-
- *      shutdown `pfctl -s References` returns to "No pf starter references
- *      held"); and the token-less crash path leaves a safe state — a
- *      kill -9'd killswitch instance leaks its enable reference (pf stays
- *      Enabled) but the startup anchor flush removes every rule, so traffic
- *      flows and the lingering +1 reference is harmless (see
- *      cleanup_killswitch()).
- *
- * Anchor rules are NOT tied to this process's lifetime: pf state lives in
- * the kernel, so a crashed mqvpn leaves the anchor (and, if this process
- * was also the one that ran `pfctl -E`, pf itself) resident and blocking
- * — fail-closed by design, the same as Linux's iptables rules surviving a
- * crash. kill_switch_flush_stale_anchor() below is the self-recovery path;
- * it is wired into the startup stale-recovery block in
- * client_session_start (platform_darwin.c), not called from
- * setup_killswitch() — see kill_switch_flush_stale_anchor()'s doc comment
- * for why it cannot live inside setup_killswitch().
+ * The anchor lives in the kernel and outlives a crash (fail-closed, like
+ * the Linux iptables rules). kill_switch_flush_stale_anchor() removes it at
+ * startup (restore_stale_host_state in platform_darwin.c).
  */
 
 #include "platform_internal.h"
@@ -73,8 +48,7 @@
 #endif
 
 /* ------------------------------------------------------------------ */
-/* exec helpers — twins of routing.c's run_route_cmd / dns.c's         */
-/* run_networksetup_capture, targeting "pfctl".                        */
+/* exec helpers (like routing.c's, for pfctl)                          */
 /* ------------------------------------------------------------------ */
 
 static int
@@ -101,26 +75,16 @@ run_pfctl(const char *const argv[])
     return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
 }
 
-/* Pipes `text` into the child's stdin (used for `pfctl -a <anchor> -f -`,
- * which reads the ruleset from stdin rather than a file/argv). Reverse of
- * routing.c's discover_route (which captures the child's stdout): here the
- * parent is the writer and the child is the reader. */
+/* Pipes `text` into the child's stdin (for `pfctl -a <anchor> -f -`). */
 static int
 run_pfctl_stdin(const char *const argv[], const char *text)
 {
     int fds[2];
     if (pipe(fds) < 0) return -1;
 
-    /* Parent-side SIGPIPE protection: if the child dies before consuming
-     * its stdin (execvp failure, pfctl bailing out early on a failed
-     * /dev/pf open when not root), the parent's write() below would raise
-     * SIGPIPE. darwin_platform_run_client DOES install a process-wide
-     * SIGPIPE ignore (added after Ctrl-C-under-tee killed the shutdown
-     * path mid-cleanup on real hardware), which already converts this to
-     * EPIPE — but keep the per-fd F_SETNOSIGPIPE (Darwin-native fcntl;
-     * this file is Darwin-only, so no ifdef) so this helper stays correct
-     * on its own, independent of caller-level signal setup. Either layer
-     * turns the write_failed path below into the live error path. */
+    /* A child that exits before reading (exec failure, not root) would raise
+     * SIGPIPE on our write. The process ignores SIGPIPE already; this keeps
+     * the helper safe without relying on that. */
     if (fcntl(fds[1], F_SETNOSIGPIPE, 1) < 0) {
         close(fds[0]);
         close(fds[1]);
@@ -152,16 +116,13 @@ run_pfctl_stdin(const char *const argv[], const char *text)
         ssize_t w = write(fds[1], text + off, len - off);
         if (w < 0) {
             if (errno == EINTR) continue;
-            /* EPIPE (child gone — F_SETNOSIGPIPE above converted the
-             * would-be SIGPIPE) or any other write error: report failure
-             * after reaping the child. */
+            /* EPIPE or other error: fail after reaping the child. */
             write_failed = 1;
             break;
         }
         off += (size_t)w;
     }
-    close(fds[1]); /* EOF for the child's read of stdin, whether or not the write loop
-                      above succeeded */
+    close(fds[1]); /* EOF for the child */
 
     int status = 0;
     while (waitpid(pid, &status, 0) < 0)
@@ -171,26 +132,9 @@ run_pfctl_stdin(const char *const argv[], const char *text)
     return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
 }
 
-/* Runs argv and captures its output for parsing (used for `pfctl -E`,
- * whose "Token : <N>" line's stream is unverified — see item 2 in the
- * file header). Captures BOTH stdout and stderr through ONE pipe by
- * dup2'ing its write end onto both fd 1 and fd 2 in the child, so the
- * caller can find the token line regardless of which stream it landed on.
- * Parent loop-reads to EOF with EINTR retry, twin of dns.c's
- * run_networksetup_capture but with a simpler buffer-full policy: dns.c
- * probes one extra byte and fails loudly on overflow; here the parent
- * just stops reading and closes the pipe. What happens next depends on
- * the child: if it had already written its (small) output into the pipe
- * buffer and exited, this returns 0 with a truncated capture and a
- * missing token falls through to setup_killswitch's NON-fatal empty-token
- * path; if it was still writing, the closed read end makes its writes
- * fail with EPIPE (the child inherits the client's process-wide SIGPIPE
- * SIG_IGN — see run_pfctl), so pfctl either exits nonzero (this returns
- * -1 and setup_killswitch treats it as a FATAL `pfctl -E` failure,
- * active=1 → cleanup) or exits 0 with the truncated capture handled by
- * the same non-fatal empty-token path. All outcomes are safe, and all are
- * practically unreachable for `pfctl -E`'s ~2-line output against the
- * 256-byte capture buffer. */
+/* Runs argv and captures stdout and stderr together (the `pfctl -E` token
+ * is on stderr). A full buffer just stops the read: a truncated capture
+ * loses only the token, which setup_killswitch tolerates. */
 static int
 run_pfctl_capture(const char *const argv[], char *out, size_t outlen)
 {
@@ -277,11 +221,7 @@ build_pf_rules(const platform_ctx_t *p, char *buf, size_t buflen)
     size_t off = 0;
     int n;
 
-    /* Fail closed on an empty server IP: pf accepts "pass out ... to
-     * port = N" with no host and matches ANY destination — emitting that
-     * would silently turn the server exception into a full UDP bypass.
-     * client_session_start (platform_darwin.c) fills server_ip_str right after address
-     * resolution, so this only fires if a future caller reorders that. */
+    /* An empty host makes the server pass match ANY destination. */
     if (p->server_ip_str[0] == '\0') {
         LOG_ERR("kill switch: server IP string is empty; refusing to emit a "
                 "match-any pass rule");
@@ -349,18 +289,9 @@ setup_killswitch(platform_ctx_t *p)
         return 0;
     }
 
-    /* `-f -` is a single atomic ruleset replace on the pfctl side (unlike
-     * Linux's sequential iptables -I/-A calls, which can leave a partial
-     * chain on a mid-sequence failure): a pfctl PARSE failure leaves the
-     * anchor untouched. But run_pfctl_stdin returning -1 does not prove
-     * the child loaded nothing — a parent-side failure (waitpid error, or
-     * a partial write whose truncated text still parsed as a valid
-     * pass-only ruleset and made the child exit 0) can coexist with a
-     * loaded anchor. "active=0 but rules loaded" would be unrecoverable
-     * until the next startup flush (cleanup_killswitch early-returns on
-     * !killswitch_active), so take the conservative Linux-canon shape
-     * (Linux's setup_killswitch()) on load failure too: mark active and unwind.
-     * One extra flush of an empty/absent anchor is harmless. */
+    /* `-f -` replaces the ruleset atomically, but a -1 here does not prove
+     * nothing loaded (e.g. a partial write that still parsed). Mark active
+     * on any failure so cleanup_killswitch flushes the anchor. */
     p->ks_pf_token[0] = '\0'; /* before the failure path below can reach cleanup */
     const char *load_argv[] = {"pfctl", "-a", MQVPN_PF_ANCHOR, "-f", "-", NULL};
     if (run_pfctl_stdin(load_argv, rules) < 0) {
@@ -370,15 +301,8 @@ setup_killswitch(platform_ctx_t *p)
         return -1;
     }
 
-    /* From this point on the anchor IS loaded (item 1 in the file header:
-     * unverified whether macOS's stock pf.conf actually evaluates it, but
-     * we must assume it might). Set killswitch_active BEFORE calling
-     * cleanup_killswitch on any failure below — WITHOUT that,
-     * cleanup_killswitch's `!killswitch_active` early-return would skip
-     * the anchor flush and leave the block-everything rules resident (and
-     * live, if pf happens to already be enabled by another holder), with
-     * no later call site left to remove them. Exactly the pattern Linux's
-     * setup_killswitch uses on its own first failure (linux/killswitch.c). */
+    /* The anchor is loaded: set killswitch_active before cleanup_killswitch
+     * on any failure below, or the cleanup would skip the flush. */
     char cap[256];
     const char *enable_argv[] = {"pfctl", "-E", NULL};
     if (run_pfctl_capture(enable_argv, cap, sizeof(cap)) < 0) {
@@ -388,18 +312,11 @@ setup_killswitch(platform_ctx_t *p)
         return -1;
     }
 
-    /* Token line format ("Token : <N>") and which stream it lands on are
-     * both unverified on real hardware (item 2, file header) —
-     * run_pfctl_capture already merged both streams into `cap`. Keep the
-     * match strict (exact "Token : " casing/spacing) rather than guessing
-     * at case-insensitive variants; if the real format differs this simply
-     * falls through to the non-fatal empty-token path below. */
+    /* Strict match on "Token : " (item 2, file header); any other format
+     * takes the non-fatal empty-token path. */
     const char *tok = strstr(cap, "Token : ");
     if (tok) {
         tok += strlen("Token : ");
-        /* Every tok[i] read below is bounded by toklen first (cap is
-         * NUL-terminated by run_pfctl_capture, so strlen is safe), keeping
-         * the index-before-bound ordering explicit. */
         size_t toklen = strlen(tok);
         size_t i = 0;
         while (i < toklen && i < sizeof(p->ks_pf_token) - 1 && tok[i] >= '0' &&
@@ -408,20 +325,15 @@ setup_killswitch(platform_ctx_t *p)
             i++;
         }
         p->ks_pf_token[i] = '\0';
-        /* Digit run truncated (buffer filled while the next source char is
-         * still a digit): a wrong token is worse than none — cleanup's
-         * `pfctl -X <wrong>` would fail (or decrement the wrong reference)
-         * with no diagnostic, whereas the empty-token path below at least
-         * WRNs and documents the leaked reference. Discard it. */
+        /* Truncated token: drop it, since `pfctl -X` with a wrong token
+         * could release someone else's reference. */
         if (i == sizeof(p->ks_pf_token) - 1 && i < toklen && tok[i] >= '0' &&
             tok[i] <= '9')
             p->ks_pf_token[0] = '\0';
     }
     if (p->ks_pf_token[0] == '\0') {
-        /* NON-FATAL: pf is already enabled and the anchor already loaded,
-         * so the kill switch IS active regardless of whether the token was
-         * captured. Losing the token only degrades cleanup's precision —
-         * see cleanup_killswitch for what happens then. */
+        /* Non-fatal: the kill switch is active; only cleanup loses the
+         * token (see cleanup_killswitch). */
         LOG_WRN("pfctl -E enabled pf but no reference token could be parsed from its "
                 "output; kill switch remains active with an empty token");
     }
@@ -436,9 +348,7 @@ cleanup_killswitch(platform_ctx_t *p)
 {
     if (!p->killswitch_active) return;
 
-    /* Idempotent by design (fixed anchor name; flushing an already-empty
-     * or nonexistent anchor is a harmless no-op), so failures here are not
-     * treated specially. */
+    /* Flushing an empty or absent anchor is harmless; ignore failures. */
     const char *flush_argv[] = {"pfctl", "-a", MQVPN_PF_ANCHOR, "-F", "all", NULL};
     (void)run_pfctl(flush_argv);
 
@@ -447,23 +357,9 @@ cleanup_killswitch(platform_ctx_t *p)
         (void)run_pfctl(disable_argv);
         p->ks_pf_token[0] = '\0';
     } else {
-        /* No token (setup_killswitch's non-fatal empty-token path, or a
-         * partial-failure path that never reached the `pfctl -E` call at
-         * all) — item 3 (file header): `pfctl -X <token>` is the correct
-         * precise decrement of the reference count `pfctl -E` incremented,
-         * but with no token we cannot issue it. `pfctl -d` is NOT an
-         * acceptable substitute: it force-disables pf outright, dropping
-         * every OTHER holder's enable reference too (macOS's own
-         * Application Firewall / other VPN clients / a user's manual
-         * `pfctl -e`), which is a strictly worse outcome than what we're
-         * trying to avoid. The judgment call is that this is safe to leave
-         * alone: the anchor flush above already removed every filtering
-         * rule this process ever added, so the lingering +1 reference
-         * count has no observable effect on traffic — it only means `pfctl
-         * -d` (issued by someone else, later) will leave pf enabled one
-         * reference longer than it "should". UNVERIFIED on real hardware
-         * (item 3, file header): confirm pf's reference counting actually
-         * behaves this way before relying on it in production. */
+        /* No token: leak our enable reference (harmless with the anchor
+         * flushed; item 3, file header). Never `pfctl -d`: it disables pf
+         * for every other holder too. */
         LOG_WRN("kill switch cleanup: no pf enable token captured; flushed anchor %s "
                 "but leaving pf's enable reference count as-is (leaked +1, harmless — "
                 "no filtering rules remain after the flush)",

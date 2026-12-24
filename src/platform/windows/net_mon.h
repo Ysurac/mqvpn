@@ -2,9 +2,8 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 /*
- * net_mon.h — Windows path recovery accelerator (sibling of Linux
- * netlink_mon.h). Phase 1: 3s poll reconciler that drops dead paths and
- * re-adds/reactivates recovered ones. Phase 2 (later): IP Helper event source.
+ * net_mon.h — Windows path recovery (counterpart of Linux netlink_mon.h): a
+ * 3 s poll that drops dead paths and re-adds/reactivates recovered ones.
  */
 
 #ifndef MQVPN_NET_MON_WIN_H

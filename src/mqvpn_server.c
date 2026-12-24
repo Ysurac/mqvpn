@@ -241,25 +241,20 @@ struct svr_conn_s {
     int sched_swapped;
 
 #ifdef MQVPN_HYBRID_TCP_EGRESS_ENABLED
-    int tcp_flow_count; /* per-session cap enforcement lands with the
-                         * server-side limits work — no 5-tuple table needed
-                         * server-side per Design Decision D2. */
+    int tcp_flow_count; /* connect-tcp flows open, capped by tcp_max_flows */
 #endif
 };
 
-/* Forward decl: reorder RX deliver trampoline (defined near the datagram
- * callbacks) — referenced earlier in cb_h3_conn_create when engines are made. */
+/* Forward decl: the reorder RX deliver callback. */
 static void svr_reorder_deliver(const uint8_t *pkt, size_t len, void *ctx);
 
-/* Forward decl: per-conn context teardown (defined with the H3 close path) —
- * cb_refuse frees pre-H3 contexts through it, ahead of its definition. */
+/* Forward decl: per-conn context teardown, used by cb_refuse. */
 static void svr_conn_free(svr_conn_t *conn);
 
 static void svr_fq_count_drops(svr_conn_t *conn);
 
 /* Role of an inbound H3 request stream, decided at header parse.
- * Unrecognized requests keep ROLE_UNKNOWN, which now gets an explicit 501
- * (see cb_request_read) instead of the historical capsule fall-through. */
+ * Unrecognized requests stay ROLE_UNKNOWN and get a 501 (cb_request_read). */
 typedef enum {
     SVR_STREAM_ROLE_UNKNOWN = 0,
     SVR_STREAM_ROLE_CONNECT_IP,
@@ -289,13 +284,12 @@ struct svr_stream_s {
      * (svr_stream_send_capsule); flushed from cb_request_write. */
     uint8_t *tx_pend;
     size_t tx_pend_len;
+    uint64_t capsule_skip; /* bytes left of a capsule the server does not handle */
 
 #ifdef MQVPN_HYBRID_TCP_EGRESS_ENABLED
-    /* Per D2, xqc_h3_request_t's user_data slot stays svr_stream_t*
-     * everywhere; per-flow egress state hangs off THIS field instead of
-     * ever calling xqc_h3_request_set_user_data() a second time. */
-    void *tcp_egress_flow; /* svr_tcp_egress_flow_t*, opaque here — only
-                            * tcp_egress.c casts it. */
+    /* Egress flow state (svr_tcp_egress_flow_t *, opaque here). It lives
+     * here so the request's user_data stays this svr_stream_t. */
+    void *tcp_egress_flow;
 #endif
 };
 
@@ -321,20 +315,15 @@ struct mqvpn_server_s {
     /* holds a share of the process's xquic clock (mqvpn_xqc_clock_acquire) */
     int xqc_clock_held;
 
-    /* Shared transport (installed once via set_transport). tops.send != NULL
-     * iff installed; transport_ctx is an opaque payload (NULL legal). The
-     * outer-UDP TX totals live in the transport too: svr_tx_totals() reads
-     * them back through tops.get_stats for mqvpn_server_get_stats and the
-     * "udp-tx: " teardown line. Unlike the client there is nothing to
-     * retire — one shared transport lives as long as the server. */
+    /* Shared transport, installed once by set_transport (tops.send != NULL
+     * iff installed; transport_ctx may be NULL). It lives as long as the
+     * server. svr_tx_totals reads its UDP TX totals via tops.get_stats. */
     mqvpn_server_transport_ops_t tops;
     void *transport_ctx;
     mqvpn_server_tx_scope_t next_tx_scope; /* last issued scope; 0 = none yet */
     int tx_zero_return_logged; /* once-per-server guard for the 0-return log */
-    /* 1 = the batched send callback (cb_write_mmsg_ex) was registered. Also
-     * drives conn_settings.defer_send_flush, so the two can never disagree — see
-     * mqvpn_conn_settings.h. Independent of the transport's own GSO capability:
-     * a bind without GSO still batches its writes. */
+    /* 1 = cb_write_mmsg_ex was registered; also passed as defer_send_flush
+     * (mqvpn_conn_settings.h). A bind without GSO still batches its writes. */
     int tx_batch;
     struct sockaddr_storage local_addr;
     socklen_t local_addrlen;
@@ -403,18 +392,12 @@ struct mqvpn_server_s {
     uint64_t dgram_recv;
     uint64_t dgram_lost;
     uint64_t dgram_acked;
-    /* Set ONCE in mqvpn_server_create after calloc; never re-written.
-     * mqvpn_server_uptime_seconds() uses (now_us() - boot_us) / 1e6. */
+    /* Set in mqvpn_server_new; mqvpn_server_uptime_seconds counts from it. */
     uint64_t boot_us;
 
-    /* Egress fd budget, computed ONCE in mqvpn_server_new and intentionally
-     * frozen: the platform sizes its fd->event registry from this value at
-     * startup, so admission (tcp_egress.c's 503 cap check) must use the
-     * same snapshot — recomputing per call would let a runtime setrlimit
-     * grow admission past the fixed registry (flows admitted but never
-     * polled). min(rlimit_nofile - reserve, config.hybrid.tcp_max_global_flows
-     * [TcpMaxGlobalFlows / "tcp_max_global_flows"]) — see
-     * svr_compute_egress_fd_budget. */
+    /* Egress fd budget (svr_compute_egress_fd_budget), fixed at
+     * mqvpn_server_new: the platform sizes its fd registry from it at
+     * startup, so admission must not grow past it after a setrlimit. */
     int egress_fd_budget;
 
     /* Log filtering */
@@ -433,22 +416,13 @@ struct mqvpn_server_s {
     svr_log_rl_t rl_user_cap;
 
 #ifdef MQVPN_HYBRID_TCP_EGRESS_ENABLED
-    /* Connect-stage bookkeeping for src/hybrid/tcp_egress.c: STORAGE only.
-     * Contents are mutated exclusively by tcp_egress.c through the bundled
-     * ctx accessor in mqvpn_server_internal.h (svr_get_tcp_egress_ctx) —
-     * this file never reads or writes them directly.
-     * tcp_egress_flow_list_head is the head of tcp_egress.c's intrusive
-     * doubly-linked (D3) list; the struct is forward-declared in
-     * mqvpn_server_internal.h and defined only in tcp_egress.c, so the
-     * pointer is typed but the layout stays opaque here. */
+    /* Storage for src/hybrid/tcp_egress.c, which alone changes these
+     * through svr_get_tcp_egress_ctx. flow_list_head heads its intrusive
+     * list of flows. */
     int tcp_egress_global_fd_count;
-    /* Cumulative counters (never decrement), same STORAGE-only contract as
-     * tcp_egress_global_fd_count above — mutated only by tcp_egress.c via
-     * svr_get_tcp_egress_ctx. flows_total_opened counts every admitted
-     * egress flow; flows_rejected_cap counts every SYN refused by a cap
-     * (503) — the global fd-budget cap and the per-session tcp_max_flows
-     * cap, NOT ACL 403s or 5xx syscall failures. Surfaced as get_stats'
-     * tcp_flows_total / tcp_flows_rejected. */
+    /* Cumulative, for get_stats' tcp_flows_total / tcp_flows_rejected:
+     * admitted flows, and flows refused with 503 by the fd budget or
+     * tcp_max_flows (not ACL 403s or other 5xx). */
     uint64_t tcp_egress_flows_total_opened;
     uint64_t tcp_egress_flows_rejected_cap;
     struct svr_tcp_egress_flow_s *tcp_egress_flow_list_head;
@@ -497,13 +471,8 @@ now_us(void)
     return mqvpn_clock_us();
 }
 
-/* One-shot at mqvpn_server_new (rlimit-derived headroom under the
- * config-supplied cap, config.hybrid.tcp_max_global_flows — TcpMaxGlobalFlows
- * in INI/JSON, MQVPN_TCP_MAX_GLOBAL_FLOWS_DEFAULT if unset); the result is
- * stored in s->egress_fd_budget and intentionally never recomputed — see
- * that field's comment for the admission/registry non-divergence rationale.
- * `configured_max` is a plain uint32_t (not the whole config struct) so this
- * stays a pure, easily-unit-testable function of its input. */
+/* min(RLIMIT_NOFILE - 64 (POSIX), configured_max), where configured_max is
+ * config.hybrid.tcp_max_global_flows. Run once; see egress_fd_budget. */
 static int
 svr_compute_egress_fd_budget(uint32_t configured_max)
 {
@@ -709,14 +678,9 @@ cb_xqc_log_write(xqc_log_level_t lvl, const void *buf, size_t size, void *user_d
     mqvpn_server_t *s = (mqvpn_server_t *)user_data;
     if (!s->cbs.log) return;
 
-    /* Reverse map: xquic→mqvpn for display severity. xquic enum is
-     * REPORT=0, FATAL=1, ERROR=2, WARN=3, STATS=4, INFO=5, DEBUG=6.
-     * This is intentionally NOT the inverse of the forward map below
-     * (the engine-threshold setting near the bottom of this file) — the
-     * forward map shifts INFO→WARN to suppress xquic's per-packet noise
-     * at the engine level; this reverse map keeps incoming severity
-     * honest so a real xquic warning is shown as a warning, not
-     * relabelled as INFO. Don't symmetrize the two. */
+    /* xquic -> mqvpn severity. Not the inverse of mqvpn_xqc_log_level, which
+     * maps INFO to WARN to quiet the engine: an xquic warning stays a
+     * warning here. */
     mqvpn_log_level_t ml;
     switch (lvl) {
     case XQC_LOG_REPORT:
@@ -745,14 +709,11 @@ cb_xqc_log_write(xqc_log_level_t lvl, const void *buf, size_t size, void *user_d
 
 /* ─── Transport send helpers ─── */
 
-/* Offer n datagrams to the shared transport under `scope`. Folds the
- * 0-return contract violation into MQVPN_TX_FAILED (logged once per server)
- * and accounts bytes_tx for the accepted prefix.*
- * The result MUST be mapped explicitly at every callsite, never handed
- * back to xquic as-is: MQVPN_TX_WOULD_BLOCK(-1) / MQVPN_TX_FAILED(-2) are
- * numerically equal to XQC_SOCKET_ERROR(-1) / XQC_SOCKET_EAGAIN(-2) with
- * the meanings SWAPPED, so a bare `return k;` would turn a transient block
- * into a connection teardown. */
+/* Offer n datagrams to the shared transport under `scope`; counts bytes_tx
+ * for the accepted prefix, and treats a 0 return as MQVPN_TX_FAILED (logged
+ * once). Callers must map the result: MQVPN_TX_WOULD_BLOCK (-1) and
+ * MQVPN_TX_FAILED (-2) equal XQC_SOCKET_ERROR and XQC_SOCKET_EAGAIN with the
+ * meanings swapped. */
 static int
 svr_transport_send(mqvpn_server_t *s, mqvpn_server_tx_scope_t scope,
                    const mqvpn_datagram_t *bufs, unsigned n, const struct sockaddr *peer,
@@ -822,13 +783,8 @@ cb_write_socket_ex(uint64_t path_id, const unsigned char *buf, size_t size,
 }
 
 #if defined(__linux__)
-/* Batched send for post-accept server conns: one shared transport, sends
- * tagged with the connection's scope so per-destination sticky GSO state
- * lives in the transport with the connection's lifetime. One transport
- * serves every client, so — unlike the client's cb_write_mmsg_ex, which
- * resolves a path_entry_t per path_id — there is nothing to look up here
- * and path_id is unused, for the same reason cb_write_socket_ex ignores it
- * above. */
+/* Batched send for accepted connections, tagged with the connection's
+ * scope. One transport serves every client, so path_id is unused. */
 static ssize_t
 cb_write_mmsg_ex(uint64_t path_id, const struct iovec *msg_iov, unsigned int vlen,
                  const struct sockaddr *peer, socklen_t peerlen, void *conn_user_data)
@@ -913,14 +869,9 @@ cb_refuse(xqc_engine_t *engine, xqc_connection_t *conn, const xqc_cid_t *cid,
     (void)engine;
     (void)conn;
     (void)cid;
-    /* Fires from xqc_conn_destroy for a connection that set SERVER_ACCEPT but
-     * never negotiated an ALPN — so cb_h3_conn_create / cb_h3_conn_close never
-     * ran. user_data is the svr_conn_t* bound in cb_accept; free it here. This
-     * is the pre-H3 counterpart of cb_h3_conn_close, and the two are mutually
-     * exclusive in xqc_conn_destroy (UPPER_CONN_EXIST selects the ALPN close
-     * path, else SERVER_ACCEPT selects refuse), so there is no double free.
-     * Such a connection never entered the session table or addr pool, so no
-     * other bookkeeping is required. */
+    /* An accepted connection that never reached H3: free the context bound
+     * in cb_accept. xqc_conn_destroy calls either this or cb_h3_conn_close,
+     * never both. It holds no session or pool address. */
     svr_conn_t *conn_ctx = (svr_conn_t *)user_data;
     if (conn_ctx) svr_conn_free(conn_ctx);
 }
@@ -989,15 +940,12 @@ cb_path_removed(const xqc_cid_t *cid, uint64_t path_id, void *conn_user_data)
  *  H3 connection callbacks
  * ================================================================ */
 
-/* §5: create the reorder shim engines when locally enabled and not already
- * present. TX stamping stays gated on peer_reorder_supported (set when the
- * client advertises in its CONNECT-IP request), so until then everything is
- * sent RAW. The hash seeds need not match the peer (§6.2); derive from
- * now_us(). Shared by cb_h3_conn_create (first tunnel) and
- * svr_connect_ip_on_request (re-establishment after svr_session_release freed
- * the previous generation's engines — each tunnel generation gets fresh
- * sequence/flow state). On alloc failure both engines are left NULL (RAW
- * fallback); a later re-establishment naturally retries the alloc. */
+/* Create the reorder shim engines when enabled locally and not yet present:
+ * from cb_h3_conn_create, and from svr_connect_ip_on_request for each
+ * re-established tunnel (fresh state each time). Nothing is stamped until the
+ * client advertises mqvpn-reorder (tx.peer_reorder_supported). The hash seeds
+ * need not match the peer. On alloc failure both stay NULL and traffic goes
+ * RAW. */
 static void
 svr_conn_reorder_engines_init(mqvpn_server_t *s, svr_conn_t *conn)
 {
@@ -1024,10 +972,7 @@ svr_conn_reorder_engines_init(mqvpn_server_t *s, svr_conn_t *conn)
 static int
 cb_h3_conn_create(xqc_h3_conn_t *h3_conn, const xqc_cid_t *cid, void *conn_user_data)
 {
-    /* The per-connection context was allocated and bound as the transport
-     * user_data back in cb_accept; xquic hands it back here (conn_create_notify
-     * passes conn->user_data). Fill in the H3-specific fields — do NOT
-     * allocate a second context. */
+    /* The context cb_accept bound; fill in the H3 fields. */
     svr_conn_t *conn = (svr_conn_t *)conn_user_data;
     if (!conn) return -1;
     mqvpn_server_t *s = conn->server;
@@ -1178,9 +1123,8 @@ svr_conn_free(svr_conn_t *conn)
     }
     mqvpn_dedup_rx_free(conn->dedup_rx);
     conn->dedup_rx = NULL;
-    /* Release the transport scope exactly once. Clear before calling out
-     * (re-entrancy guard, same rule as the client); scope 0 is transient and
-     * is never released. */
+    /* Clear before calling out, so a re-entrant call cannot release it
+     * twice. Scope 0 is transient and never released. */
     mqvpn_server_tx_scope_t scope = conn->tx_scope;
     conn->tx_scope = 0;
     if (scope != 0 && conn->server && conn->server->tops.release_scope)
@@ -1188,13 +1132,9 @@ svr_conn_free(svr_conn_t *conn)
     free(conn);
 }
 
-/* Debug-only consistency check for the session table. The double CONNECT-IP
- * corruption (a second establishment overwriting conn->assigned_ip and adding
- * a second sessions[] slot for the same conn) only surfaced as a heap UAF at
- * teardown, far from the cause. These invariants abort at the exact tick the
- * table goes inconsistent instead. No-op under NDEBUG (build.sh forces
- * Release/NDEBUG; this runs in the Debug/sanitizer builds and CI). Cheap: at
- * most MQVPN_ADDR_POOL_MAX (254) slots. */
+/* Debug-only session table check: aborts at the tick the table goes
+ * inconsistent, rather than as a use-after-free at teardown. No-op under
+ * NDEBUG. */
 #ifndef NDEBUG
 static void
 svr_check_session_invariants(const mqvpn_server_t *s)
@@ -1209,11 +1149,8 @@ svr_check_session_invariants(const mqvpn_server_t *s)
         /* A registered slot must hold a live address... */
         assert(c->assigned_ip.s_addr != 0 &&
                "session slot points at a conn with no assigned address");
-        /* ...and that address must map back to THIS slot. A second
-         * establishment on the same conn overwrites assigned_ip, leaving the
-         * first slot pointing at a conn whose address now decodes to a
-         * different offset — this is the assert that fires on the double
-         * CONNECT-IP corruption. */
+        /* ...that maps back to this slot (a second establishment on the
+         * same conn would break this). */
         uint32_t mapped = ntohl(c->assigned_ip.s_addr) - base_h;
         assert(mapped == (uint32_t)off &&
                "session slot offset does not match its conn's assigned address");
@@ -1449,10 +1386,8 @@ cb_h3_handshake_finished(xqc_h3_conn_t *h3_conn, void *conn_user_data)
  *  MASQUE session handling
  * ================================================================ */
 
-/* Canned error responses. Callers on the H3 read-notify path deliberately
- * ignore the return value: escalating a failed canned-response send by
- * returning an error from the notify callback would kill the whole H3
- * connection (XQC_H3_CONN_ERR) — worse than dropping the reply. */
+/* Canned error responses. Callers on the read-notify path ignore the result:
+ * returning an error from the callback would close the whole H3 connection. */
 static int
 svr_masque_send_403(xqc_h3_request_t *h3_request)
 {
@@ -1465,8 +1400,7 @@ svr_masque_send_403(xqc_h3_request_t *h3_request)
     return xqc_h3_request_send_headers(h3_request, &hdrs, 1) < 0 ? -1 : 0;
 }
 
-/* Unrecognized :protocol (or missing Extended CONNECT framing entirely):
- * explicit 501, replacing the historical silent capsule fall-through. */
+/* Unrecognized :protocol, or no Extended CONNECT: 501. */
 static int
 svr_masque_send_501(xqc_h3_request_t *h3_request)
 {
@@ -1479,11 +1413,9 @@ svr_masque_send_501(xqc_h3_request_t *h3_request)
     return xqc_h3_request_send_headers(h3_request, &hdrs, 1) < 0 ? -1 : 0;
 }
 
-/* Second CONNECT-IP request on a connection that already holds a tunnel:
- * 409 Conflict. mqvpn binds one tunnel (one pool address, one sessions[] slot)
- * per H3 connection; the extra request is refused rather than tearing down the
- * connection, so the client's existing tunnel keeps working. RFC 9484 S4.1
- * leaves both the choice to reject and the status code to proxy policy. */
+/* Second CONNECT-IP request on a connection that holds a tunnel: 409. One
+ * tunnel per H3 connection; refusing the request keeps the existing tunnel
+ * working. RFC 9484 §4.1 leaves this to proxy policy. */
 static int
 svr_masque_send_409(xqc_h3_request_t *h3_request)
 {
@@ -1711,9 +1643,9 @@ ip_assigned:;
          .flags = 0},
     };
     int resp_count = 2;
-    /* §19.2/§19.3: echo mqvpn-reorder only when the server has it enabled, the rx
-     * engine actually allocated, AND the client advertised. Echoing with a NULL
-     * engine would tell the client to stamp packets we then drop (blackhole). */
+    /* Echo mqvpn-reorder only when it is enabled here, the rx engine exists
+     * and the client advertised it: without the engine the client would stamp
+     * packets this side then drops. */
     if (mqvpn_reorder_should_advertise(s->config.reorder.mode, conn->reorder_rx) &&
         conn->peer_reorder_supported) {
         resp_hdrs[resp_count].name =
@@ -1969,8 +1901,7 @@ fail_release_ip:
                                      ntohl(s->pool.base.s_addr)))
         mqvpn_addr_pool_release(&s->pool, &conn->assigned_ip);
     memset(&conn->assigned_ip, 0, sizeof(conn->assigned_ip));
-    /* Always 0/zero on the goto paths today; reset for safety against
-     * future edits that move the assignments above. */
+    /* Defensive: these are still zero on every path here. */
     conn->has_v6 = 0;
     memset(&conn->assigned_ip6, 0, sizeof(conn->assigned_ip6));
     conn->masque_stream_id = 0;
@@ -2032,16 +1963,9 @@ cb_request_close(xqc_h3_request_t *h3_request, void *strm_user_data)
         if (stream->conn && stream->role == SVR_STREAM_ROLE_CONNECT_IP)
             svr_session_release(stream->conn->server, stream->conn);
 #ifdef MQVPN_HYBRID_TCP_EGRESS_ENABLED
-        /* A connect-tcp stream can close (client resets it, or the H3
-         * connection itself is torn down) while its egress flow is still
-         * CONNECTING or ACTIVE. Tear the flow down here too — closes the
-         * fd, unregisters it from the platform reactor, unlinks it from
-         * the D3 tick list, decrements both flow counters, and frees it.
-         * If the flow already went through svr_tcp_egress_flow_destroy via
-         * fail_connect/timeout (which NULLs this same field), this is a
-         * no-op: exactly-once teardown either way, and destroy never
-         * touches h3_request so calling it from a stream-close path (where
-         * the request is already going away) is safe. */
+        /* The stream can close while its egress flow is still connecting or
+         * active: destroy the flow. A flow already destroyed has NULLed this
+         * field, and destroy never touches h3_request. */
         if (stream->role == SVR_STREAM_ROLE_CONNECT_TCP && stream->conn &&
             stream->tcp_egress_flow) {
             svr_tcp_egress_flow_destroy(stream->conn->server, stream->tcp_egress_flow);
@@ -2112,9 +2036,8 @@ svr_parse_request_headers(mqvpn_server_t *s, xqc_http_headers_t *headers,
             h->value.iov_len == 5 && memcmp(h->value.iov_base, "https", 5) == 0)
             out->has_scheme_https = 1;
         if (h->name.iov_len == 5 && memcmp(h->name.iov_base, ":path", 5) == 0) {
-            /* Raw capture for connect-tcp's own template parse
-             * (svr_tcp_egress_parse_path); has_valid_path below stays
-             * CONNECT-IP's specific fixed-prefix check. */
+            /* Raw for connect-tcp (svr_tcp_egress_parse_path); has_valid_path
+             * is CONNECT-IP's prefix check. */
             out->path = (const char *)h->value.iov_base;
             out->path_len = h->value.iov_len;
             if (h->value.iov_len >= 24 &&
@@ -2142,7 +2065,6 @@ svr_parse_request_headers(mqvpn_server_t *s, xqc_http_headers_t *headers,
             out->sched = (const char *)h->value.iov_base;
             out->sched_len = h->value.iov_len;
         }
-        /* §19.3: client advertised mqvpn-reorder → it supports the shim. */
         if (mqvpn_reorder_header_match(h->name.iov_base, h->name.iov_len,
                                        h->value.iov_base, h->value.iov_len)) {
             out->has_reorder_hdr = 1;
@@ -2158,9 +2080,7 @@ svr_parse_request_headers(mqvpn_server_t *s, xqc_http_headers_t *headers,
     }
 }
 
-/* Whether request-level auth must be checked at all — shared by CONNECT-IP
- * and connect-tcp so the two protocols can never silently diverge on this.
- * Declared in mqvpn_server_internal.h. */
+/* See mqvpn_server_internal.h. */
 int
 svr_auth_required(const mqvpn_server_t *s)
 {
@@ -2170,15 +2090,8 @@ svr_auth_required(const mqvpn_server_t *s)
     return s->auth_latched || (s->config.auth_key[0] != '\0') || (s->config.n_users > 0);
 }
 
-/* Credential check shared by every authenticated request type (CONNECT-IP,
- * connect-tcp). Constant-time over the global PSK and ALL configured users
- * regardless of early match. Returns 0 and writes the matched identity
- * ("(global)" or the user name) into out_username on success; -1 on
- * failure. Does NOT touch conn state and does NOT log — the caller records
- * username/connected_at_us, logs, and sends the 403. Precondition: caller
- * has already determined auth is required (svr_auth_required); with no
- * credentials configured this always returns -1. Declared (non-static) in
- * mqvpn_server_internal.h for src/hybrid/tcp_egress.c. */
+/* See mqvpn_server_internal.h. Writes no conn state and does not log: the
+ * caller records the username, logs and sends the 403. */
 int
 svr_auth_check(const mqvpn_server_t *s, const char *auth_token, size_t auth_token_len,
                char *out_username, size_t username_cap)
@@ -2489,20 +2402,8 @@ svr_connect_ip_on_request(mqvpn_server_t *s, svr_stream_t *stream,
     return 0;
 }
 
-/* Egress ACL policy snapshot for src/hybrid/tcp_egress.c (connect-tcp
- * destination check). Declared in mqvpn_server_internal.h. The v4 tunnel
- * subnet (tunnels[0]) is derived from the SAME address pool CONNECT-IP
- * address assignment uses (s->pool) — addr_pool.c enforces prefix_len in
- * [16,30] at init time, so mqvpn_cidr_premask below never hits a
- * pathological prefix from arbitrary (config-supplied) egress_allow/
- * egress_deny entries. tunnels[1] (v6) mirrors tunnels[0] from s->pool.base6/
- * prefix6, but ONLY when s->pool.has_v6 (i.e. Subnet6 was configured) —
- * left at family == 0 (the unset sentinel) otherwise. This gate is
- * load-bearing, not cosmetic: mqvpn_cidr_match ignores prefix_len when
- * family == 0, but a same-shaped {family=6, prefix_len=0} would be
- * indistinguishable from a real "::/0" entry and would match EVERY v6
- * address, silently denying all v6 egress for any server that never
- * configured Subnet6. */
+/* See mqvpn_server_internal.h. The pool's prefix lengths are validated at
+ * init, so mqvpn_cidr_premask gets a valid one. */
 void
 svr_get_egress_policy(const mqvpn_server_t *s, const mqvpn_cidr_entry_t **allow,
                       int *n_allow, const mqvpn_cidr_entry_t **deny, int *n_deny,
@@ -2530,15 +2431,12 @@ svr_get_egress_policy(const mqvpn_server_t *s, const mqvpn_cidr_entry_t **allow,
         memcpy(tunnels[1].net, s->pool.base6.s6_addr, 16);
         mqvpn_cidr_premask(tunnels[1].net, tunnels[1].prefix_len);
     }
-    /* else: family stays 0 (memset above) — the unset sentinel, NOT a
-     * {family=6, prefix_len=0} "match everything" shape. See the has_v6
-     * gate rationale in this function's docstring. */
+    /* else family 0 (unset), not ::/0, which would deny all v6 egress */
 }
 
 #ifdef MQVPN_HYBRID_TCP_EGRESS_ENABLED
 /* ---- connect()/relay boundary accessors for src/hybrid/tcp_egress.c ----
- * See the docstring block in mqvpn_server_internal.h for why each of these
- * exists as its own narrow function. */
+ * See mqvpn_server_internal.h. */
 
 void **
 svr_stream_tcp_egress_flow_ptr(void *stream)
@@ -2616,10 +2514,7 @@ svr_now_us(void)
     return now_us();
 }
 
-/* Formats once locally, then hands the finished string to server_log as a
- * literal "%s" argument — reuses server_log's null/level-gate and cbs.log
- * dispatch instead of duplicating them here (server_log can't take a
- * va_list, so a one-shot vsnprintf is the only way to bridge `...`). */
+/* server_log takes no va_list, so format here and pass the result as "%s". */
 void
 svr_log(mqvpn_server_t *s, mqvpn_log_level_t level, const char *fmt, ...)
 {
@@ -2633,17 +2528,12 @@ svr_log(mqvpn_server_t *s, mqvpn_log_level_t level, const char *fmt, ...)
 }
 #endif /* MQVPN_HYBRID_TCP_EGRESS_ENABLED */
 
-/* Compiled unconditionally — NOT part of the egress helper block above:
- * mqvpn_server_destroy calls this on every platform (the deferred-flush
- * batching is a UDP-GSO concern, independent of the Linux-only TCP egress;
- * defining it under MQVPN_HYBRID_TCP_EGRESS_ENABLED broke the Darwin link). */
+/* Outside the egress block: mqvpn_server_destroy calls it on every platform. */
 void
 svr_flush_deferred_sends(mqvpn_server_t *s)
 {
-    /* Gated on tx_batch so pre-deferral behavior is untouched: without the
-     * batch callback every send already flushed at accept time and there is
-     * nothing to push out. Contract (re-entrancy no-op, may destroy flows)
-     * documented at the declaration in mqvpn_server_internal.h. */
+    /* Without tx_batch nothing is deferred. Contract: see
+     * mqvpn_server_internal.h. */
     if (s->tx_batch && s->engine) xqc_engine_main_logic(s->engine);
 }
 
@@ -2660,11 +2550,9 @@ svr_tx_totals(const mqvpn_server_t *s, uint64_t *sends, uint64_t *datagrams)
     *datagrams = st.tx_datagrams;
 }
 
-/* Field-guarded prefix copy of a caller's ops table: an optional function
- * pointer is taken only when the caller's struct_size covers it whole, so a
- * struct_size ending partway through a field can never yield a garbage
- * non-NULL pointer (a byte-wise memcpy of a prefix could). `send` presence
- * is validated by the caller. */
+/* Copy a caller's ops table, taking an optional pointer only when
+ * struct_size covers the whole field (a byte prefix copy could yield half a
+ * pointer). The caller checks `send`. */
 static void
 svr_copy_transport_ops(mqvpn_server_transport_ops_t *dst,
                        const mqvpn_server_transport_ops_t *src)
@@ -2857,6 +2745,34 @@ svr_answer_address_request(mqvpn_server_t *s, svr_stream_t *stream,
     return 0;
 }
 
+/* QUIC varint (RFC 9000 Section 16). Returns its size, 0 if incomplete. */
+static size_t
+svr_read_varint(const uint8_t *p, size_t len, uint64_t *v)
+{
+    if (len == 0) return 0;
+    size_t size = (size_t)1 << (p[0] >> 6);
+    if (len < size) return 0;
+    *v = p[0] & 0x3f;
+    for (size_t i = 1; i < size; i++)
+        *v = *v << 8 | p[i];
+    return size;
+}
+
+/* Encoded size of the capsule at `p` if its header is complete and the server
+ * does not handle its type, else 0. */
+static uint64_t
+svr_unhandled_capsule_size(const uint8_t *p, size_t len)
+{
+    uint64_t type, payload_len;
+    size_t type_size = svr_read_varint(p, len, &type);
+    if (type_size == 0 || type == XQC_H3_CAPSULE_ADDRESS_REQUEST ||
+        type == MQVPN_CAPSULE_PATH_LABEL)
+        return 0;
+    size_t len_size = svr_read_varint(p + type_size, len - type_size, &payload_len);
+    if (len_size == 0) return 0;
+    return type_size + len_size + payload_len;
+}
+
 /* CONNECT-IP stream body: capsule reassembly + ADDRESS_REQUEST/PATH_LABEL
  * handling. */
 static int
@@ -2867,21 +2783,23 @@ svr_connect_ip_on_body(mqvpn_server_t *s, svr_stream_t *stream,
     unsigned char buf[4096];
     ssize_t n;
     do {
-        n = xqc_h3_request_recv_body(h3_request, buf, sizeof(buf), &fin);
+        /* Never 0: a buffer still full after decoding fails below. */
+        size_t room = MAX_CAPSULE_BUF - stream->capsule_len;
+        n = xqc_h3_request_recv_body(h3_request, buf,
+                                     room < sizeof(buf) ? room : sizeof(buf), &fin);
         if (n <= 0) break;
 
-        /* Overflow or allocation failure: the bytes just read cannot be kept,
-         * and dropping them would desync the capsule parser for good, so the
-         * stream is unusable. -1 makes xquic close the connection (a reset of
-         * just this request cannot be done safely from inside its own read
-         * notify). Only a peer sending a capsule above MAX_CAPSULE_BUF gets
-         * here. */
-        size_t need = stream->capsule_len + (size_t)n;
-        if (need > MAX_CAPSULE_BUF) {
-            LOG_E(s, "server capsule buffer overflow (user=%s)",
-                  stream->conn ? stream->conn->username : "");
-            return -1;
+        if (stream->capsule_skip > 0) {
+            size_t skip = stream->capsule_skip < (uint64_t)n
+                              ? (size_t)stream->capsule_skip
+                              : (size_t)n;
+            stream->capsule_skip -= skip;
+            n -= (ssize_t)skip;
+            if (n == 0) continue;
+            memmove(buf, buf + skip, (size_t)n);
         }
+
+        size_t need = stream->capsule_len + (size_t)n;
         if (need > stream->capsule_cap) {
             size_t new_cap = stream->capsule_cap ? stream->capsule_cap * 2 : 4096;
             while (new_cap < need) {
@@ -2892,7 +2810,10 @@ svr_connect_ip_on_body(mqvpn_server_t *s, svr_stream_t *stream,
                 new_cap *= 2;
             }
             uint8_t *nb = realloc(stream->capsule_buf, new_cap);
-            if (!nb) return -1;
+            if (!nb) {
+                LOG_E(s, "server capsule buffer allocation failed, closing connection");
+                return -1;
+            }
             stream->capsule_buf = nb;
             stream->capsule_cap = new_cap;
         }
@@ -2906,7 +2827,17 @@ svr_connect_ip_on_body(mqvpn_server_t *s, svr_stream_t *stream,
             xqc_int_t xr =
                 xqc_h3_ext_capsule_decode(stream->capsule_buf, stream->capsule_len,
                                           &cap_type, &cap_payload, &cap_len, &consumed);
-            if (xr != XQC_OK) break;
+            if (xr != XQC_OK) {
+                /* Incomplete. An unknown type is skipped whatever its length
+                 * (RFC 9297 Section 3.2), so do not buffer it. */
+                uint64_t size =
+                    svr_unhandled_capsule_size(stream->capsule_buf, stream->capsule_len);
+                if (size > 0) {
+                    stream->capsule_skip = size - stream->capsule_len;
+                    stream->capsule_len = 0;
+                }
+                break;
+            }
 
             if (cap_type == XQC_H3_CAPSULE_ADDRESS_REQUEST && stream->conn &&
                 stream->conn->tunnel_established) {
@@ -3033,6 +2964,14 @@ svr_connect_ip_on_body(mqvpn_server_t *s, svr_stream_t *stream,
                         stream->capsule_len - consumed);
             stream->capsule_len -= consumed;
         }
+
+        if (stream->capsule_len == MAX_CAPSULE_BUF) {
+            /* An incomplete capsule fills the buffer. Dropping bytes would lose
+             * the capsule framing for good, so fail the connection: xquic closes
+             * it on a negative return. */
+            LOG_E(s, "server capsule buffer overflow, closing connection");
+            return -1;
+        }
     } while (1);
 
     return 0;
@@ -3097,41 +3036,24 @@ cb_request_read(xqc_h3_request_t *h3_request, xqc_request_notify_flag_t flag,
             return rc;
         }
 #ifdef MQVPN_HYBRID_TCP_EGRESS_ENABLED
-        /* [Hybrid] Enabled is a client+server kill switch (docs/control-api.md),
-         * default false, and IS parsed into config.hybrid.enabled (config.c
-         * CFG_BOOL(SEC_HYBRID, "Enabled", ...)). Gating on the compile flag
-         * alone means a hybrid-compiled server with Enabled=false still
-         * serves egress — require the runtime flag too. A disabled feature
-         * is treated exactly like an unrecognized protocol: fall through to
-         * the 501 below rather than a dedicated status, since the server
-         * offers no such capability right now. */
+        /* Needs [Hybrid] Enabled as well as the build flag; when disabled
+         * the request gets the 501 below like any unknown protocol. */
         if (hdrs.is_connect && hdrs.protocol_len == 9 &&
             memcmp(hdrs.protocol, "mqvpn-tcp", 9) == 0 && s->config.hybrid.enabled) {
             stream->role = SVR_STREAM_ROLE_CONNECT_TCP;
             return svr_tcp_egress_on_request(s, stream, h3_request, &hdrs);
         }
 #endif
-        /* Unrecognized request: explicit 501, replacing the historical
-         * silent fall-through. Role stays UNKNOWN — no body is expected. */
+        /* Unrecognized request: 501. Role stays UNKNOWN. */
         svr_masque_send_501(h3_request);
         return 0;
     }
 
 #ifdef MQVPN_HYBRID_TCP_EGRESS_ENABLED
-    /* READ_BODY is the common case; READ_EMPTY_FIN is the OTHER real wire
-     * shape for a downlink close (third_party/xquic src/http3/xqc_h3_request.c
-     * xqc_h3_request_on_recv_empty_fin): fired standalone, WITHOUT READ_BODY,
-     * when a bodiless FIN STREAM frame arrives while the request's read_flag
-     * is back to NULL (no header/body notify still pending application
-     * consumption — see that function's own guard). Missing this notify
-     * would mean a peer that FINs on an idle/fully-drained stream never gets
-     * its downlink half-close observed, so shutdown(fd, SHUT_WR) is never
-     * issued and a peer waiting for EOF hangs. Mirrors the client's handling
-     * at mqvpn_client.c cb_request_read (CLI_STREAM_ROLE_CONNECT_TCP case).
-     * svr_tcp_egress_on_body/svr_tcp_egress_drain_body correctly report this
-     * as n==0 && *fin==1 either way, so one handler covers both notify
-     * shapes; this is scoped to CONNECT_TCP only — CONNECT_IP and UNKNOWN
-     * are unaffected and still route through the switch below. */
+    /* A FIN on a drained stream arrives as READ_EMPTY_FIN without READ_BODY
+     * (xqc_h3_request_on_recv_empty_fin). Missing it would never half-close
+     * the upstream socket, and a peer waiting for EOF would hang. The body
+     * handler sees both as n == 0 with fin set. Same as the client. */
     if (stream->role == SVR_STREAM_ROLE_CONNECT_TCP &&
         (flag & (XQC_REQ_NOTIFY_READ_BODY | XQC_REQ_NOTIFY_READ_EMPTY_FIN))) {
         return svr_tcp_egress_on_body(s, stream, h3_request);
@@ -3144,9 +3066,7 @@ cb_request_read(xqc_h3_request_t *h3_request, xqc_request_notify_flag_t flag,
             return svr_connect_ip_on_body(s, stream, h3_request);
 #ifdef MQVPN_HYBRID_TCP_EGRESS_ENABLED
         case SVR_STREAM_ROLE_CONNECT_TCP:
-            /* Handled above in the CONNECT_TCP-scoped block
-             * (READ_BODY | READ_EMPTY_FIN); unreachable here, listed only
-             * to satisfy -Wswitch. */
+            /* Handled above; listed for -Wswitch. */
             return 0;
 #endif
         case SVR_STREAM_ROLE_UNKNOWN:
@@ -3189,21 +3109,9 @@ cb_request_write(xqc_h3_request_t *h3_request, void *strm_user_data)
     return 0;
 }
 
-/* Peer sent RESET_STREAM — xquic is already tearing this
- * request down (verified against the vendored source, same citation trail
- * as mqvpn_client.c's cb_request_closing_notify: this notify fires ONLY on
- * RESET_STREAM frame reception, never on STOP_SENDING alone or on a clean
- * bidi-FIN completion). CONNECT-IP has no per-flow teardown concept of its
- * own (its close is handled via cb_request_close/h3_conn_close_notify), so
- * only the connect-tcp branch does anything here — reuses the EXISTING
- * svr_tcp_egress_flow_destroy funnel (the same one cb_request_close below
- * already calls for the connect-timeout/synchronous-failure paths): the
- * `stream->tcp_egress_flow` guard is what makes this idempotent against a
- * flow that already went through a different teardown (svr_tcp_egress_
- * flow_destroy NULLs it), so whichever of this callback or
- * cb_request_close reaches the flow first destroys it and the other is a
- * no-op. (void)err: the flow is dead either way, no err-code-specific
- * handling needed. */
+/* The peer sent RESET_STREAM (only that; not STOP_SENDING or a clean FIN).
+ * Only a connect-tcp flow needs tearing down here; whichever of this and
+ * cb_request_close comes first destroys it (destroy NULLs tcp_egress_flow). */
 static void
 cb_request_closing_notify(xqc_h3_request_t *h3_request, xqc_int_t err,
                           void *strm_user_data)
@@ -3226,15 +3134,10 @@ cb_request_closing_notify(xqc_h3_request_t *h3_request, xqc_int_t err,
  * ================================================================ */
 
 /*
- * forward_inner_ip — post-process one de-stamped inner IP packet received from a
- * client and hand it to TUN. Shared by the RAW dispatch in cb_dgram_read AND the
- * reorder RX deliver() callback so reordered packets get IDENTICAL handling.
- *
- * Unlike the client helper, the server ADDITIONALLY validates the inner source
- * address against the session's assigned IP (anti-spoof), and its rate-limited
- * ICMP Time-Exceeded goes back to the client via the datagram path (the
- * client's goes to its own TUN). The order is: src validation → TTL/ICMP (§5).
- * `pkt[0..len)` is the bare inner IP packet (no reorder header).
+ * forward_inner_ip — hand one bare inner IP packet from a client to the TUN,
+ * for cb_dgram_read and the reorder RX deliver callback alike. Unlike the
+ * client, it first drops a packet whose source is not the session's address;
+ * then an expiring TTL gets an ICMP Time Exceeded back over the tunnel.
  */
 static void
 forward_inner_ip(svr_conn_t *conn, const uint8_t *pkt, size_t len)
@@ -3296,8 +3199,7 @@ forward_inner_ip(svr_conn_t *conn, const uint8_t *pkt, size_t len)
     if (fwd_pkt != stack_buf) free(fwd_pkt);
 }
 
-/* Reorder RX deliver() trampoline: routes in-order packets from the reorder
- * engine through the same forward_inner_ip post-processing. */
+/* Reorder RX deliver callback. */
 static void
 svr_reorder_deliver(const uint8_t *pkt, size_t len, void *ctx)
 {
@@ -3442,7 +3344,7 @@ static void
 svr_fq_drain(svr_conn_t *conn)
 {
     if (!conn->dgram_fq || mqvpn_dgram_fq_empty(conn->dgram_fq)) return;
-    mqvpn_dgram_fq_drain(conn->dgram_fq, svr_fq_send, conn);
+    mqvpn_dgram_fq_drain(conn->dgram_fq, now_us(), svr_fq_send, conn);
     svr_fq_count_drops(conn);
 }
 
@@ -3581,10 +3483,7 @@ mqvpn_server_new(const mqvpn_config_t *cfg, const mqvpn_server_callbacks_t *cbs,
         for (int i = 0; i < n_bad && i < 8; i++)
             LOG_W(s, "invalid [Hybrid] %s; using default", bad_fields[i]);
     }
-    /* s->config was already populated by the memcpy above (and its hybrid
-     * scalars possibly sanitized just above) — the budget computation MUST
-     * read the applied config, not `cfg` directly, so a future refactor that
-     * changes what memcpy copies can't silently desync the two. */
+    /* From s->config, the sanitized copy, not `cfg`. */
     s->egress_fd_budget =
         svr_compute_egress_fd_budget(s->config.hybrid.tcp_max_global_flows);
 
@@ -3649,15 +3548,9 @@ mqvpn_server_new(const mqvpn_config_t *cfg, const mqvpn_server_callbacks_t *cbs,
     }
     svr_warn_shared_keys(s);
 
-    /* Startup advisory, not a refusal: a pool wider than /24 is legal
-     * (addr_pool.c allows prefix_len in [16,30]) and plenty of deployments
-     * never use intra-VPN client-to-client TCP. But the client widens its
-     * assigned /32 to /24 for the tunnel-subnet RAW gate, and the server's
-     * egress ACL denies the full pool subnet, so two clients outside a
-     * shared /24 within a wider pool get their hybrid TCP-lane traffic
-     * silently, permanently RST'd. Warn once at startup so operators with a
-     * wide pool + hybrid enabled know to either narrow the pool to /24 (or
-     * smaller) or add an explicit EgressAllow for the pool subnet. */
+    /* A warning, not a refusal: the client treats a /24 around its address
+     * as the tunnel subnet, while the egress ACL denies the whole pool, so
+     * hybrid TCP between clients outside a shared /24 is reset. */
     if (s->config.hybrid.enabled && s->pool.prefix_len < 24) {
         LOG_W(s,
               "hybrid TCP-lane: pool subnet is wider than /24 (prefix_len=%u) — "
@@ -3708,16 +3601,9 @@ mqvpn_server_new(const mqvpn_config_t *cfg, const mqvpn_server_callbacks_t *cbs,
     }
 
 #if defined(__linux__)
-    /* `cfg` is mqvpn_server_new's own parameter, holding the same udp_gso
-     * value as s->config.udp_gso (memcpy'd above; never touched by the
-     * [Hybrid]-only sanitize pass). tx_batch is recorded rather than
-     * re-derived (see the client): the cs_input below feeds this same flag
-     * to conn_settings.defer_send_flush, so the deferred flush cannot
-     * outlive the batch callback it exists to fill. The GSO capability
-     * probe and its "udp-gso: " marker are the POSIX bind's job. xquic
-     * requires XQC_CONN_FLAG_SERVER_ACCEPT for batch sends on server conns,
-     * so pre-accept traffic (cb_write_before_accept) keeps using
-     * conn_send_packet_before_accept with scope 0. */
+    /* tx_batch is stored and passed as defer_send_flush below. xquic batches
+     * only accepted server connections; earlier sends go through
+     * cb_write_before_accept with scope 0. */
     if (mqvpn_tx_batch_register(cfg->udp_gso, cb_write_mmsg_ex, &tcbs, &xconfig))
         s->tx_batch = 1;
 #endif
@@ -3744,23 +3630,23 @@ mqvpn_server_new(const mqvpn_config_t *cfg, const mqvpn_server_callbacks_t *cbs,
     xqc_conn_settings_t conn_settings;
     mqvpn_conn_settings_input_t cs_input = {
         .is_server = true,
-        .enable_multipath = true, /* server: always on, see mqvpn_conn_settings.c */
+        .enable_multipath = true, /* server: always on */
         .scheduler = cfg->scheduler,
         .cc = cfg->cc,
         .init_max_path_id = cfg->init_max_path_id,
         .path_mtu = cfg->path_mtu,
         .pmtud = cfg->pmtud != 0,
         .reorder = cfg->reorder.mode != MQVPN_REORDER_OFF,
-        /* recv_rate_bytes_per_sec: intentionally absent (=0) — client-only knob */
+        /* recv_rate_bytes_per_sec: client only, left 0 */
         .reinjection = cfg->reinjection,
         .reinj_srtt_factor_pct = cfg->reinj_srtt_factor_pct,
         .reinj_hard_deadline_ms = cfg->reinj_hard_deadline_ms,
         .reinj_deadline_lower_bound_ms = cfg->reinj_deadline_lower_bound_ms,
-        /* set by the batched-send registration a few lines above; 0 on
-         * non-Linux, where that block is compiled out entirely */
+        /* from mqvpn_tx_batch_register above; 0 off Linux */
         .defer_send_flush = (s->tx_batch != 0),
         .disable_bbr2_fast_convergence = (s->config.bbr2_fast_convergence == 0),
         .disable_bbr2_rttvar_compensation = (s->config.bbr2_rttvar_compensation == 0),
+        .hybrid = s->config.hybrid.enabled != 0,
     };
     mqvpn_build_conn_settings(&cs_input, &conn_settings);
 
@@ -3820,9 +3706,8 @@ mqvpn_server_new(const mqvpn_config_t *cfg, const mqvpn_server_callbacks_t *cbs,
     xqc_server_set_conn_settings(s->engine, &conn_settings);
 
     if (cfg->reinjection == MQVPN_REINJ_DEADLINE) {
-        /* Read back from the just-built conn_settings, not the raw config:
-         * this reflects the 0->default fallback AND the lower<=hard clamp
-         * applied in mqvpn_apply_reinjection(). */
+        /* From the built settings, so defaults and the lower <= hard clamp
+         * show. */
         LOG_I(s,
               "reinjection enabled: mode=deadline factor_pct=%d hard_ms=%d lower_ms=%d",
               (int)(conn_settings.reinj_flexible_deadline_srtt_factor * 100 + 0.5),
@@ -3914,10 +3799,7 @@ mqvpn_server_destroy(mqvpn_server_t *s)
      * mqvpn_client_disconnect): EAGAIN residue is still dropped below. */
     svr_flush_deferred_sends(s);
 
-    /* Transmit-side offload summary; see the matching comment in
-     * mqvpn_client_destroy — emitted after the flush above so a short run's
-     * final deferred burst is counted, and the engine teardown below sends
-     * nothing, so the totals are final here. */
+    /* After the flush, and the teardown below sends nothing: final totals. */
     uint64_t tx_sends, tx_datagrams;
     svr_tx_totals(s, &tx_sends, &tx_datagrams);
     LOG_I(s, MQVPN_UDP_TX_LINE_FMT, tx_sends, tx_datagrams, s->config.udp_gso);
@@ -3935,28 +3817,16 @@ mqvpn_server_destroy(mqvpn_server_t *s)
     }
 
 #ifdef MQVPN_HYBRID_TCP_EGRESS_ENABLED
-    /* Step 2: Defensive sweep — destroy any egress flows not torn down by
-     * the request-closing notify during the engine destroy above (same
-     * contingency the session sweep below defends against: a stream whose
-     * h3_request_closing_notify didn't fire leaves its tcp_egress_flow on
-     * the D3 list, leaking the open OS fd + heap). MUST run BEFORE the
-     * session sweep below: svr_tcp_egress_flow_destroy dereferences
-     * ef->stream->conn (via svr_conn_tcp_flow_count_ptr) to decrement the
-     * per-connection flow counter, and svr_conn_free() below frees that
-     * same conn — reversing the order would turn this leak fix into a
-     * heap-use-after-free on any conn that hit both contingencies at once. */
+    /* Step 2: destroy egress flows the engine teardown left (their fds would
+     * leak). Before the session sweep: destroying a flow decrements its
+     * conn's flow count, and the sweep frees conns. */
     svr_tcp_egress_destroy_all(s);
 #endif
 
-    /* The engine teardown above fired the conn-close callbacks, so a clean
-     * shutdown leaves the table empty; any slots still set here are the
-     * contingency the sweep below defends against. Either way the accounting
-     * must still be consistent — check before we start freeing. */
+    /* Normally empty after the teardown; consistent either way. */
     svr_check_session_invariants(s);
 
-    /* Step 3: Defensive sweep — free any sessions not freed by engine callbacks.
-     * Uses svr_conn_free so the reorder engines are freed here too (the close
-     * callback that would normally free them did not fire for these conns). */
+    /* Step 3: free sessions the engine callbacks did not. */
     for (int i = 1; i <= MQVPN_ADDR_POOL_MAX; i++) {
         if (s->sessions[i]) {
             svr_conn_free(s->sessions[i]);
@@ -3964,10 +3834,8 @@ mqvpn_server_destroy(mqvpn_server_t *s)
         }
     }
 
-    /* Step 4: every connection's release_scope has run (engine teardown plus
-     * the sweeps above); only now may the shared transport be finalised.
-     * Snapshot-then-clear before calling out, the same re-entrancy rule the
-     * client uses when it finalises a path's transport. */
+    /* Step 4: every scope is released, so finalise the transport. Clear
+     * before calling out. */
     {
         mqvpn_server_transport_ops_t tops = s->tops;
         void *tctx = s->transport_ctx;
@@ -3992,14 +3860,11 @@ mqvpn_server_set_transport(mqvpn_server_t *s, const mqvpn_server_transport_ops_t
         offsetof(mqvpn_server_transport_ops_t, send) + sizeof(ops->send))
         return MQVPN_ERR_INVALID_ARG;
     if (!ops->send) return MQVPN_ERR_INVALID_ARG;
-    /* Reject (not clamp) an oversized addrlen: clamping still lets memcpy
-     * over-read the caller's real sockaddr object, and every legitimate
-     * sockaddr fits in sockaddr_storage, so an oversized length is always a
-     * caller bug. Mirrors mqvpn_client_set_server_addr. */
+    /* Every real sockaddr fits sockaddr_storage, so a longer addrlen is a
+     * caller bug; reject it rather than clamp. */
     if (local_addr && local_addrlen > sizeof(s->local_addr)) return MQVPN_ERR_INVALID_ARG;
-    /* Once, and before start: a second install would have to decide what to
-     * do with the first ctx; refusing keeps ownership unambiguous. Either
-     * refusal leaves the installed and the offered ctx untouched. */
+    /* Once, before start, so ownership of the ctx stays clear. A refusal
+     * leaves both ctxs untouched. */
     if (s->started || s->tops.send) return MQVPN_ERR_INVALID_STATE;
 
     svr_copy_transport_ops(&s->tops, ops);
@@ -4111,10 +3976,7 @@ mqvpn_server_on_egress_fd_ready(mqvpn_server_t *s, int fd, void *fd_ctx, int rea
 int
 mqvpn_server_egress_fd_budget(mqvpn_server_t *s)
 {
-    /* Frozen snapshot from mqvpn_server_new — see svr_compute_egress_fd_
-     * budget and the egress_fd_budget field comment for why this must not
-     * recompute per call. Fed by config.hybrid.tcp_max_global_flows
-     * (TcpMaxGlobalFlows in INI/JSON). */
+    /* Fixed at mqvpn_server_new: see the egress_fd_budget field. */
     if (!s) return 0;
     return s->egress_fd_budget;
 }
@@ -4157,7 +4019,7 @@ mqvpn_server_on_tun_packet(mqvpn_server_t *s, const uint8_t *pkt, size_t len)
     }
 
     if (!target || !target->tunnel_established) {
-        /* §7.3: ICMP Dest Unreachable for unknown destination (rate limited) */
+        /* ICMP Dest Unreachable for an unknown destination (rate limited) */
         if (ip_ver == 4) {
             if (svr_send_icmp(s, &s->err_bucket, s->cbs.tun_output, s->user_ctx, 4, 3, 1,
                               pkt, len))
@@ -4170,11 +4032,9 @@ mqvpn_server_on_tun_packet(mqvpn_server_t *s, const uint8_t *pkt, size_t len)
         return MQVPN_OK;
     }
 
-    /* §5/§9: reorder gating decides STAMP vs RAW vs DROP_MTU. Stamping is gated
-     * on peer support (§19.3/§19.4): until the client advertised mqvpn-reorder,
-     * everything stays RAW. The peek runs on the bare inner IP (5-tuple is
-     * TTL-independent), with udp_mss as the "max inner without reorder" budget
-     * (§9 — a STAMP consumes the reorder header's bytes of those). */
+    /* The reorder gate picks STAMP, RAW or an MTU drop; RAW until the client
+     * advertised mqvpn-reorder. udp_mss is the inner size without the reorder
+     * header, which a STAMP takes from it. */
     size_t udp_mss = 0;
     if (target->dgram_mss > 0)
         udp_mss = xqc_h3_ext_masque_udp_mss(target->dgram_mss, target->masque_stream_id,
@@ -4286,15 +4146,15 @@ mqvpn_server_on_tun_packet(mqvpn_server_t *s, const uint8_t *pkt, size_t len)
                                      mqvpn_dgram_qos_level(target->eff_sched));
     }
     if (xret == -XQC_EAGAIN && !target->dgram_fq)
-        target->dgram_fq =
-            mqvpn_dgram_fq_new(MQVPN_DGRAM_FQ_MAX_BYTES, MQVPN_DGRAM_FQ_QUANTUM);
+        target->dgram_fq = mqvpn_dgram_fq_new(
+            MQVPN_DGRAM_FQ_MAX_BYTES, MQVPN_DGRAM_FQ_MAX_WAIT_US, MQVPN_DGRAM_FQ_QUANTUM);
     if (xret == -XQC_EAGAIN && target->dgram_fq) {
         /* Queue it in its flow's FIFO, so a flow sending more than this
          * client's paths carry only loses its own packets (see the client's
          * tun_send_datagram, the same policy). */
         uint32_t key = flow_hash_pkt(pkt, (int)len, true);
         size_t stamp_off = do_stamp ? frame_written - len - ext_len : 0;
-        mqvpn_dgram_fq_enqueue(target->dgram_fq, key, fh, stamp_off, frame_buf,
+        mqvpn_dgram_fq_enqueue(target->dgram_fq, now_us(), key, fh, stamp_off, frame_buf,
                                frame_written);
         if (frame_buf != stack_buf) free(frame_buf);
         svr_fq_count_drops(target);
@@ -4375,9 +4235,7 @@ mqvpn_server_tick(mqvpn_server_t *s)
     }
 
 #ifdef MQVPN_HYBRID_TCP_EGRESS_ENABLED
-    /* Connect-timeout sweep over the D3 egress-flow list (one list, one
-     * tick function — the future ACTIVE-idle-timeout work extends this
-     * same walk rather than adding a second sweep). */
+    /* Egress flow timeouts. */
     svr_tcp_egress_tick(s, now_us());
 #endif
 
@@ -4399,14 +4257,8 @@ mqvpn_server_get_stats(const mqvpn_server_t *s, mqvpn_stats_t *out)
     out->dgram_lost = s->dgram_lost;
     out->dgram_acked = s->dgram_acked;
 #ifdef MQVPN_HYBRID_TCP_EGRESS_ENABLED
-    /* tcp_flows_active: whole-server count of currently open egress TCP
-     * flows. tcp_egress_global_fd_count is the live, exactly-once
-     * incremented/decremented admission counter (svr_tcp_egress_start_connect
-     * / svr_tcp_egress_flow_destroy) — no separate list-length walk needed.
-     * tcp_flows_total: cumulative admitted egress flows (never decrements).
-     * tcp_flows_rejected: cumulative cap-503 rejections (global fd-budget +
-     * per-session tcp_max_flows caps; ACL 403s and 5xx syscall failures are
-     * not caps and are not counted). See tcp_egress.c for the sites. */
+    /* tcp_flows_active is the open egress fd count; the other two: see the
+     * tcp_egress_flows_* fields. */
     out->tcp_flows_active = (uint64_t)s->tcp_egress_global_fd_count;
     out->tcp_flows_total = s->tcp_egress_flows_total_opened;
     out->tcp_flows_rejected = s->tcp_egress_flows_rejected_cap;
@@ -4431,12 +4283,8 @@ mqvpn_server_scheduler_label(const mqvpn_server_t *s)
     return mqvpn_scheduler_label(s->config.scheduler);
 }
 
-/* xqc_path_state_t values (private xqc_multipath.h). Uses the mqvpn mirror
- * constants rather than the xquic enum so this TU need not include xquic
- * internal headers — the values are part of the xquic stats contract and
- * are surfaced through the public control API. Every value is pinned to the
- * real enum by tests/test_xquic_abi_pin.c, so an upstream renumber fails
- * the build instead of silently mislabeling paths. */
+/* xqc_path_state_t labels, via mqvpn's mirror constants so no xquic-internal
+ * header is needed. tests/test_xquic_abi_pin.c pins them to the real enum. */
 const char *
 mqvpn_path_state_label(int state)
 {
@@ -4451,13 +4299,9 @@ mqvpn_path_state_label(int state)
 }
 
 #ifdef XQC_ENABLE_FEC
-/* Derive an operator-readable mp_state label by walking the per-path metrics
- * xquic populated. The raw xqc_conn_stats_t.mp_state field only distinguishes
- * "no multipath / not validated / validated" (values 0/2/1, see
- * xqc_multipath.c::xqc_conn_path_metrics_print) and cannot answer the
- * operationally interesting question "is the standby path the only one
- * carrying traffic right now?". The path-class signal lives in
- * paths_info[].path_app_status, which we summarise here.
+/* A readable multipath label from the per-path metrics. xqc_conn_stats_t's
+ * mp_state cannot tell whether only the standby path carries traffic;
+ * paths_info[].path_app_status can.
  *
  * Result classes (returned as static strings):
  *   single_path           <= 1 active path, or multipath disabled
@@ -4468,27 +4312,16 @@ mqvpn_path_state_label(int state)
 static const char *
 derive_mp_state_label(const xqc_conn_stats_t *st)
 {
-    /* This function reads path_app_status via the public XQC_APP_PATH_STATUS_*
-     * symbols (below), so it does not depend on their numeric values. The
-     * path_state values it does depend on (via MQVPN_XQC_PATH_STATE_ACTIVE)
-     * are pinned in tests/test_xquic_abi_pin.c. */
     if (!st) return "unknown";
 
     int available = 0, standby = 0;
-    /* paths_info is now dynamically allocated (xquic PR3 §4.3 Rev 4);
-     * iterate by paths_info_count. paths_info may be NULL when count==0. */
+    /* paths_info has paths_info_count entries; NULL when there are none. */
     for (uint32_t i = 0; st->paths_info && i < st->paths_info_count; i++) {
         const xqc_path_metrics_t *p = &st->paths_info[i];
-        /* Only count ACTIVE paths; paths that are still validating,
-         * closing, or already closed should not influence the
-         * operator-facing label. */
+        /* Only ACTIVE paths count. */
         if (p->path_state != MQVPN_XQC_PATH_STATE_ACTIVE) continue;
-        /* FROZEN means xquic flushed the send buffer and stopped forwarding
-         * on that path (xqc_set_application_path_status, xqc_multipath.c).
-         * It cannot contribute to operational redundancy — neither as
-         * available nor as standby — so exclude it entirely. NONE and
-         * AVAILABLE are both counted as available, matching xquic's own
-         * convention in xqc_request_path_metrics_print. */
+        /* A FROZEN path forwards nothing, so it counts as neither. NONE
+         * counts as available, as in xqc_request_path_metrics_print. */
         if (p->path_app_status == XQC_APP_PATH_STATUS_FROZEN) continue;
         if (p->path_app_status == XQC_APP_PATH_STATUS_STANDBY) {
             standby++;
@@ -4509,8 +4342,7 @@ int
 mqvpn_server_get_client_fec_stats(const mqvpn_server_t *s, const char *user,
                                   mqvpn_internal_fec_stats_t *out)
 {
-    /* NULL args are caller bugs. Map to -1 so the caller doesn't confuse them
-     * with the legitimate "user not found" sentinel (0). */
+    /* -1 for NULL args, distinct from 0 = user not found. */
     if (!s || !user || !out) return -1;
     memset(out, 0, sizeof(*out));
 
@@ -4519,11 +4351,8 @@ mqvpn_server_get_client_fec_stats(const mqvpn_server_t *s, const char *user,
     (void)user;
     return -1;
 #else
-    /* sessions[] is a sparse pointer array; iterate non-null slots. Skip
-     * connections that haven't completed the MASQUE tunnel — xqc_conn_get_stats
-     * returns zeroed counters for half-attached conns, which would falsely
-     * report (1, all-zero) and pollute the Prometheus output. Same guard as
-     * mqvpn_server_get_client_info. */
+    /* Skip conns without an established tunnel: their stats are all zero.
+     * Same guard as mqvpn_server_get_client_info. */
     for (int i = 1; i <= MQVPN_ADDR_POOL_MAX; i++) {
         svr_conn_t *conn = s->sessions[i];
         if (!conn || !conn->tunnel_established) continue;
@@ -4590,12 +4419,9 @@ mqvpn_server_get_reorder_stats(const mqvpn_server_t *s, mqvpn_reorder_stats_t *o
     if (!s || !out) return -1;
     memset(out, 0, sizeof(*out));
 
-    /* Sum the per-conn RX snapshots across every live session that built a
-     * reorder engine. reorder_rx is NULL on conns where reorder mode is OFF or
-     * engine alloc failed (RAW fallback) — skip those. Unlike the FEC getters
-     * we don't gate on tunnel_established: reorder_rx is only created during
-     * accept and only ever fed post-tunnel, so a non-NULL reorder_rx already
-     * implies an attached conn; its counters are zero until traffic flows. */
+    /* Sum over sessions with a reorder engine (NULL when reorder is off or
+     * its alloc failed). No tunnel_established check: an engine is fed only
+     * by a tunnel, so its counters are zero until then. */
     for (int i = 1; i <= MQVPN_ADDR_POOL_MAX; i++) {
         svr_conn_t *conn = s->sessions[i];
         if (!conn || !conn->reorder_rx) continue;
@@ -4603,9 +4429,7 @@ mqvpn_server_get_reorder_stats(const mqvpn_server_t *s, mqvpn_reorder_stats_t *o
         mqvpn_reorder_stats_t st;
         mqvpn_reorder_rx_get_stats(conn->reorder_rx, &st);
 
-        /* Reuse the engine's single accumulation path so every stats field
-         * (incl. the residence histogram + max) is carried — a hand-rolled
-         * field list here silently dropped residence_bucket[]/residence_max_us. */
+        /* The engine's own accumulator, so no field is left out. */
         mqvpn_reorder_stats_accumulate(out, &st);
     }
     return 0;
@@ -5035,13 +4859,11 @@ mqvpn_server_set_user_fixed_ip(mqvpn_server_t *s, const char *username, const ch
     return MQVPN_OK;
 }
 
-/* The paths_info entries a client's status reports, kept in xquic's order:
- * every path not yet CLOSED, and closed ones while room is left. xquic
- * lists every path that reached ACTIVE, closed ones included, until the
- * connection ends, and each network that comes back takes a new path ID, so
- * a long-lived connection can list more than MQVPN_MAX_PATHS closed paths.
- * xquic puts the paths not yet CLOSED first; counting them first keeps them
- * all whatever the order.
+/* The paths_info entries a client's status reports, in xquic's order: every
+ * path not yet CLOSED, and closed ones while room is left. Open paths are
+ * counted first so none is lost whatever the order. xquic keeps
+ * closed paths listed until the connection ends, and each returning network
+ * takes a new path ID, so closed paths alone can exceed MQVPN_MAX_PATHS.
  * Writes up to MQVPN_MAX_PATHS indices to idx and returns how many. */
 static int
 svr_status_paths(const xqc_conn_stats_t *st, uint32_t idx[MQVPN_MAX_PATHS])
@@ -5064,9 +4886,9 @@ svr_status_paths(const xqc_conn_stats_t *st, uint32_t idx[MQVPN_MAX_PATHS])
     return n;
 }
 
-/* Iteration order and the tunnel_established guard here are load-bearing:
- * mqvpn_server_get_client_reinject(), _sched() and _dedup() below mirror this
- * walk and must stay index-aligned — change all together. */
+/* mqvpn_server_get_client_reinject(), _sched() and _dedup() repeat this walk
+ * (order and tunnel_established guard) so their arrays stay index-aligned:
+ * change them together. */
 int
 mqvpn_server_get_client_info(const mqvpn_server_t *server, mqvpn_client_info_t *out,
                              int max_clients, int *n_clients)
@@ -5093,8 +4915,7 @@ mqvpn_server_get_client_info(const mqvpn_server_t *server, mqvpn_client_info_t *
 
         ci->connected_at_us = conn->connected_at_us;
 
-        /* Get xquic per-path stats. paths_info is dynamically allocated
-         * (xquic PR3 §4.3 Rev 4); caller must free(). */
+        /* paths_info is heap-allocated; free it. */
         xqc_conn_stats_t st = xqc_conn_get_stats(s->engine, &conn->cid);
         /* Not st.total_app_bytes: that one adds the received bytes too. */
         ci->bytes_tx = 0;
@@ -5130,9 +4951,7 @@ mqvpn_server_get_client_reinject(const mqvpn_server_t *s,
     mqvpn_server_t *srv = (mqvpn_server_t *)s;
     int count = 0;
 
-    /* Same iteration order + tunnel_established guard as
-     * mqvpn_server_get_client_info() so out[] stays index-aligned with that
-     * call's client array within one control-command handler. */
+    /* Same walk as mqvpn_server_get_client_info(); keep them in step. */
     for (int i = 1; i <= MQVPN_ADDR_POOL_MAX && count < max; i++) {
         svr_conn_t *conn = srv->sessions[i];
         if (!conn || !conn->tunnel_established) continue;
@@ -5235,13 +5054,9 @@ mqvpn_server_get_interest(const mqvpn_server_t *s, mqvpn_interest_t *out)
         }
     }
 #ifdef MQVPN_HYBRID_TCP_EGRESS_ENABLED
-    /* next_wake_us above comes solely from xquic's event timer, which knows
-     * nothing about the egress deadlines (connect timeout -> 504, ACTIVE
-     * idle eviction) that svr_tcp_egress_tick enforces — on a quiet server
-     * they could otherwise fire arbitrarily late. Clamp to a 1s ceiling
-     * whenever any egress flow is live: a simple clamp on purpose (not the
-     * exact nearest deadline — both deadlines have seconds granularity, so
-     * sub-second precision buys nothing and the clamp can't go stale). */
+    /* xquic's timer knows nothing of the egress deadlines (connect timeout,
+     * idle eviction), so wake at least every second while a flow is live;
+     * those deadlines are in whole seconds. */
     if (s->tcp_egress_flow_list_head != NULL && out->next_timer_ms > 1000)
         out->next_timer_ms = 1000;
 #endif

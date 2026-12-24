@@ -14,10 +14,9 @@ android {
         }
     }
 
-    // AGP strips the native libraries this APK packages with this module's
-    // NDK. Without a pin it looks for its bundled default, and where that is
-    // not installed (CI installs only the pinned one) it packages them
-    // unstripped. Keep in sync with sdk-native's ndkVersion.
+    // AGP strips the packaged native libraries with this module's NDK; with
+    // no pin it wants its bundled default and, where that is missing (CI),
+    // ships them unstripped. Keep in sync with sdk-native's ndkVersion.
     ndkVersion = "30.0.16248370"
 
     // AGP embeds a Google-signed "dependency metadata" block in the APK
@@ -32,8 +31,8 @@ android {
         applicationId = "org.mqvpn.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 52
-        versionName = "0.24.0"
+        versionCode = 53
+        versionName = "0.25.0"
         // arm64-v8a only: must match sdk-native's abiFilters. Adding ABIs here
         // without updating sdk-native produces APKs that crash with
         // UnsatisfiedLinkError on those ABIs (no .so packaged).
@@ -42,10 +41,8 @@ android {
         }
     }
 
-    // Release signing config reads from env vars set by CI. When unset
-    // (local `assembleRelease` without env), Gradle leaves the variant
-    // unsigned and the build produces an unsigned APK that zipalign can
-    // sign later — fine for local inspection.
+    // Release signing comes from CI env vars; without them (local
+    // `assembleRelease`) the APK is left unsigned.
     val ksPath = System.getenv("MQVPN_KEYSTORE_PATH")
     val ksPass = System.getenv("MQVPN_KEYSTORE_PASSWORD")
     val keyAlias = System.getenv("MQVPN_KEY_ALIAS")

@@ -2,63 +2,39 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 /*
- * test_tcp_lane.c — unit tests for the client-side TCP-lane flow table
- * skeleton (H2b): sticky-lane lookup, SYN-time commit, cap enforcement.
+ * test_tcp_lane.c — unit tests for the client-side TCP-lane flow table:
+ * sticky-lane lookup, SYN-time commit, caps, uplink/downlink relay, teardown.
  *
- * Note on the #include: same idiom as test_reorder_rx.c — tcp_lane.c's
- * internal struct mqvpn_tcp_lane/mqvpn_tcp_flow_t layout is not part of the
- * public header, so the TU is pulled in directly rather than compiled as a
- * separate CMake source (do NOT also list src/hybrid/tcp_lane.c in
- * CMakeLists.txt — that would compile the TU twice).
- *
- * Build: see CMakeLists.txt (test_tcp_lane target). Gated on
- * MQVPN_HYBRID_TCP_LANE_BUILD and linked against lwip_core since Task 8:
- * the accept callback calls real lwIP (tcp_arg/tcp_recv/...). This TU also
- * provides the cli_tcp_lane_open_stream stub — the real one lives in
- * mqvpn_client.c, which is not linked here.
+ * The lane TUs are #included (their structs are file-local), so do not also
+ * list them in CMakeLists.txt. Links lwip_core: the accept callback calls real
+ * lwIP. cli_tcp_lane_* (real ones in mqvpn_client.c) are doubles here.
  */
-#include <stdint.h> /* int8_t/uint16_t/uint8_t for the Task 11 hook forward decls below */
+#include <stdint.h> /* for the hook forward declarations below */
 
-/* Shrink the sticky-RAW marker cap (production default 4096) so the
- * marker-cap branch is testable without 4096 inserts. Must precede the
- * #include of the TU. */
+/* Shrink the sticky-RAW marker cap (production 4096) so the cap branch is
+ * reachable. Must precede the #include of the TU. */
 #define TCP_LANE_RAW_MARKER_CAP 4u
 
-/* C1: same idea for the CLOSING routing-marker cap (production default
- * 4096) — shrunk so the cap-eviction branch is testable without 4096
- * clean-closes. Must precede the #include of the TU. */
+/* Same for the CLOSING routing-marker cap (production 4096). */
 #define TCP_LANE_CLOSING_CAP 4u
 
-/* Task 10: observe tcp_recved via tcp_lane.c's compile-time substitution
- * hook — calling the REAL tcp_recved on the stack-fake pcbs below would
- * touch rcv_wnd internals (and assert). Must precede the #include; the hook
- * function is defined after it (forward declaration suffices — the macro
- * only expands inside tcp_lane.c's bodies). */
+/* lwIP calls below go through the test hooks in tcp_lane_internal.h: the
+ * real functions would touch internals the stack-fake pcbs never initialize
+ * (tcp_sndbuf is hooked to script it). The macros must precede the #include;
+ * the hooks are defined after it. */
 struct tcp_pcb;
 static void test_recved_hook(struct tcp_pcb *pcb, unsigned int len);
 #define MQVPN_TCP_LANE_TEST_RECVED(pcb, len) test_recved_hook((pcb), (len))
 
-/* Task 11: downlink hooks, same compile-time substitution idiom. Forward-
- * declared here with plain stdint-width types instead of lwIP's own
- * err_t/u16_t/u8_t aliases — those typedefs (lwip/err.h, lwip/arch.h) are
- * not visible yet at this point in the file (before tcp_lane.c pulls in
- * lwip/tcp.h below), but they resolve to EXACTLY these underlying types, so
- * the forward declaration used at every macro-expansion call site inside
- * tcp_lane.c and the real definition below (where the lwIP aliases ARE
- * visible) describe the identical type — no mismatch. Calling the REAL
- * tcp_write/tcp_shutdown/tcp_output on the stack-fake pcbs below would
- * touch send-queue/pbuf-chain internals never initialized by a real
- * tcp_new()+accept (tcp_sndbuf is a pure field read and would technically
- * be safe, but is hooked too for scriptability independent of mutating the
- * fake pcb's field — see the .c-side comment on these same macro names). */
+/* Declared with stdint types: lwIP's err_t/u16_t/u8_t are not visible yet,
+ * and they are the same underlying types. */
 static int8_t test_tcp_write_hook(struct tcp_pcb *pcb, const void *dataptr, uint16_t len,
                                   uint8_t apiflags);
 #define MQVPN_TCP_LANE_TCP_WRITE(pcb, buf, len, flags) \
     test_tcp_write_hook((pcb), (buf), (len), (flags))
 
-/* u32, not u16: with LWIP_WND_SCALE the real snd_buf is a 32-bit
- * tcpwnd_size_t (TCP_SND_BUF is 2 MiB in lwip_port/lwipopts.h), and tests
- * must be able to script sndbuf values above 65535. */
+/* u32: with LWIP_WND_SCALE snd_buf is a 32-bit tcpwnd_size_t, and tests
+ * script values above 65535. */
 static uint32_t test_tcp_sndbuf_hook(struct tcp_pcb *pcb);
 #define MQVPN_TCP_LANE_TCP_SNDBUF(pcb) test_tcp_sndbuf_hook(pcb)
 
@@ -68,12 +44,7 @@ static int8_t test_tcp_shutdown_hook(struct tcp_pcb *pcb, int shut_rx, int shut_
 static void test_tcp_output_hook(struct tcp_pcb *pcb);
 #define MQVPN_TCP_LANE_TCP_OUTPUT(pcb) test_tcp_output_hook(pcb)
 
-/* Task 12: tcp_abort/tcp_close hooks, same idiom. Calling the REAL
- * tcp_abort/tcp_close on the stack-fake pcbs below would tcp_free()
- * (memp_free) memory lwIP's pool never allocated and corrupt the
- * active_pcbs list — see tcp_lane_internal.h's comment on these two
- * macros. Both are recording-only (void real signatures; nothing to
- * script). */
+/* The real tcp_abort/tcp_close would memp_free the stack-fake pcbs. */
 static void test_tcp_abort_hook(struct tcp_pcb *pcb);
 #define MQVPN_TCP_LANE_TCP_ABORT(pcb) test_tcp_abort_hook(pcb)
 
@@ -86,11 +57,6 @@ static void test_tcp_abandon_hook(struct tcp_pcb *pcb);
 #define MQVPN_TCP_LANE_TCP_ABANDON(pcb) test_tcp_abandon_hook(pcb)
 
 #include "hybrid/tcp_lane.c"
-/* tcp_lane.c crossed its ~800-line extraction trigger: the uplink QUEUE +
- * SEND + FLUSH + FIN machinery moved to its own TU (tcp_lane_internal.h
- * documents why). Pull it into this same translation unit exactly like
- * tcp_lane.c above — same file-local-struct reason, do NOT also list it in
- * CMakeLists.txt (would compile it twice). */
 #include "hybrid/tcp_lane_uplink.c"
 
 #include <stdio.h>
@@ -106,12 +72,9 @@ static int g_pass = 0, g_fail = 0;
 
 /* ─── cli_tcp_lane_open_stream stub (real impl: mqvpn_client.c) ───
  *
- * Task 12 ERR_ABRT plumbing: the real function returns nonzero when a
- * failure path called mqvpn_tcp_lane_abort_pending (which tcp_abort()s the
- * pcb) — the accept callback frame must then return ERR_ABRT to lwIP. The
- * stub mirrors both shapes: g_open_stream_fail=1 scripts the failure path
- * (calls the REAL abort_pending exactly like every failure branch in
- * mqvpn_client.c does, and propagates its return verbatim). */
+ * g_open_stream_fail=1 takes the failure path like the real one: call
+ * mqvpn_tcp_lane_abort_pending and return its result, which makes the accept
+ * callback return ERR_ABRT. */
 
 static int g_open_stream_calls;
 static void *g_open_stream_flow;
@@ -147,17 +110,12 @@ test_recved_hook(struct tcp_pcb *pcb, unsigned int len)
     g_recved_last_seq = ++g_hook_seq;
 }
 
-/* ─── Task 11 downlink hooks: tcp_write/tcp_sndbuf/tcp_shutdown/tcp_output
- * observability + scripting ───
+/* ─── downlink hooks: tcp_write/tcp_sndbuf/tcp_shutdown/tcp_output ───
  *
- * tcp_write: captures every accepted byte (byte-exact assertions, same
- * discipline as the h3_send capture below) and is scriptable via a small
- * err_t queue (default ERR_OK == accept, matching real tcp_write's common
- * case; push ERR_MEM or a generic fatal code to drive the pause/error
- * paths). tcp_sndbuf: a single settable value (real tcp_sndbuf is a pure
- * field read with no side effect to script around — one knob suffices).
- * tcp_shutdown: records call count + args, return scriptable (default
- * ERR_OK). tcp_output: call-count only (latency-fix observability). */
+ * tcp_write captures accepted bytes and returns a scripted err_t queue
+ * (ERR_OK once exhausted). tcp_sndbuf returns g_tcp_sndbuf_value.
+ * tcp_shutdown records its args and returns g_tcp_shutdown_ret. tcp_output
+ * only counts calls. */
 
 #define TW_SCRIPT_MAX 16
 static int8_t g_tw_script[TW_SCRIPT_MAX];
@@ -231,7 +189,7 @@ test_tcp_output_hook(struct tcp_pcb *pcb)
     g_tcp_output_calls++;
 }
 
-/* ─── Task 12 tcp_abort/tcp_close observability ─── */
+/* ─── tcp_abort/tcp_close observability ─── */
 
 static int g_tcp_abort_calls;
 static struct tcp_pcb *g_tcp_abort_last_pcb;
@@ -291,21 +249,12 @@ cli_tcp_lane_h3_close(void *h3_request)
 
 /* ─── cli_tcp_lane_h3_recv test double (real impl: mqvpn_client.c) ───
  *
- * Scripted delivery queue simulating the server's H3 response body: each
- * entry is either a data chunk (with an optional fin), a bare AGAIN, or a
- * bare ERR. Default on an exhausted script is AGAIN (NOT "accept
- * everything" like h3_send's double) — that is what makes the drain loop
- * inside mqvpn_tcp_lane_downlink_pump actually terminate once a test's
- * scripted deliveries run out, mirroring xquic's real "nothing more
- * buffered right now" signal.
+ * Scripted H3 response body: each entry is a data chunk (optional fin), AGAIN
+ * or ERR. An exhausted script returns AGAIN, so the downlink drain stops.
  *
- * fin is LEVEL-TRIGGERED, like the real xquic (tcp_lane.h H3_RECV contract,
- * xqc_h3_request_recv_body()): once any entry with fin=1 has been delivered,
- * an exhausted script returns 0 with *fin=1 instead of AGAIN — every later
- * call re-reports the fin. The downlink drain's stash path DEPENDS on this
- * (it drops the local fin flag when a data+fin chunk gets stashed and
- * relies on the re-report at the resumed drain); an edge-triggered double
- * would falsify that path (see test_downlink_fin_stashed_with_data). */
+ * fin is level-triggered like xqc_h3_request_recv_body() (tcp_lane.h): once a
+ * fin was delivered, an exhausted script returns 0 with *fin=1. The drain's
+ * stash path relies on that re-report (test_downlink_fin_stashed_with_data). */
 
 typedef struct {
     const uint8_t *data;
@@ -352,9 +301,7 @@ cli_tcp_lane_h3_recv(void *h3_request, uint8_t *buf, size_t len, int *fin)
     g_h3_recv_calls++;
     if (g_h3_recv_script_pos >= g_h3_recv_script_len) {
         if (g_h3_recv_fin_latched) {
-            /* Level-triggered re-report: drained + fin already seen ==
-             * xquic's body_buf_count==0 && fin_flag path (0 bytes, *fin=1,
-             * never AGAIN again). */
+            /* Level-triggered re-report (see above). */
             *fin = 1;
             return 0;
         }
@@ -377,11 +324,9 @@ cli_tcp_lane_h3_recv(void *h3_request, uint8_t *buf, size_t len, int *fin)
 
 /* ─── cli_tcp_lane_h3_send test double (real impl: mqvpn_client.c) ───
  *
- * xqc-free per the one-way boundary: tcp_lane.c calls this normalized
- * helper, never xquic itself. A small per-call return script drives
- * EAGAIN/partial-accept scenarios (script exhausted => accept everything);
- * every accepted byte is appended to g_h3_capture so tests can assert the
- * EXACT relayed byte sequence (no duplicates, no loss, FIFO order). */
+ * Returns a scripted per-call result for EAGAIN/partial accepts (accepts all
+ * once exhausted) and appends accepted bytes to g_h3_capture, so tests can
+ * assert the exact relayed byte sequence. */
 
 #define H3_SCRIPT_MAX 16
 static ssize_t g_h3_script[H3_SCRIPT_MAX];
@@ -393,8 +338,7 @@ static size_t g_h3_fin_len;   /* len of the last fin=1 call */
 static uint8_t g_h3_capture[512 * 1024];
 static size_t g_h3_capture_len;
 
-/* Ordered call log — lets tests pin ORDERING (e.g. "the FIN call happens
- * strictly after every data call", not just "both eventually happened"). */
+/* Ordered call log, for tests that pin call order (e.g. FIN after all data). */
 #define H3_LOG_MAX 64
 typedef struct {
     size_t len;
@@ -462,7 +406,7 @@ h3_script_push(ssize_t v)
     g_h3_script[g_h3_script_len++] = v;
 }
 
-/* ─── settable fake clock (carry-over: observe established re-stamping) ─── */
+/* ─── settable fake clock ─── */
 
 static uint64_t g_fake_now = 12345;
 
@@ -481,8 +425,7 @@ static uint8_t g_expected[512 * 1024];
 static size_t g_expected_len;
 static uint8_t g_seq;
 
-/* Backing store for scripted downlink byte chunks — declared here (not next
- * to mk_dl_bytes below) so relay_reset can clear g_dl_src_len. */
+/* Backing store for scripted downlink chunks; here so relay_reset can clear it. */
 #define DL_SRC_MAX (256 * 1024)
 static uint8_t g_dl_src[DL_SRC_MAX];
 static size_t g_dl_src_len;
@@ -503,7 +446,7 @@ relay_reset(void)
     g_seq = 0;
     g_fake_now = 12345;
 
-    /* Task 11 downlink test-double state. */
+    /* Downlink test-double state. */
     tw_script_clear();
     g_tcp_write_calls = 0;
     g_tcp_write_capture_len = 0;
@@ -517,7 +460,7 @@ relay_reset(void)
     g_h3_recv_calls = 0;
     g_dl_src_len = 0;
 
-    /* Task 12 close/error-mapping test-double state. */
+    /* Close/error-mapping test-double state. */
     g_tcp_abort_calls = 0;
     g_tcp_abort_last_pcb = NULL;
     g_tcp_close_calls = 0;
@@ -550,12 +493,8 @@ mk_pbuf(uint16_t len)
     return p;
 }
 
-/* Chain n segments (via pbuf_cat, which adjusts tot_len down the chain) into
- * ONE multi-pbuf chain — exercises tcp_lane_uplink_send_from's
- * pbuf_copy_partial slicing path (p->next != NULL), unlike mk_pbuf's single
- * contiguous PBUF_RAM allocation. Each segment's bytes still land in
- * g_expected via mk_pbuf, so the chain's concatenated payload is a
- * contiguous run of the rolling pattern. */
+/* n segments in one pbuf chain, to exercise the p->next != NULL path of
+ * tcp_lane_uplink_send_from. The payload is still one run of the pattern. */
 static struct pbuf *
 mk_pbuf_chain(const uint16_t *seg_lens, int n)
 {
@@ -577,12 +516,8 @@ mk_pbuf_chain(const uint16_t *seg_lens, int n)
     return head;
 }
 
-/* Backing store for scripted downlink byte chunks (h3_recv_push_data needs
- * pointers that stay alive across the whole test) — mirrors mk_pbuf's
- * rolling g_seq/g_expected pattern above so downlink tests get the same
- * byte-exact assertion style. Variables declared alongside g_expected/g_seq
- * above (relay_reset needs g_dl_src_len in scope); only the helper function
- * lives here. */
+/* A downlink chunk of the rolling pattern that outlives the call, for
+ * h3_recv_push_data. */
 static const uint8_t *
 mk_dl_bytes(size_t len)
 {
@@ -596,11 +531,8 @@ mk_dl_bytes(size_t len)
     return start;
 }
 
-/* The exact key setup_flow below builds from a given src_port — factored out
- * (Task 12) so post-teardown tests can independently recompute "the key for
- * the flow at this pcb" and assert a table lookup miss, without needing
- * setup_flow itself to hand back a key (its established callers below don't
- * need one — only the Task 12 teardown assertions do). */
+/* The key setup_flow builds for src_port; teardown tests use it to assert a
+ * lookup miss. */
 static mqvpn_flow_key_t
 mk_std_key(uint16_t src_port)
 {
@@ -619,15 +551,9 @@ mk_std_key(uint16_t src_port)
     return k;
 }
 
-/* SYN-commit + fake-pcb accept + bind (+ optional 2xx establish) — the same
- * dance test_accept_key_correspondence pins, packaged for the relay tests.
- * pcb is caller-owned stack memory: Task 12 onward, teardown paths route
- * pcb detach through the hooked MQVPN_TCP_LANE_TCP_ABORT/_CLOSE (see the
- * hooks above), so callers no longer need to manually NULL f->pcb before
- * lane_free purely to dodge a real tcp_abort — some call sites still do so
- * anyway wherever the flow is expected to still be ACTIVE (never torn down)
- * at lane_free time, which is a real "stack-fake pcb, not pool-owned"
- * precaution independent of the hooks. */
+/* SYN commit + fake-pcb accept + bind (+ optional 2xx establish), as
+ * test_accept_key_correspondence pins. pcb is caller-owned stack memory;
+ * teardown reaches it only through the abort/close hooks. */
 static mqvpn_tcp_flow_t *
 setup_flow(mqvpn_tcp_lane_t *lane, struct tcp_pcb *pcb, uint16_t src_port, void *req,
            void *stream, int establish)
@@ -755,17 +681,12 @@ test_sticky_raw(void)
     mqvpn_tcp_lane_free(lane);
 }
 
-/* ─── I2: ISN-based sticky-RAW re-evaluation ───
+/* ─── ISN-based sticky-RAW re-evaluation ───
  *
- * tun_decide_lane (mqvpn_client.c) is the actual caller that compares a new
- * pure SYN's ISN against mqvpn_tcp_lane_marker_isn's return and decides
- * whether to call on_syn again — that policy-re-run decision itself lives
- * outside tcp_lane.c and has no dedicated unit-test harness (tun_decide_lane
- * is a static function with no test target of its own, same situation C1's
- * "final-ACK-shape packet still routes to lwip_input" note already flagged).
- * These tests pin the tcp_lane.c-side CONTRACT tun_decide_lane relies on:
- * marker_isn's storage/retrieval, and on_syn's stale-sticky-RAW-marker
- * replacement (both re-record and RAW->TCP transition). */
+ * tun_decide_lane (static in mqvpn_client.c, no unit test) re-runs on_syn
+ * when a new SYN's ISN differs from mqvpn_tcp_lane_marker_isn. These tests pin
+ * the lane side of that: marker ISN storage, and on_syn replacing a stale
+ * marker (RAW->RAW and RAW->TCP). */
 
 static void
 test_marker_isn_stored_and_retrieved(void)
@@ -786,9 +707,7 @@ test_marker_isn_stored_and_retrieved(void)
                   "case: tun_decide_lane compares this and stays RAW without "
                   "ever calling on_syn again");
 
-    /* A real (non-marker) TCP-lane flow has no meaningful ISN — accessor
-     * returns 0 for it too, not the stale marker value from a DIFFERENT
-     * key. */
+    /* A real TCP-lane flow has no marker ISN: 0. */
     mqvpn_flow_key_t k2 = make_key(4003, 443);
     ASSERT_EQ_INT(mqvpn_tcp_lane_on_syn(lane, &k2, 1, 0x11111111u), 0,
                   "on_syn to_tcp=1 commits a real flow");
@@ -815,12 +734,8 @@ test_syn_isn_mismatch_replaces_marker_raw_to_raw(void)
     mqvpn_tcp_lane_get_stats(lane, &stats);
     ASSERT_EQ_INT(stats.flows_total, 1, "one entry so far");
 
-    /* Different ISN (200 != 100): tun_decide_lane's contract is to call
-     * on_syn again — pin on_syn's own side: it must remove the stale
-     * marker (not shadow it) and record the NEW verdict/ISN, again as
-     * sticky-RAW (the re-evaluated policy can legitimately land on RAW
-     * again — a single-path client that briefly saw >=2 paths and then
-     * dropped back to one, for instance). */
+    /* New ISN: on_syn must replace the stale marker, not shadow it. The
+     * re-run policy may land on RAW again. */
     ASSERT_EQ_INT(mqvpn_tcp_lane_on_syn(lane, &k, 0, 200), 0,
                   "on_syn succeeds on ISN mismatch — stale marker replaced");
     ASSERT_EQ_INT(mqvpn_tcp_lane_marker_isn(lane, &k), 200u,
@@ -912,14 +827,10 @@ test_cap_rejection(void)
 static void
 test_max_flows_pool_clamp(void)
 {
-    /* Pool-coupling clamp: a config asking for more concurrent flows than
-     * the lwIP pcb pool can safely back (MEMP_NUM_TCP_PCB / 2 — the pool
-     * also holds TIME_WAIT/half-open pcbs beyond the tracked flows) must be
-     * clamped at lane creation, so the lane's own cap check — whose
-     * contract is reject → tcp_abort (RST), never a silent hang — stays
-     * REACHABLE before tcp_alloc() starts failing SYNs with no callback.
-     * Guards the iOS profile especially: there the library default
-     * tcp_max_flows (256) exceeds the pool (128). */
+    /* lane_new clamps tcp_max_flows to MEMP_NUM_TCP_PCB / 2 (the pool also
+     * holds TIME_WAIT/half-open pcbs), so the lane's cap check (reject with
+     * RST) fires before tcp_alloc() starts dropping SYNs silently. Matters on
+     * iOS, where the default 256 exceeds the 128-pcb pool. */
     mqvpn_hybrid_config_t cfg;
     mqvpn_hybrid_config_default(&cfg);
     cfg.tcp_max_flows = MEMP_NUM_TCP_PCB; /* above the pool-safety bound */
@@ -1020,13 +931,10 @@ test_marker_cap(void)
     mqvpn_tcp_lane_free(lane);
 }
 
-/* Pin the SYN-time ↔ accept-time key correspondence: the key the accept
- * callback rebuilds from the pcb (host-order ports, network-order u32 IPs)
- * must be byte-identical to the key mqvpn_hybrid_classify built from the
- * raw SYN — a mismatch means find_flow misses and EVERY connection is
- * refused. The classifier runs on a crafted SYN; the pcb is faked with the
- * field values lwIP's tcp_listen_input would set (local/remote ip copied
- * network-order from the IP header, ports ntohs'd to host order). */
+/* The key the accept callback rebuilds from the pcb must be byte-identical
+ * to the key mqvpn_hybrid_classify built from the SYN, or find_flow misses
+ * and every connection is refused. The pcb is faked with the fields
+ * tcp_listen_input sets. */
 static void
 test_accept_key_correspondence(void)
 {
@@ -1069,10 +977,9 @@ test_accept_key_correspondence(void)
     ASSERT_TRUE(lane != NULL, "lane_new succeeds");
     ASSERT_EQ_INT(mqvpn_tcp_lane_on_syn(lane, &key, 1, 0), 0, "SYN-time commit");
 
-    /* Fake accepted pcb, fields as tcp_listen_input sets them: local/remote
-     * ip ip_addr_copy'd from the IP header (network order), ports assigned
-     * from the already-ntohs'd TCP header (host order). ESTABLISHED so the
-     * tcp_recv/tcp_sent/tcp_err setters' state asserts pass. */
+    /* IPs in network order, ports in host order, as tcp_listen_input sets
+     * them. ESTABLISHED so the tcp_recv/tcp_sent/tcp_err setters' asserts
+     * pass. */
     struct tcp_pcb pcb;
     memset(&pcb, 0, sizeof(pcb));
     pcb.state = ESTABLISHED;
@@ -1097,9 +1004,8 @@ test_accept_key_correspondence(void)
     ASSERT_TRUE(ip_addr_eq(&f->target_ip, &pcb.local_ip), "target_ip from pcb local_ip");
     ASSERT_EQ_INT(f->last_activity_us, 12345, "last_activity stamped via clock_fn");
 
-    /* bind (mqvpn_client.c calls this after opening the H3 request). Task 9:
-     * bind alone no longer activates the flow — it stays PENDING_STREAM
-     * until the H3 response gate (on_stream_established/_rejected) fires. */
+    /* bind alone does not activate the flow: it stays PENDING_STREAM until
+     * on_stream_established/_rejected. */
     int fake_req, fake_stream;
     mqvpn_tcp_lane_bind_h3_request(f, &fake_req, &fake_stream);
     ASSERT_EQ_INT(f->state, TCP_FLOW_PENDING_STREAM,
@@ -1107,9 +1013,7 @@ test_accept_key_correspondence(void)
     ASSERT_TRUE(f->h3_request == &fake_req && f->stream == &fake_stream,
                 "bind stores the opaque request/stream");
 
-    /* Flow-not-found tolerance: a stream pointer that matches no bound flow
-     * must no-op silently (stream may outlive the flow after a future
-     * Task 12/13 removal), not crash or touch an unrelated flow. */
+    /* A stream that matches no flow (it can outlive its flow) is a no-op. */
     int unrelated_stream;
     mqvpn_tcp_lane_on_stream_established(lane, &unrelated_stream);
     ASSERT_EQ_INT(
@@ -1128,10 +1032,8 @@ test_accept_key_correspondence(void)
     ASSERT_EQ_INT(f->state, TCP_FLOW_PENDING_STREAM,
                   "NULL lane/stream args are tolerated, no state change");
 
-    /* 2xx response: PENDING_STREAM -> ACTIVE, last_activity re-stamped via
-     * clock_fn. The clock is settable (carry-over from Task 9, which
-     * couldn't observe the re-stamp): advance it so the re-stamp is
-     * distinguishable from the accept-time stamp. */
+    /* 2xx: PENDING_STREAM -> ACTIVE, last_activity re-stamped (clock
+     * advanced so the re-stamp is visible). */
     g_fake_now = 67890;
     mqvpn_tcp_lane_on_stream_established(lane, &fake_stream);
     ASSERT_EQ_INT(f->state, TCP_FLOW_ACTIVE,
@@ -1139,14 +1041,8 @@ test_accept_key_correspondence(void)
     ASSERT_EQ_INT(f->last_activity_us, 67890, "last_activity re-stamped on activation");
     g_fake_now = 12345;
 
-    /* Non-2xx response on a second bound flow: PENDING_STREAM -> full
-     * teardown (Task 12: RST the pcb, RST the H3 request, remove from the
-     * table — no longer a CLOSING-and-inert state, since on_stream_rejected
-     * now does the real locally-initiated kill). Key must match the pcb2
-     * 5-tuple below (10.0.0.1:4002 -> 93.184.216.34:80 — the same addresses
-     * test_accept_key_correspondence's first flow uses, NOT make_key()'s
-     * generic 10.0.0.1/10.0.0.2), since the accept callback rebuilds the key
-     * from the pcb's local/remote ip/port. */
+    /* Non-2xx on a second flow: full teardown (RST the pcb and the H3
+     * request, remove from the table). key2 must match pcb2's 5-tuple. */
     mqvpn_flow_key_t key2;
     memset(&key2, 0, sizeof(key2));
     key2.ip_version = 4;
@@ -1178,24 +1074,19 @@ test_accept_key_correspondence(void)
     ASSERT_EQ_INT(f2->state, TCP_FLOW_PENDING_STREAM,
                   "second flow bound, still PENDING_STREAM");
     mqvpn_tcp_lane_on_stream_rejected(lane, &fake_stream2);
-    /* f2 is freed as of the call above — do not touch it again. The hooked
-     * MQVPN_TCP_LANE_TCP_ABORT is what makes this safe on pcb2 (a stack
-     * fake, not a real pool pcb) — no manual `f2->pcb = NULL` dodge needed
-     * anymore. */
+    /* f2 is freed; the abort hook keeps this safe on the stack-fake pcb2. */
     ASSERT_EQ_INT(mqvpn_tcp_lane_lookup(lane, &key2, NULL, NULL), 0,
                   "rejected flow fully removed from the table");
     ASSERT_EQ_INT(g_tcp_abort_calls, 1, "pcb2 aborted on rejection");
     ASSERT_TRUE(g_tcp_abort_last_pcb == &pcb2, "the RIGHT pcb was aborted");
     ASSERT_EQ_INT(g_h3_close_calls, 1, "H3 request2 RST on rejection");
     ASSERT_TRUE(g_h3_close_last_req == &fake_req2, "the RIGHT request was RST");
-    /* Rejecting/activating an unrelated stream must not disturb the first
-     * flow (a DIFFERENT flow, never touched by any of the above). */
+    /* The first flow is not disturbed. */
     ASSERT_EQ_INT(f->state, TCP_FLOW_ACTIVE,
                   "first flow unaffected by second flow's rejection");
 
-    /* Unknown pcb (no SYN-time commit) → refused, no stream open. The stub
-     * pcb is safe here: the callback returns non-ERR_OK WITHOUT touching the
-     * pcb (vendored tcp_in.c aborts it after the callback returns). */
+    /* Unknown pcb (no SYN-time commit) is refused without touching the pcb
+     * (lwIP's tcp_in.c aborts it after the callback). */
     struct tcp_pcb stray;
     memset(&stray, 0, sizeof(stray));
     stray.state = ESTABLISHED;
@@ -1212,30 +1103,16 @@ test_accept_key_correspondence(void)
                 "NULL pcb (pool exhaustion) tolerated");
     ASSERT_EQ_INT(g_open_stream_calls, 2, "no stream open for NULL pcb");
 
-    /* The pcb above is a stack fake — lane_free's abort loop would
-     * tcp_abort → tcp_free (memp_free) it and corrupt lwIP's pools, so
-     * detach it first. The abort loop itself needs a REAL pool pcb (full
-     * checksummed handshake through lwip_ctx) to exercise — deliberately
-     * NOT faked here; see test_accept_dual_stack_v6 below, which drives
-     * exactly that (v6 dual-stack case). */
+    /* Detach the stack-fake pcb so lane_free does not touch it. */
     f->pcb = NULL;
     mqvpn_tcp_lane_free(lane);
 }
 
-/* Chunk 4: dual-stack lwIP listener (real end-to-end v6 handshake).
- *
- * Unlike test_accept_key_correspondence above (a fake stack pcb, called
- * directly into mqvpn_tcp_lane_lwip_accept), this test drives a REAL v6 TCP
- * 3-way handshake through mqvpn_lwip_input against a real mqvpn_lwip_ctx_t —
- * the only way to actually exercise: (1) the dual-stack listener
- * (tcp_new_ip_type(IPADDR_TYPE_ANY) in lwip_glue.c) — a v4-only listener
- * DROPS a v6 SYN outright at tcp_input's pcb-match step, so a fake pcb can
- * never catch that regression; (2) netif->output_ip6 actually being wired up
- * — without it, netif_add()'s own safe netif_null_output_ip6 stub silently
- * swallows the SYN-ACK (no crash, just ERR_IF/no-op — verified with gdb
- * against a deliberately-reverted build), so no v6 handshake can ever
- * complete; (3) a v6 pcb's effective MSS deriving from netif->mtu via
- * tcp_eff_send_mss_netif. */
+/* Dual-stack lwIP listener: a real v6 3-way handshake through
+ * mqvpn_lwip_input. A fake pcb cannot cover (1) the IPADDR_TYPE_ANY listener
+ * in lwip_glue.c (a v4-only one drops v6 SYNs), (2) netif->output_ip6 being
+ * wired (lwIP's default stub silently swallows the SYN-ACK), and (3) the v6
+ * MSS deriving from netif->mtu (tcp_eff_send_mss_netif). */
 
 /* RFC 1071 Internet checksum, accumulate-only (no fold/complement) so the
  * pseudo-header and the segment can be summed in pieces before one fold at
@@ -1263,12 +1140,9 @@ test_v6_chksum_fold(uint32_t sum)
     return folded == 0 ? 0xFFFFu : folded;
 }
 
-/* IPv6 pseudo-header (RFC 8200 section 8.1: src + dst + 32-bit upper-layer
- * length + 3 zero bytes + next header) plus the TCP segment itself — the
- * ground truth a packet must satisfy to pass lwIP's ingress checksum wall
- * (CHECKSUM_CHECK_TCP=1, unmodified in this test build). Deliberately
- * independent of lwIP's own inet_chksum helpers. tcp_seg's checksum field
- * must already be zeroed by the caller. */
+/* TCP checksum over the IPv6 pseudo-header (RFC 8200 section 8.1) and the
+ * segment, independent of lwIP's helpers (lwIP checks it on ingress). The
+ * caller zeroes tcp_seg's checksum field. */
 static uint16_t
 test_v6_tcp_chksum(const uint8_t src[16], const uint8_t dst[16], const uint8_t *tcp_seg,
                    size_t tcp_len)
@@ -1291,12 +1165,9 @@ test_v6_tcp_chksum(const uint8_t src[16], const uint8_t dst[16], const uint8_t *
     return test_v6_chksum_fold(sum);
 }
 
-/* Direct v6 TCP SYN (base NH == TCP, no ext headers) carrying one MSS
- * option that deliberately advertises MORE than the netif MTU can ever
- * yield. tcp_parseopt (tcp_in.c) clamps it to the compile-time TCP_MSS
- * ceiling first; tcp_eff_send_mss_netif then clamps THAT to netif->mtu —
- * only the second clamp is what the MSS assertion below pins. 64 bytes: 40
- * v6 header + 20 fixed TCP header + one 4-byte MSS option. */
+/* 64-byte v6 SYN (no extension headers) with one MSS option. Callers
+ * advertise more than the netif MTU allows, so the MSS assertion pins
+ * tcp_eff_send_mss_netif's clamp to netif->mtu. */
 static size_t
 build_v6_syn(uint8_t *buf, const uint8_t src[16], const uint8_t dst[16], uint16_t sport,
              uint16_t dport, uint32_t seq, uint16_t advertised_mss)
@@ -1335,8 +1206,7 @@ build_v6_syn(uint8_t *buf, const uint8_t src[16], const uint8_t dst[16], uint16_
     return 64;
 }
 
-/* Direct v6 TCP segment with no options/data — used for the ACK that
- * completes the 3-way handshake. 60 bytes: 40 v6 header + 20 TCP header. */
+/* 60-byte v6 pure ACK, to complete the handshake. */
 static size_t
 build_v6_ack(uint8_t *buf, const uint8_t src[16], const uint8_t dst[16], uint16_t sport,
              uint16_t dport, uint32_t seq, uint32_t ack)
@@ -1373,9 +1243,7 @@ build_v6_ack(uint8_t *buf, const uint8_t src[16], const uint8_t dst[16], uint16_
     return 60;
 }
 
-/* Captures whatever mqvpn_tcp_lane_netif_output_ip6 emits — the SYN-ACK the
- * dual-stack listener sends back, whose server ISN this test needs in
- * order to build the completing ACK. */
+/* Captures lwIP's v6 output: the SYN-ACK, whose ISN the completing ACK needs. */
 static uint8_t g_v6_out_buf[128];
 static size_t g_v6_out_len;
 
@@ -1419,11 +1287,8 @@ test_accept_dual_stack_v6(void)
     ASSERT_TRUE(lane != NULL, "lane_new succeeds");
     ASSERT_EQ_INT(mqvpn_tcp_lane_on_syn(lane, &key, 1, 0), 0, "v6 SYN-time commit");
 
-    /* mtu deliberately well below both the SYN's advertised MSS (9000,
-     * itself clamped to TCP_MSS=8960 by tcp_parseopt) — the only way the
-     * eventual effective MSS can come out below 8960 is if it derives from
-     * netif->mtu (tcp_eff_send_mss_netif), which is exactly what the
-     * assertion below pins. */
+    /* Well below the advertised 9000 and TCP_MSS, so an MSS of mtu - 60 can
+     * only come from netif->mtu. */
     const int mtu = 1500;
     g_v6_out_len = 0;
     mqvpn_lwip_ctx_t *ctx =
@@ -1432,11 +1297,7 @@ test_accept_dual_stack_v6(void)
     mqvpn_lwip_ctx_set_accept_cb(ctx, mqvpn_tcp_lane_lwip_accept, lane);
 
     g_open_stream_calls = 0;
-    g_open_stream_flow = NULL; /* else a pre-fix regression (accept never
-                                * fires) would leave this at whatever a
-                                * DIFFERENT, already-freed flow from an
-                                * earlier test last set it to — a dangling
-                                * pointer the guard below must not chase */
+    g_open_stream_flow = NULL; /* drop a freed flow from an earlier test */
     ASSERT_EQ_INT(mqvpn_lwip_input(ctx, syn, syn_len), 0,
                   "dual-stack listener accepts the v6 SYN (not dropped)");
     ASSERT_EQ_INT(g_open_stream_calls, 0,
@@ -1463,10 +1324,7 @@ test_accept_dual_stack_v6(void)
     mqvpn_tcp_flow_t *f = (mqvpn_tcp_flow_t *)g_open_stream_flow;
     ASSERT_TRUE(f != NULL, "flow handle set");
     if (f != NULL) {
-        /* Guarded: on a pre-fix regression (accept never fires) f stays
-         * NULL (reset above) and every f-> access below would either crash
-         * or chase a stale pointer — the ASSERT_TRUE above already reports
-         * the failure, nothing more to check. */
+        /* f is NULL if accept never fired; the assert above reports it. */
         ASSERT_EQ_INT(f->state, TCP_FLOW_PENDING_STREAM, "flow is PENDING_STREAM");
         ASSERT_TRUE(f->pcb != NULL, "flow holds a real accepted pcb");
         if (f->pcb != NULL) {
@@ -1479,31 +1337,15 @@ test_accept_dual_stack_v6(void)
             ASSERT_TRUE(memcmp(ip_2_ip6(&f->pcb->remote_ip)->addr, client_ip, 16) == 0,
                         "accepted pcb remote_ip is the client address");
 
-            /* The MSS proof: mtu(1500) - IP6_HLEN(40) - TCP_HLEN(20) = 1440,
-             * well below both the SYN's advertised 9000 and the
-             * compile-time TCP_MSS ceiling (8960) — this exact value can
-             * only come from netif->mtu. */
+            /* 1500 - IP6_HLEN - TCP_HLEN = 1440: only netif->mtu yields it. */
             ASSERT_EQ_INT(f->pcb->mss, mtu - 40 - 20,
                           "v6 pcb effective MSS derives from netif->mtu, not the peer's "
                           "advertised MSS or the compile-time TCP_MSS ceiling");
 
-            /* Real accepted pcb (genuine tcp_alloc, registered in
-             * tcp_active_pcbs) — unlike the fake-stack-pcb tests elsewhere
-             * in this file, this one MUST be torn down with the REAL lwIP
-             * tcp_abort: tcp_lane.c's abort macro is hooked to a no-op
-             * recorder in this TU (see the Task 12 hook comment near the
-             * top of this file), so mqvpn_tcp_lane_free would otherwise
-             * leave this pcb live in tcp_active_pcbs — a process-global
-             * list — corrupting every test that runs after this one.
-             *
-             * tcp_abort() -> tcp_abandon() (tcp.c) frees the pcb AND fires
-             * the registered tcp_err callback (mqvpn_tcp_lane_on_lwip_err,
-             * tcp_lane.c) before returning; that callback itself sets
-             * f->pcb = NULL and calls tcp_lane_remove_flow(), which frees f
-             * — mirrors test_lwip_err_teardown's direct-call version. So f
-             * is ALSO gone as of this call: touching f (or the now-stale
-             * real_pcb) afterward is a use-after-free (caught by ASan on
-             * the first draft of this test — do not reintroduce it). */
+            /* A real pool pcb needs the real tcp_abort: the hooked one would
+             * leave it on the process-global tcp_active_pcbs. tcp_abort fires
+             * mqvpn_tcp_lane_on_lwip_err, which frees f: do not touch f
+             * after this. */
             tcp_abort(f->pcb);
         }
     }
@@ -1511,15 +1353,10 @@ test_accept_dual_stack_v6(void)
     mqvpn_lwip_ctx_free(ctx);
 }
 
-/* ─── Task 10: uplink relay (lwIP recv -> H3 send_body) ───
+/* ─── uplink relay (lwIP recv -> H3 send_body) ───
  *
- * Each test builds its own lane + one bound flow via setup_flow(), drives
- * mqvpn_tcp_lane_on_lwip_recv/_on_h3_writable/_on_stream_established
- * directly (same-TU static calls — no lwIP callback indirection needed),
- * and asserts against the cli_tcp_lane_h3_send test double's capture/log
- * plus the tcp_recved observability hook. relay_reset() clears all of that
- * shared test-double state; it must run before every test that touches the
- * relay path. */
+ * Each test calls the lane callbacks directly on one setup_flow() flow and
+ * checks the h3_send capture and tcp_recved hook. Run relay_reset() first. */
 
 static void
 test_relay_full_accept(void)
@@ -1662,8 +1499,7 @@ test_relay_pending_stream_buffering(void)
                   "recved not withheld below high-water (already-ACKed data)");
     ASSERT_EQ_INT(g_recved_total, 3500, "both recved immediately");
 
-    /* 2xx arrives: PENDING_STREAM -> ACTIVE, flush drains the buffered queue
-     * IN ORDER. */
+    /* 2xx: ACTIVE, and the flush drains the queue in order. */
     mqvpn_tcp_lane_on_stream_established(lane, &fake_stream);
 
     ASSERT_EQ_INT(f->state, TCP_FLOW_ACTIVE, "now ACTIVE");
@@ -1779,9 +1615,8 @@ test_relay_fin_ordering(void)
     mqvpn_hybrid_config_default(&cfg);
     mqvpn_tcp_lane_t *lane = mqvpn_tcp_lane_new(&cfg, 0x6666ULL, NULL, fake_clock, NULL);
 
-    /* (a) FIN arrives while data is still backlogged: the fin call must be
-     * strictly AFTER every data call in the log, never interleaved before
-     * the backlog drains (fin-after-data ordering). */
+    /* (a) FIN while data is backlogged: the fin call comes after every
+     * data call. */
     struct tcp_pcb pcb;
     int fake_req, fake_stream;
     mqvpn_tcp_flow_t *f = setup_flow(lane, &pcb, 5600, &fake_req, &fake_stream, 1);
@@ -1792,10 +1627,8 @@ test_relay_fin_ordering(void)
     mqvpn_tcp_lane_on_lwip_recv(f, &pcb, p, ERR_OK);
     ASSERT_TRUE(f->uplink_q_head != NULL, "data backlogged");
 
-    /* Peer FIN while the queue is non-empty: recv(NULL) latches
-     * tcp_fin_seen and calls flush(), which (script now exhausted, so the
-     * retry fully accepts) drains the backlog and then fires the fin —
-     * three h3 calls total, in a pinned order. */
+    /* recv(NULL) latches tcp_fin_seen and flushes: the retry drains the
+     * backlog, then the fin goes out. */
     ASSERT_EQ_INT(mqvpn_tcp_lane_on_lwip_recv(f, &pcb, NULL, ERR_OK), ERR_OK,
                   "recv(NULL) == FIN accepted");
     ASSERT_EQ_INT(f->tcp_fin_seen, 1, "tcp_fin_seen latched");
@@ -1841,12 +1674,9 @@ test_relay_repeated_eagain_writable(void)
     mqvpn_tcp_flow_t *f = setup_flow(lane, &pcb, 5700, &fake_req, &fake_stream, 1);
     ASSERT_TRUE(f != NULL, "flow established");
 
-    /* Backlog must clear LOW_WATER (64 KiB) or the very first writable
-     * notify's low-water check (queued_bytes < LOW_WATER, no separate
-     * "did we make progress" gate — see tcp_lane_uplink_flush) would
-     * legitimately resume recved before anything actually drained. 3 * 30000
-     * = 90000 > LOW_WATER, so the repeated-EAGAIN backpressure stays
-     * observable across every notify below. */
+    /* 90000 bytes stays above LOW_WATER, otherwise the first writable notify
+     * would resume recved before anything drained (tcp_lane_uplink_flush
+     * checks only queued_bytes < LOW_WATER). */
     for (int i = 0; i < 5; i++) {
         h3_script_push(MQVPN_TCP_LANE_H3_SEND_AGAIN);
     }
@@ -1878,8 +1708,7 @@ test_relay_repeated_eagain_writable(void)
                   "still withheld — backlog never dropped below low-water");
     ASSERT_EQ_INT(g_recved_calls, 0, "still withheld");
 
-    /* Final writable notify: script exhausted -> full accept drains all
-     * three queued nodes in one flush() call. */
+    /* Script exhausted: one flush drains all three nodes. */
     mqvpn_tcp_lane_on_h3_writable(lane, &fake_stream);
 
     ASSERT_EQ_INT(g_h3_capture_len, 90000,
@@ -1888,8 +1717,7 @@ test_relay_repeated_eagain_writable(void)
                 "byte-exact FIFO order across all 3 segments, once");
     ASSERT_TRUE(f->uplink_q_head == NULL, "queue fully drained");
     ASSERT_EQ_INT(f->uplink_withheld, 0, "withheld cleared below low-water");
-    /* 90000 > 65535: tcp_lane_recved's u16_t-chunking loop (tcp_recved takes
-     * a u16_t) splits the single resume into 2 calls (65535 + 24465). */
+    /* tcp_recved takes a u16_t: tcp_lane_recved splits 90000 into 2 calls. */
     ASSERT_EQ_INT(g_recved_calls, 2,
                   "batched resume recved, chunked at the u16_t boundary");
     ASSERT_EQ_INT(g_recved_total, 90000, "covers the whole backlog");
@@ -1910,9 +1738,8 @@ test_relay_chained_pbuf_gt_mss(void)
     mqvpn_tcp_flow_t *f = setup_flow(lane, &pcb, 5800, &fake_req, &fake_stream, 1);
     ASSERT_TRUE(f != NULL, "flow established");
 
-    /* 3 segments, 4000 bytes each = 12000 total > TCP_MSS (8960): forces the
-     * slice loop (pbuf_copy_partial into a TCP_MSS-sized stack buffer) to
-     * iterate at least twice. */
+    /* 12000 bytes > TCP_MSS: the slice loop (TCP_MSS-sized stack buffer)
+     * runs at least twice. */
     uint16_t segs[3] = {4000, 4000, 4000};
     struct pbuf *chain = mk_pbuf_chain(segs, 3);
     ASSERT_TRUE(chain != NULL, "chain alloc");
@@ -1933,18 +1760,9 @@ test_relay_chained_pbuf_gt_mss(void)
     mqvpn_tcp_lane_free(lane);
 }
 
-/* Shared post-fatal-error checks (Task 12 contract change): pins
- * mqvpn_tcp_lane_on_relay_error's FULL teardown — RST the pcb (via the
- * hooked MQVPN_TCP_LANE_TCP_ABORT), RST the H3 request, and remove the flow
- * from the table entirely. This REPLACES the pre-Task-12 contract (flow
- * sits CLOSING-and-inert, still dereferenceable) — on_relay_error now frees
- * the flow synchronously inside the triggering call, so there is no `f` left
- * to pass in: identify what used to be the flow by its key/pcb/h3_request
- * instead. Every one of assert_flow_failed_closed's call sites must NOT
- * touch its `f`/`fN` variable again after the triggering call (it's a
- * dangling pointer) — this is why the callers below no longer have a
- * trailing `f->pcb = NULL;` line: the pcb was already detached+aborted
- * (via the hook) inside the very call that triggered this assertion. */
+/* Checks mqvpn_tcp_lane_on_relay_error's teardown: pcb aborted, H3 request
+ * RST, flow removed. The flow is freed inside the triggering call, so it is
+ * identified by key/pcb/request and callers must not touch `f` afterwards. */
 static void
 assert_flow_failed_closed(mqvpn_tcp_lane_t *lane, const mqvpn_flow_key_t *key,
                           struct tcp_pcb *pcb, void *h3_request)
@@ -1963,8 +1781,7 @@ test_relay_fatal_error_paths(void)
     mqvpn_hybrid_config_t cfg;
     mqvpn_hybrid_config_default(&cfg);
 
-    /* (a) Fatal error on the ACTIVE fast-path send (first attempt, empty
-     * queue — the recv callback's direct send_from). */
+    /* (a) Fatal error on the first send from the recv callback (empty queue). */
     relay_reset();
     mqvpn_tcp_lane_t *lane = mqvpn_tcp_lane_new(&cfg, 0x9999ULL, NULL, fake_clock, NULL);
     struct tcp_pcb pcb;
@@ -1974,11 +1791,8 @@ test_relay_fatal_error_paths(void)
 
     h3_script_push(MQVPN_TCP_LANE_H3_SEND_ERR);
     struct pbuf *p = mk_pbuf(500);
-    /* CRITICAL contract (lwIP tcp_in.c): the teardown inside this call
-     * tcp_abort()ed pcb, so the recv frame MUST return ERR_ABRT — on
-     * ERR_OK the core would continue into TF_GOT_FIN/tcp_output on the
-     * freed pcb. ERR_ABRT despite the consumed pbuf matches convention
-     * (lwIP gives up its inseg reference on the aborted path too). */
+    /* The teardown aborted pcb, so the recv callback must return ERR_ABRT:
+     * on ERR_OK lwIP's tcp_in.c would keep using the freed pcb. */
     ASSERT_EQ_INT(mqvpn_tcp_lane_on_lwip_recv(f, &pcb, p, ERR_OK), ERR_ABRT,
                   "recv frame returns ERR_ABRT after aborting its own pcb");
     g_expected_len -= 500; /* bytes were never relayed; keep mirror aligned */
@@ -1987,9 +1801,8 @@ test_relay_fatal_error_paths(void)
     mqvpn_flow_key_t key_a = mk_std_key(5900);
     assert_flow_failed_closed(lane, &key_a, &pcb, &fake_req);
 
-    /* (b) Fatal error mid-flush with a non-empty queue: EAGAIN builds a
-     * 2-node backlog, then the writable retry hits the hard error — BOTH
-     * queued nodes must be freed, not just the failing head. */
+    /* (b) Fatal error mid-flush: both queued nodes are freed, not just the
+     * failing head. */
     relay_reset();
     struct tcp_pcb pcb2;
     int fake_req2, fake_stream2;
@@ -2013,9 +1826,8 @@ test_relay_fatal_error_paths(void)
     mqvpn_flow_key_t key_b = mk_std_key(5901);
     assert_flow_failed_closed(lane, &key_b, &pcb2, &fake_req2);
 
-    /* (c) Fatal error on the FIN send (empty queue, recv(NULL) drives
-     * maybe_fin directly): must also fail closed, NOT stay ACTIVE with a
-     * FIN that can never be delivered. */
+    /* (c) Fatal error on the FIN send: fails closed too, instead of staying
+     * ACTIVE with an undeliverable FIN. */
     relay_reset();
     struct tcp_pcb pcb3;
     int fake_req3, fake_stream3;
@@ -2024,17 +1836,11 @@ test_relay_fatal_error_paths(void)
     ASSERT_TRUE(f3->uplink_q_head == NULL, "queue starts empty");
 
     h3_script_push(MQVPN_TCP_LANE_H3_SEND_ERR);
-    /* Same lwIP ERR_ABRT contract as case (a) — the FIN branch's flush ->
-     * maybe_fin fatal path tcp_abort()ed pcb3 inside this recv frame. */
+    /* ERR_ABRT as in (a). */
     ASSERT_EQ_INT(mqvpn_tcp_lane_on_lwip_recv(f3, &pcb3, NULL, ERR_OK), ERR_ABRT,
                   "recv(NULL) frame returns ERR_ABRT when the fin-send teardown "
                   "aborted its pcb");
-    /* f3 is freed as of the call above (on_relay_error runs synchronously
-     * inside maybe_fin's fatal-send branch) — do not touch it again; the
-     * pre-Task-12 checks here ("tcp_fin_seen latched", "fin NOT marked
-     * sent") observed f3's intermediate state and are no longer possible to
-     * assert. g_h3_fin_attempts (a global counter, not a flow field) still
-     * pins that exactly one fin attempt was made before the failure. */
+    /* f3 is freed as of the call above. */
     ASSERT_EQ_INT(g_h3_fin_attempts, 1, "exactly one fin attempt");
     mqvpn_flow_key_t key_c = mk_std_key(5902);
     assert_flow_failed_closed(lane, &key_c, &pcb3, &fake_req3);
@@ -2045,12 +1851,8 @@ test_relay_fatal_error_paths(void)
 static void
 test_relay_lane_free_with_queued_backlog(void)
 {
-    /* Teardown-owns-the-queue: lane_free on a flow with ~90 KB still queued
-     * must free every node AND pbuf (tcp_lane_uplink_queue_free runs in the
-     * teardown loop). Leak-checked by the sanitizer build; the normal run
-     * still pins "no crash / no double-free". Same shape as
-     * test_relay_repeated_eagain_writable but WITHOUT the final draining
-     * writable notify. */
+    /* lane_free with ~90 KB still queued frees every node and pbuf; the
+     * sanitizer build catches leaks and double frees. */
     relay_reset();
     mqvpn_hybrid_config_t cfg;
     mqvpn_hybrid_config_default(&cfg);
@@ -2073,20 +1875,15 @@ test_relay_lane_free_with_queued_backlog(void)
 
     f->pcb = NULL; /* stack-fake pcb, detach before the abort loop */
     mqvpn_tcp_lane_free(lane);
-    /* Success criterion beyond "didn't crash" is the sanitizer build: ASan
-     * flags any leaked pbuf/node or double pbuf_free here. */
     ASSERT_TRUE(1, "lane_free with a queued backlog completed");
 }
 
 static void
 test_relay_fin_during_pending_stream(void)
 {
-    /* Data + FIN both arrive PRE-2xx (PENDING_STREAM): nothing may be sent
-     * before the gate; on establish the flush must send the data first and
-     * the fin strictly last. The fin's first attempt is scripted EAGAIN to
-     * also cover maybe_fin's AGAIN branch (fin stays pending — tcp_fin_seen
-     * && !fin_sent_to_h3 IS the retry state) and its writable-notify
-     * completion. */
+    /* Data + FIN before the 2xx: nothing is sent until establish, then data
+     * first and the fin last. The fin's first attempt gets EAGAIN, so it stays
+     * pending (tcp_fin_seen && !fin_sent_to_h3) until the writable notify. */
     relay_reset();
     mqvpn_hybrid_config_t cfg;
     mqvpn_hybrid_config_default(&cfg);
@@ -2118,8 +1915,7 @@ test_relay_fin_during_pending_stream(void)
     ASSERT_EQ_INT(f->fin_sent_to_h3, 0, "fin still pending after EAGAIN");
     ASSERT_TRUE(f->uplink_q_head == NULL, "data queue empty — only the fin is pending");
 
-    /* Writable notify: queue already empty, so flush goes straight to
-     * maybe_fin; script exhausted -> accepted. */
+    /* Writable notify: empty queue, so flush retries the fin; accepted. */
     mqvpn_tcp_lane_on_h3_writable(lane, &fake_stream);
 
     ASSERT_EQ_INT(f->fin_sent_to_h3, 1, "fin sent on the writable retry");
@@ -2137,12 +1933,10 @@ test_relay_fin_during_pending_stream(void)
     mqvpn_tcp_lane_free(lane);
 }
 
-/* ─── Task 11: downlink relay (H3 recv_body -> lwIP tcp_write) ───
+/* ─── downlink relay (H3 recv_body -> lwIP tcp_write) ───
  *
- * Same fixtures/idioms as the Task 10 uplink section above: setup_flow()
- * for a bound+established flow, relay_reset() before every test, byte-exact
- * assertions against a rolling g_seq pattern (mk_dl_bytes here instead of
- * mk_pbuf — the "source" is a scripted H3 recv_body delivery, not a pbuf). */
+ * Same fixtures as the uplink section; the source is mk_dl_bytes chunks
+ * scripted into h3_recv. */
 
 static void
 test_downlink_basic(void)
@@ -2215,13 +2009,10 @@ test_downlink_err_mem_stash_and_resume(void)
     ASSERT_EQ_INT(f->downlink_stash_len, 400, "stash holds the failed chunk");
     ASSERT_EQ_INT(g_tcp_output_calls, 0, "no output attempted — nothing was written");
 
-    /* M1: a pump call while paused now attempts the stash retry INLINE
-     * (guarded — tcp_lane_downlink_stash_retry, never a recursive call
-     * back into the pump) instead of unconditionally waiting for
-     * on_lwip_sent — an ERR_MEM'd retry must not be stranded until a
-     * sent-notify that may never come. Script a SECOND transient failure
-     * first to pin the "still blocked" sub-case: the retry is attempted
-     * (write call count increments) but the drain does NOT resume. */
+    /* A pump while paused retries the stash inline
+     * (tcp_lane_downlink_stash_retry), so it is not stranded waiting for a
+     * sent-notify that may never come. Here the retry fails again, so the
+     * drain does not resume. */
     tw_script_push(ERR_MEM);
     ASSERT_EQ_INT(mqvpn_tcp_lane_downlink_pump(lane, &fake_stream), 0,
                   "pump while paused returns 0 (flow still live either way)");
@@ -2230,9 +2021,8 @@ test_downlink_err_mem_stash_and_resume(void)
     ASSERT_EQ_INT(f->downlink_paused, 1, "still paused — retry failed");
     ASSERT_EQ_INT(g_h3_recv_calls, 1, "drain not resumed while still paused");
 
-    /* Now let the retry succeed (no more scripted failures, ample sndbuf):
-     * a pump call — NOT on_lwip_sent — flushes the stash and resumes
-     * draining recv_body for c2, entirely via the xquic-notify path. */
+    /* Retry succeeds: the pump alone (no on_lwip_sent) flushes the stash
+     * and resumes the drain for c2. */
     ASSERT_EQ_INT(mqvpn_tcp_lane_downlink_pump(lane, &fake_stream), 0,
                   "pump succeeds once room is available");
 
@@ -2244,9 +2034,7 @@ test_downlink_err_mem_stash_and_resume(void)
     ASSERT_TRUE(
         memcmp(g_tcp_write_capture, g_expected, 1000) == 0,
         "byte-exact whole stream: stash (c1) flushed BEFORE the resumed drain (c2)");
-    /* 3, not 2: c1 (before the pause) + c2 (on resume) + one more call that
-     * returns AGAIN (the drain loop always re-checks after the last real
-     * chunk to confirm it's actually drained, per the recv contract). */
+    /* c1, c2, then one call that returns AGAIN and ends the drain. */
     ASSERT_EQ_INT(g_h3_recv_calls, 3, "c2 read on resume, then AGAIN confirms drained");
     ASSERT_TRUE(g_tcp_output_calls >= 1,
                 "tcp_output called on the flush and/or resumed pump");
@@ -2255,11 +2043,8 @@ test_downlink_err_mem_stash_and_resume(void)
     mqvpn_tcp_lane_free(lane);
 }
 
-/* M1 regression pin: the SAME stash-retry helper is still reachable from
- * on_lwip_sent (the real sent-notify), not just from the pump entry point
- * exercised above — a paused flow that receives NO further xquic-side
- * notify (nothing more buffered upstream) must still resume once the pcb
- * itself signals room via tcp_sent. */
+/* A paused flow with no further xquic notify still resumes from
+ * on_lwip_sent once the pcb has room. */
 static void
 test_downlink_sent_notify_still_resumes(void)
 {
@@ -2310,9 +2095,8 @@ test_downlink_sndbuf_gate(void)
     ASSERT_EQ_INT(g_tcp_write_capture_len, 200, "first chunk captured");
     ASSERT_EQ_INT(f->downlink_paused, 0, "not paused after the first chunk");
 
-    /* Second notify: sndbuf has since shrunk below the chunk size — the
-     * SNDBUF gate must catch this BEFORE ever attempting tcp_write (distinct
-     * code path from the ERR_MEM-after-attempt case above). */
+    /* sndbuf now below the chunk size: the sndbuf gate pauses before any
+     * tcp_write (unlike the ERR_MEM case above). */
     h3_recv_script_clear();
     g_tcp_sndbuf_value = 50;
     const uint8_t *c2 = mk_dl_bytes(300);
@@ -2357,8 +2141,7 @@ test_downlink_fin_with_data(void)
     ASSERT_EQ_INT(g_tcp_shutdown_last_tx, 1, "shut_tx == 1");
     ASSERT_EQ_INT(g_tcp_output_calls, 1, "output flushed for the data write");
 
-    /* A further pump call must not re-fire tcp_shutdown (idempotent via
-     * fin_received_from_h3), even if somehow re-notified. */
+    /* A later pump does not re-fire tcp_shutdown (fin_received_from_h3). */
     mqvpn_tcp_lane_downlink_pump(lane, &fake_stream);
     ASSERT_EQ_INT(g_tcp_shutdown_calls, 1, "shutdown not re-fired on a later pump");
 
@@ -2404,10 +2187,8 @@ test_downlink_fin_while_paused(void)
     mqvpn_tcp_flow_t *f = setup_flow(lane, &pcb, 7600, &fake_req, &fake_stream, 1);
     ASSERT_TRUE(f != NULL, "flow established");
 
-    /* c2 carries the fin but sits UNREAD behind the pause — the pump stops
-     * consuming recv_body the instant c1's write fails, so it never even
-     * gets to look at c2 yet. This is the "fin still undelivered in xquic's
-     * buffer at pause time" scenario the reconciliation note calls out. */
+    /* c2 carries the fin but stays unread: the pump stops reading when c1's
+     * write fails. */
     const uint8_t *c1 = mk_dl_bytes(300);
     const uint8_t *c2 = mk_dl_bytes(200);
     h3_recv_push_data(c1, 300, 0);
@@ -2422,8 +2203,8 @@ test_downlink_fin_while_paused(void)
     ASSERT_EQ_INT(g_tcp_shutdown_calls, 0, "fin not reached yet — no shutdown");
     ASSERT_EQ_INT(f->fin_received_from_h3, 0, "fin not observed yet");
 
-    /* Resume: stash flush writes c1, then the pump's own resume call reads
-     * and writes c2, observes fin, and shuts down — the fin is never lost. */
+    /* Resume: the stash flush writes c1, then the drain reads c2 and its
+     * fin and shuts down. */
     g_tcp_sndbuf_value = 0xFFFFu;
     mqvpn_tcp_lane_on_lwip_sent(f, &pcb, 0);
 
@@ -2443,15 +2224,10 @@ test_downlink_fin_while_paused(void)
 static void
 test_downlink_fin_stashed_with_data(void)
 {
-    /* The OTHER fin-across-pause shape (vs test_downlink_fin_while_paused's
-     * fin-still-unread): the fin arrives ON the very chunk whose tcp_write
-     * fails. The drain stashes the chunk and BREAKS BEFORE its fin check —
-     * the local fin flag is deliberately discarded, relying on recv's
-     * level-triggered re-report (tcp_lane.h H3_RECV contract,
-     * xqc_h3_request_recv_body()) at the resumed drain. This test is what
-     * makes that reliance a pinned regression: an edge-triggered recv (or a
-     * future drain refactor that honors only an edge-triggered reading of
-     * the contract) loses the FIN here and never reaches tcp_shutdown. */
+    /* The fin comes on the chunk whose tcp_write fails. The drain stashes
+     * the chunk and drops the local fin flag, relying on recv's
+     * level-triggered fin re-report (tcp_lane.h H3_RECV contract) at the
+     * resumed drain. With an edge-triggered recv the FIN would be lost. */
     relay_reset();
     mqvpn_hybrid_config_t cfg;
     mqvpn_hybrid_config_default(&cfg);
@@ -2473,8 +2249,8 @@ test_downlink_fin_stashed_with_data(void)
                   "local fin dropped at the stash boundary — not yet acted on");
     ASSERT_EQ_INT(g_tcp_shutdown_calls, 0, "no shutdown before the data is delivered");
 
-    /* Resume: stash flush writes the data, the resumed pump's recv gets the
-     * level-triggered 0-byte fin re-report, and shutdown fires. */
+    /* Resume: the stash flush writes the data, recv re-reports the fin,
+     * and shutdown fires. */
     g_tcp_sndbuf_value = 0xFFFFu;
     mqvpn_tcp_lane_on_lwip_sent(f, &pcb, 0);
 
@@ -2486,8 +2262,7 @@ test_downlink_fin_stashed_with_data(void)
                   "tcp_shutdown exactly once — fin not lost across the stash boundary");
     ASSERT_EQ_INT(g_tcp_shutdown_last_tx, 1, "TX-side half-close");
 
-    /* And a further pump stays idempotent even though recv keeps
-     * re-reporting fin=1 forever (level-triggered). */
+    /* Later pumps stay idempotent although recv keeps reporting fin=1. */
     mqvpn_tcp_lane_downlink_pump(lane, &fake_stream);
     ASSERT_EQ_INT(g_tcp_shutdown_calls, 1, "no shutdown re-fire on later pumps");
 
@@ -2521,14 +2296,9 @@ test_downlink_fatal_recv_error(void)
 static void
 test_downlink_pump_on_torn_down_flow(void)
 {
-    /* Task 12 contract change: a flow that a prior event already killed
-     * (here, on_stream_rejected) is no longer "sitting CLOSING and
-     * inert" (test_downlink_pump_on_closing_flow's pre-Task-12 name/shape)
-     * — it is REMOVED from the table entirely. A later downlink_pump call
-     * against the same (now-unknown) stream must therefore land on the
-     * ordinary "unknown stream" no-op path (find_flow_by_stream misses),
-     * observably identical (0 return, no recv_body/write/output calls) but
-     * via a different internal reason. */
+    /* A flow already torn down (here by on_stream_rejected) is removed
+     * from the table, so a later pump on its stream is the unknown-stream
+     * no-op. */
     relay_reset();
     mqvpn_hybrid_config_t cfg;
     mqvpn_hybrid_config_default(&cfg);
@@ -2560,14 +2330,10 @@ test_downlink_pump_on_torn_down_flow(void)
     mqvpn_tcp_lane_free(lane);
 }
 
-/* ─── Task 12: mqvpn_tcp_syn_flag pure-parser cases ───
+/* ─── mqvpn_tcp_syn_flag parser cases (tcp_lane.h) ───
  *
- * Carry-over from the header's inline helper (tcp_lane.h): only a single
- * "pure SYN" case existed before (test_accept_key_correspondence's crafted
- * packet), never a dedicated case sweep. Each case builds its own minimal
- * buffer rather than reusing that 40-byte fixture — the point here is the
- * IHL-derived-offset arithmetic and the length/version guards themselves,
- * independent of any particular 5-tuple. */
+ * Minimal buffers per case: the IHL-derived offset and the length/version
+ * guards. */
 static void
 test_tcp_syn_flag_cases(void)
 {
@@ -2579,8 +2345,8 @@ test_tcp_syn_flag_cases(void)
         pkt[20 + 13] = 0x02; /* SYN */
         ASSERT_TRUE(mqvpn_tcp_syn_flag(pkt, sizeof(pkt)), "pure SYN is flow-starting");
     }
-    /* (b) SYN|ACK: NOT flow-starting (an inbound answer on the RAW downlink
-     * for an unknown 5-tuple must not commit to the TCP lane). */
+    /* (b) SYN|ACK: not flow-starting, so a reply for an unknown 5-tuple
+     * never commits to the TCP lane. */
     {
         uint8_t pkt[34];
         memset(pkt, 0, sizeof(pkt));
@@ -2598,10 +2364,7 @@ test_tcp_syn_flag_cases(void)
         ASSERT_TRUE(!mqvpn_tcp_syn_flag(pkt, sizeof(pkt)),
                     "truncated (len == ihl+13) is treated as non-SYN");
     }
-    /* (d) IHL=24 (one 32-bit option word): the flags byte must be read at
-     * the IHL-DERIVED offset (24+13=37), not a fixed offset — this is what
-     * actually exercises the ihl arithmetic rather than just IHL=20's
-     * common case. */
+    /* (d) IHL=24: the flags byte is read at the IHL-derived offset 37. */
     {
         uint8_t pkt[38];
         memset(pkt, 0, sizeof(pkt));
@@ -2610,8 +2373,7 @@ test_tcp_syn_flag_cases(void)
         ASSERT_TRUE(mqvpn_tcp_syn_flag(pkt, sizeof(pkt)),
                     "SYN with a 24-byte IHL is flow-starting at the correct offset");
     }
-    /* (e) IHL < 20 (invalid — the minimum IPv4 header is 20 bytes): must be
-     * rejected before ever computing a flags-byte offset from it. */
+    /* (e) IHL < 20 is invalid and rejected. */
     {
         uint8_t pkt[34];
         memset(pkt, 0, sizeof(pkt));
@@ -2620,11 +2382,9 @@ test_tcp_syn_flag_cases(void)
             0x02; /* SYN, at what would be the IHL=20 offset — must not matter */
         ASSERT_TRUE(!mqvpn_tcp_syn_flag(pkt, sizeof(pkt)), "IHL < 20 is rejected");
     }
-    /* (f) Chunk 3: IPv6 direct-base-NH TCP (base NH == TCP, guaranteed by
-     * Chunk 2's classifier gate) is now flow-starting too, parsed at the
-     * FIXED offset 40 (not IHL-derived — IPv6's fixed header is always 40
-     * bytes and pkt[0]&0x0F is the traffic-class high nibble here, NOT an
-     * IHL). Pure SYN -> flow-starting. */
+    /* (f) IPv6 with base NH == TCP (the classifier guarantees it): the TCP
+     * header is at the fixed offset 40; pkt[0]&0x0F is traffic class, not
+     * an IHL. Pure SYN -> flow-starting. */
     {
         uint8_t pkt[54]; /* 40-byte v6 header + 14 bytes of TCP header */
         memset(pkt, 0, sizeof(pkt));
@@ -2634,7 +2394,7 @@ test_tcp_syn_flag_cases(void)
         ASSERT_TRUE(mqvpn_tcp_syn_flag(pkt, sizeof(pkt)),
                     "v6 direct-TCP pure SYN is flow-starting at the fixed offset");
     }
-    /* (g) IPv6 SYN|ACK: same non-flow-starting rule as v4 (e). */
+    /* (g) IPv6 SYN|ACK: not flow-starting, as v4 (b). */
     {
         uint8_t pkt[54];
         memset(pkt, 0, sizeof(pkt));
@@ -2644,9 +2404,7 @@ test_tcp_syn_flag_cases(void)
         ASSERT_TRUE(!mqvpn_tcp_syn_flag(pkt, sizeof(pkt)),
                     "v6 SYN|ACK is NOT flow-starting");
     }
-    /* (h) IPv6 too-short: len stops one byte short of the fixed flags-byte
-     * offset (40 + 13 == 53; providing only 53 bytes must not read past the
-     * buffer). */
+    /* (h) IPv6 truncated one byte before the flags byte (offset 53). */
     {
         uint8_t pkt[53];
         memset(pkt, 0, sizeof(pkt));
@@ -2655,11 +2413,8 @@ test_tcp_syn_flag_cases(void)
         ASSERT_TRUE(!mqvpn_tcp_syn_flag(pkt, sizeof(pkt)),
                     "v6 truncated (len == 40+13) is treated as non-SYN");
     }
-    /* (i) IPv6 packet whose base NH isn't TCP: the helper trusts the
-     * PRECONDITION (Chunk 2's base-NH gate already ran) and does not
-     * re-check pkt[6] itself — with the flags byte left at its zeroed
-     * default this still correctly reads as non-SYN, exercising the fixed
-     * v6 offset independent of the actual NH value. */
+    /* (i) IPv6 with base NH != TCP: the helper does not re-check pkt[6]
+     * (the classifier already did); a zeroed flags byte reads as non-SYN. */
     {
         uint8_t pkt[54];
         memset(pkt, 0, sizeof(pkt));
@@ -2668,8 +2423,7 @@ test_tcp_syn_flag_cases(void)
         ASSERT_TRUE(!mqvpn_tcp_syn_flag(pkt, sizeof(pkt)),
                     "v6 non-TCP base NH with a zeroed flags byte is non-SYN");
     }
-    /* (j) Neither v4 nor v6 (e.g. version 5): the dispatch's catch-all
-     * "anything else -> 0" branch. */
+    /* (j) Neither v4 nor v6: 0. */
     {
         uint8_t pkt[54];
         memset(pkt, 0, sizeof(pkt));
@@ -2680,15 +2434,7 @@ test_tcp_syn_flag_cases(void)
     }
 }
 
-/* ─── Chunk 3: mqvpn_tcp_syn_isn, IPv4 IHL-derived offset ───
- *
- * mqvpn_tcp_syn_isn had no dedicated packet-parsing unit test for EITHER
- * family before this chunk (only exercised indirectly through
- * mqvpn_tcp_lane_on_syn, which takes an already-computed ISN — see the I2
- * tests above). Pin the v4 side explicitly, both at IHL=20 and at IHL=24
- * (one TCP-options word) so the ihl computation itself is exercised, not
- * just the common no-options case. Companion to test_tcp_syn_isn_v6 below,
- * closing the v4/v6 coverage asymmetry. */
+/* ─── mqvpn_tcp_syn_isn, IPv4 IHL-derived offset (IHL 20 and 24) ─── */
 static void
 test_tcp_syn_isn_v4(void)
 {
@@ -2707,9 +2453,7 @@ test_tcp_syn_isn_v4(void)
         ASSERT_EQ_INT(mqvpn_tcp_syn_isn(pkt, sizeof(pkt)), 0xdeadbeefu,
                       "v4 ISN read at the IHL=20-derived offset (pkt[24..27])");
     }
-    /* (b) IHL=24 (one 32-bit TCP-options word): the seq field must be read at
-     * the IHL-DERIVED offset ihl+4..ihl+7 == pkt[28..31], exercising the ihl
-     * arithmetic rather than a fixed offset. */
+    /* (b) IHL=24: seq at pkt[28..31]. */
     {
         uint8_t pkt[38];
         memset(pkt, 0, sizeof(pkt));
@@ -2726,11 +2470,7 @@ test_tcp_syn_isn_v4(void)
     }
 }
 
-/* ─── Chunk 3: mqvpn_tcp_syn_isn, IPv6 direct-TCP ───
- *
- * Pin the v6 fixed-offset-40 extraction explicitly: seq bytes at
- * pkt[44..47], mirroring the v4 ihl+4..ihl+7 idiom (see test_tcp_syn_isn_v4
- * above). */
+/* ─── mqvpn_tcp_syn_isn, IPv6 direct-TCP: seq at pkt[44..47] ─── */
 static void
 test_tcp_syn_isn_v6(void)
 {
@@ -2749,13 +2489,10 @@ test_tcp_syn_isn_v6(void)
                   "v6 ISN read at the fixed offset (pkt[44..47])");
 }
 
-/* ─── Chunk 5, Task 5.1/5.2: connect-tcp :path formatter ───
+/* ─── connect-tcp :path formatter ───
  *
- * mqvpn_tcp_lane_format_connect_path is the pure helper extracted from
- * cli_tcp_lane_open_stream's inline snprintf (mqvpn_client.c) so it gets a
- * unit-test seam — that function is static and test_tcp_lane.c stubs
- * cli_tcp_lane_open_stream rather than linking the real one, so there was
- * previously no seam onto the inline snprintf at all. */
+ * mqvpn_tcp_lane_format_connect_path builds the :path that
+ * cli_tcp_lane_open_stream (stubbed here) sends. */
 
 static void
 test_connect_path_format_v4(void)
@@ -2771,9 +2508,7 @@ test_connect_path_format_v4(void)
 static void
 test_connect_path_format_v4_pinned_literal(void)
 {
-    /* Same fixture the plan itself pins (1.2.3.4/443) — a second, minimal
-     * key independent of mk_std_key's fixture in case that helper's field
-     * values ever change for unrelated reasons. */
+    /* A pinned literal, independent of mk_std_key's values. */
     mqvpn_flow_key_t k;
     memset(&k, 0, sizeof(k));
     k.ip_version = 4;
@@ -2794,10 +2529,8 @@ test_connect_path_format_v4_pinned_literal(void)
 static void
 test_connect_path_format_v6(void)
 {
-    /* 2001:db8::1, port 443 — raw colons, no brackets, no percent-encoding
-     * (spec 3.G: the server's tcp_egress.c path parser splits :path on '/'
-     * and feeds the host segment straight to inet_pton — bracketed or
-     * percent-encoded forms would inet_pton-fail there). */
+    /* Raw colons, no brackets or percent-encoding: the server's tcp_egress.c
+     * parser splits :path on '/' and passes the host straight to inet_pton. */
     mqvpn_flow_key_t k;
     memset(&k, 0, sizeof(k));
     k.ip_version = 6;
@@ -2817,10 +2550,8 @@ test_connect_path_format_v6(void)
                 "v6 path uses raw colons, no brackets/percent-encoding");
 }
 
-/* Exercise the return value's actual purpose (truncation detection): every
- * test above asserts the no-truncation case, so pin the snprintf convention
- * the helper exists to expose — a too-small cap yields the FULL untruncated
- * length (>= cap), never the truncated write's length. */
+/* Like snprintf, a too-small cap returns the full length (>= cap), so the
+ * caller can detect truncation. */
 static void
 test_connect_path_format_truncation(void)
 {
@@ -2834,9 +2565,7 @@ test_connect_path_format_truncation(void)
     k.dst_ip[2] = 3;
     k.dst_ip[3] = 4;
 
-    /* Full path "/.well-known/mqvpn/tcp/1.2.3.4/443/" is 35 chars; a cap of
-     * 10 forces truncation. snprintf returns the length it WOULD have written
-     * (35), so the caller can detect the overflow via ret >= cap. */
+    /* "/.well-known/mqvpn/tcp/1.2.3.4/443/" is 35 chars. */
     char small[10];
     int n = mqvpn_tcp_lane_format_connect_path(small, sizeof(small), &k);
     ASSERT_EQ_INT(n, 35, "returns the full untruncated length, not the clamped one");
@@ -2844,16 +2573,12 @@ test_connect_path_format_truncation(void)
                 "ret >= cap is how a caller detects truncation");
 }
 
-/* ─── Task 12: close/error mapping + flow removal ───
+/* ─── close/error mapping + flow removal ───
  *
- * Per-row coverage of the close-mapping table (tcp_lane.c's Task 12
- * section comment) plus the races/idempotence reconciliation D calls for.
- * test_relay_fatal_error_paths/test_downlink_fatal_recv_error above already
- * cover the "fatal relay error" row (assert_flow_failed_closed); the
- * rejection row is covered inline in test_accept_key_correspondence. What's
- * left: the lwIP-err row, the H3 closing-notify row (+ its idempotence),
- * abort_pending's real behavior, the clean bidi-FIN-completion row (both
- * orderings), and stats bookkeeping on removal. */
+ * The rows of tcp_lane.c's close-mapping table not covered above (fatal
+ * relay error: assert_flow_failed_closed; rejection:
+ * test_accept_key_correspondence): lwIP err, H3 closing notify, abort_pending,
+ * clean bidi FIN in both orders, and stats on removal. */
 
 static void
 test_lwip_err_teardown(void)
@@ -2867,17 +2592,14 @@ test_lwip_err_teardown(void)
     mqvpn_tcp_flow_t *f = setup_flow(lane, &pcb, 8100, &fake_req, &fake_stream, 1);
     ASSERT_TRUE(f != NULL, "flow established");
 
-    /* In production lwIP has ALREADY freed pcb before invoking this
-     * callback (vendored tcp_abandon) — the err_t value itself (RST vs.
-     * timeout vs. any other internal error) is deliberately ignored. */
+    /* lwIP has already freed the pcb before this callback (tcp_abandon);
+     * the err_t value is ignored. */
     mqvpn_tcp_lane_on_lwip_err(f, ERR_RST);
     /* f is freed as of the call above. */
 
     mqvpn_flow_key_t key = mk_std_key(8100);
     ASSERT_EQ_INT(mqvpn_tcp_lane_lookup(lane, &key, NULL, NULL), 0,
                   "flow removed on lwIP-initiated err");
-    /* The defining difference from every LOCALLY-initiated kill: no
-     * tcp_abort here — lwIP already freed the pcb itself. */
     ASSERT_EQ_INT(g_tcp_abort_calls, 0, "no tcp_abort — lwIP already freed the pcb");
     ASSERT_EQ_INT(g_tcp_close_calls, 0, "no tcp_close either — not the graceful path");
     ASSERT_EQ_INT(g_h3_close_calls, 1, "H3 request RST on lwIP err");
@@ -2910,13 +2632,11 @@ test_h3_closing_notify_teardown(void)
                   "flow removed on H3 closing-notify");
     ASSERT_EQ_INT(g_tcp_abort_calls, 1, "pcb aborted on closing-notify");
     ASSERT_TRUE(g_tcp_abort_last_pcb == &pcb, "the RIGHT pcb was aborted");
-    /* Must NOT RST the H3 request again — it's already being reset by
-     * xquic (that is WHY this notify fired in the first place). */
+    /* No H3 close: xquic is already closing the request (why the notify fired). */
     ASSERT_EQ_INT(g_h3_close_calls, 0,
                   "H3 request NOT closed again on its own closing-notify");
 
-    /* Idempotence (reconciliation D): a second closing-notify on the same,
-     * already-removed stream is a no-op — no double-abort, no crash. */
+    /* A second closing notify on the removed stream is a no-op. */
     mqvpn_tcp_lane_on_h3_closing(lane, &fake_stream);
     ASSERT_EQ_INT(g_tcp_abort_calls, 1, "no double-abort on a repeated closing-notify");
     ASSERT_EQ_INT(g_h3_close_calls, 0, "still no h3 close");
@@ -3099,9 +2819,8 @@ test_abort_pending_real(void)
     mqvpn_hybrid_config_default(&cfg);
     mqvpn_tcp_lane_t *lane = mqvpn_tcp_lane_new(&cfg, 0xe003ULL, NULL, fake_clock, NULL);
 
-    /* Case 1: abort BEFORE bind — no h3_request exists yet (the "no live H3
-     * conn / stream calloc failure / xqc_h3_request_create failure" shapes
-     * in cli_tcp_lane_open_stream, all pre-bind). */
+    /* Case 1: abort before bind, no h3_request yet (cli_tcp_lane_open_stream
+     * failures before the request exists). */
     mqvpn_flow_key_t key1 = mk_std_key(8300);
     ASSERT_EQ_INT(mqvpn_tcp_lane_on_syn(lane, &key1, 1, 0), 0, "flow1 SYN-time commit");
     struct tcp_pcb pcb1;
@@ -3124,9 +2843,8 @@ test_abort_pending_real(void)
     ASSERT_TRUE(g_tcp_abort_last_pcb == &pcb1, "the RIGHT pcb was aborted");
     ASSERT_EQ_INT(g_h3_close_calls, 0, "abort_pending never closes H3 (none existed)");
 
-    /* Case 2: abort AFTER bind — a request DOES exist (the send-headers-
-     * failure shape: the caller closes it itself after abort_pending).
-     * abort_pending must not close it. */
+    /* Case 2: abort after bind (send-headers failure): the caller closes
+     * the request itself, so abort_pending must not. */
     mqvpn_flow_key_t key2 = mk_std_key(8301);
     ASSERT_EQ_INT(mqvpn_tcp_lane_on_syn(lane, &key2, 1, 0), 0, "flow2 SYN-time commit");
     struct tcp_pcb pcb2;
@@ -3151,20 +2869,16 @@ test_abort_pending_real(void)
     ASSERT_EQ_INT(g_h3_close_calls, 0,
                   "abort_pending STILL never closes H3, even with a bound request");
 
-    /* NULL handle: no pcb to have aborted — must report 0 (the accept
-     * frame then correctly does NOT claim ERR_ABRT). */
+    /* NULL handle: 0, so the accept callback does not return ERR_ABRT. */
     ASSERT_EQ_INT(mqvpn_tcp_lane_abort_pending(NULL), 0, "NULL handle reports no abort");
 
     mqvpn_tcp_lane_free(lane);
 }
 
-/* Chain 1 of the Task 12 ERR_ABRT plumbing: lwIP accept frame ->
- * cli_tcp_lane_open_stream failure -> abort_pending -> tcp_abort(newpcb).
- * The accept callback MUST return ERR_ABRT — any other value makes lwIP's
- * tcp_process either keep using the freed pcb (ERR_OK -> tcp_receive) or
- * tcp_abort() it a second time (other non-OK values). Reachable in
- * production via the teardown race (no live H3 conn), request-create
- * failure, and send-headers failure — not just OOM. */
+/* ERR_ABRT from the accept callback: open_stream fails -> abort_pending ->
+ * tcp_abort(newpcb). Any other return makes lwIP reuse the freed pcb
+ * (ERR_OK) or abort it twice. Reachable without OOM: no live H3 conn,
+ * request-create or send-headers failure. */
 static void
 test_accept_open_stream_fail_returns_abrt(void)
 {
@@ -3197,13 +2911,9 @@ test_accept_open_stream_fail_returns_abrt(void)
     mqvpn_tcp_lane_free(lane);
 }
 
-/* Chain 4 of the Task 12 ERR_ABRT plumbing: lwIP sent frame. Two sub-chains:
- * (a) the stash-rewrite tcp_write hits a FATAL error (not ERR_MEM) ->
- * on_relay_error aborts the pcb inside on_lwip_sent; (b) the rewrite
- * succeeds but the RESUMED drain hits a fatal recv error -> the pump core
- * aborts the pcb inside on_lwip_sent. Both must surface as ERR_ABRT from
- * the sent callback — on ERR_OK, tcp_in.c's TCP_EVENT_SENT site continues
- * into recv_data/tcp_output on the freed pcb. */
+/* ERR_ABRT from the sent callback when on_lwip_sent aborts the pcb: (a) the
+ * stash rewrite fails fatally, (b) the resumed drain's recv fails. On ERR_OK
+ * lwIP's tcp_in.c would keep using the freed pcb. */
 static void
 test_lwip_sent_teardown_returns_abrt(void)
 {
@@ -3314,28 +3024,21 @@ test_clean_close_uplink_fin_first(void)
     mqvpn_tcp_flow_t *f = setup_flow(lane, &pcb, 8400, &fake_req, &fake_stream, 1);
     ASSERT_TRUE(f != NULL, "flow established");
 
-    /* Uplink FIN first: the inner client's TCP FIN arrives, forwarded to H3
-     * (accepted immediately — the h3_send test double defaults to
-     * accept-everything). Only one side is done — no clean-close yet. */
+    /* Uplink FIN first, forwarded to H3; one side done, no close yet. */
     ASSERT_EQ_INT(mqvpn_tcp_lane_on_lwip_recv(f, &pcb, NULL, ERR_OK), ERR_OK,
                   "recv(NULL) tolerated");
     ASSERT_EQ_INT(f->fin_sent_to_h3, 1, "uplink fin forwarded to H3");
     ASSERT_EQ_INT(f->fin_received_from_h3, 0, "downlink fin not yet observed");
     ASSERT_EQ_INT(g_tcp_close_calls, 0, "not done yet — only one side FIN'd");
 
-    /* Downlink FIN second: the H3 response body ends, forwarded to the pcb
-     * via tcp_shutdown — THIS side observes both flags set and triggers the
-     * clean close. -1 here reuses downlink_pump's "flow no longer live, do
-     * not propagate as an xquic error" contract; it is not a failure. */
+    /* Downlink FIN second: tcp_shutdown, then the clean close. -1 means
+     * "flow no longer live", not an error. */
     h3_recv_push_data(NULL, 0, 1);
     ASSERT_EQ_INT(mqvpn_tcp_lane_downlink_pump(lane, &fake_stream), -1,
                   "pump signals the flow is gone (clean close, not an error)");
-    /* f is freed as of the call above. */
+    /* The flow is not removed: it stays in the table as a TCP_FLOW_CLOSING
+     * routing marker. */
 
-    /* C1: the flow is NOT removed on a clean bidi-FIN completion — it
-     * transitions to TCP_FLOW_CLOSING, a routing-residency marker. lookup
-     * must still find it (found=1), report it as NOT sticky-RAW, and flag
-     * it as CLOSING via *out_closing. */
     mqvpn_flow_key_t key = mk_std_key(8400);
     int out_raw = -1, out_closing = -1;
     ASSERT_EQ_INT(mqvpn_tcp_lane_lookup(lane, &key, &out_raw, &out_closing), 1,
@@ -3371,8 +3074,7 @@ test_clean_close_downlink_fin_first(void)
     mqvpn_tcp_flow_t *f = setup_flow(lane, &pcb, 8500, &fake_req, &fake_stream, 1);
     ASSERT_TRUE(f != NULL, "flow established");
 
-    /* Downlink FIN first: the H3 response body ends before the inner
-     * client's TCP FIN arrives. Only one side is done — no clean-close. */
+    /* Downlink FIN first; one side done, no close yet. */
     h3_recv_push_data(NULL, 0, 1);
     ASSERT_EQ_INT(mqvpn_tcp_lane_downlink_pump(lane, &fake_stream), 0,
                   "pump completes normally — only one side FIN'd so far");
@@ -3380,19 +3082,14 @@ test_clean_close_downlink_fin_first(void)
     ASSERT_EQ_INT(f->fin_sent_to_h3, 0, "uplink fin not yet observed");
     ASSERT_EQ_INT(g_tcp_close_calls, 0, "not done yet");
 
-    /* Uplink FIN second: the inner client's TCP FIN arrives, forwarded to
-     * H3 — THIS side observes both flags set and triggers the clean close.
-     * ERR_OK, NOT ERR_ABRT, even though the flow is freed inside this
-     * frame: the pcb was gracefully tcp_close()d (which does not free a
-     * FIN_WAIT_1/LAST_ACK pcb), never tcp_abort()ed — falsely claiming
-     * ERR_ABRT would make lwIP believe the pcb is gone and leak/stall it
-     * (the GONE-vs-ABORTED distinction in tcp_lane_flow_status_t). */
+    /* Uplink FIN second triggers the clean close. ERR_OK, not ERR_ABRT: the
+     * pcb was tcp_close()d, which does not free it, and ERR_ABRT would make
+     * lwIP treat a live pcb as gone (GONE vs ABORTED in
+     * tcp_lane_flow_status_t). */
     ASSERT_EQ_INT(mqvpn_tcp_lane_on_lwip_recv(f, &pcb, NULL, ERR_OK), ERR_OK,
                   "clean-close recv(NULL) frame stays ERR_OK (pcb closed, not aborted)");
-    /* f is freed as of the call above. */
+    /* Same CLOSING marker as the uplink-FIN-first order. */
 
-    /* C1: same routing-residency transition as the uplink-FIN-first shape
-     * above, just reached via the other ordering. */
     mqvpn_flow_key_t key = mk_std_key(8500);
     int out_raw = -1, out_closing = -1;
     ASSERT_EQ_INT(mqvpn_tcp_lane_lookup(lane, &key, &out_raw, &out_closing), 1,
@@ -3439,16 +3136,13 @@ test_removal_updates_stats(void)
     mqvpn_tcp_lane_free(lane);
 }
 
-/* ─── CLOSING routing-marker residency (C1) ───
+/* ─── CLOSING routing-marker residency ───
  *
- * Drives a flow through the SAME clean bidi-FIN sequence
- * test_clean_close_uplink_fin_first pins, then exercises the grace sweep /
- * cap eviction / tuple-reuse paths on the resulting CLOSING marker. */
+ * Grace sweep, cap eviction and tuple reuse on a CLOSING marker. */
 
-/* Establish + cleanly close (uplink-FIN-first shape) a flow, leaving it as
- * a TCP_FLOW_CLOSING routing marker still in the table — NOT freed. `pcb`
- * must be caller-owned stack memory that outlives the flow's ACTIVE phase
- * (same convention as setup_flow). */
+/* Establish and cleanly close a flow (uplink FIN first), leaving a
+ * TCP_FLOW_CLOSING marker in the table. pcb is caller-owned, as in
+ * setup_flow. */
 static mqvpn_tcp_flow_t *
 make_closing_flow(mqvpn_tcp_lane_t *lane, struct tcp_pcb *pcb, uint16_t src_port,
                   void *req, void *stream)
@@ -3532,8 +3226,7 @@ test_closing_cap_eviction(void)
     int reqs[TCP_LANE_CLOSING_CAP + 1], streams[TCP_LANE_CLOSING_CAP + 1];
     mqvpn_flow_key_t keys[TCP_LANE_CLOSING_CAP + 1];
 
-    /* Fill the cap exactly, each one strictly newer than the last (distinct
-     * last_activity_us stamps) so "oldest" is unambiguous. */
+    /* Fill the cap with strictly increasing stamps so "oldest" is clear. */
     for (uint16_t i = 0; i < TCP_LANE_CLOSING_CAP; i++) {
         keys[i] = mk_std_key((uint16_t)(9200 + i));
         mqvpn_tcp_flow_t *f = make_closing_flow(lane, &pcbs[i], (uint16_t)(9200 + i),
@@ -3545,8 +3238,7 @@ test_closing_cap_eviction(void)
     ASSERT_EQ_INT(mqvpn_tcp_lane_lookup(lane, &keys[0], NULL, NULL), 1,
                   "oldest still present, at cap");
 
-    /* One more closing transition at cap: evicts the OLDEST (index 0)
-     * immediately, not counted against flows_rejected_*. */
+    /* One more at cap evicts the oldest; not counted as a rejection. */
     uint16_t idx = TCP_LANE_CLOSING_CAP;
     keys[idx] = mk_std_key((uint16_t)(9200 + idx));
     mqvpn_tcp_flow_t *f = make_closing_flow(lane, &pcbs[idx], (uint16_t)(9200 + idx),
@@ -3591,9 +3283,8 @@ test_syn_during_closing_reevaluates(void)
                   "confirmed CLOSING — tun_decide_lane's cue to re-run "
                   "policy on a pure SYN");
 
-    /* tun_decide_lane's contract (mqvpn_client.c): a pure SYN hitting a
-     * CLOSING entry re-runs policy via on_syn, which removes the stale
-     * marker itself. Pin on_syn's side of that contract directly. */
+    /* A pure SYN on a CLOSING entry makes tun_decide_lane re-run on_syn,
+     * which replaces the stale marker. */
     ASSERT_EQ_INT(
         mqvpn_tcp_lane_on_syn(lane, &key, 1, 0), 0,
         "on_syn succeeds — stale CLOSING marker removed, fresh commit inserted");
@@ -3613,11 +3304,9 @@ test_syn_during_closing_reevaluates(void)
     mqvpn_tcp_lane_free(lane);
 }
 
-/* ─── Idle-timeout eviction sweep (Task 13) ───
+/* ─── idle-timeout eviction sweep ───
  *
- * All tests here use a small tcp_idle_timeout_sec (5s) instead of the 300s
- * default so the clock-advance math stays readable; g_fake_now starts at
- * relay_reset's fixed 12345 baseline in every test. */
+ * Tests use tcp_idle_timeout_sec = 5 for readable clock math. */
 
 static void
 test_idle_eviction_basic(void)
@@ -3733,10 +3422,8 @@ test_idle_eviction_timeout_zero_never_evicts(void)
     mqvpn_tcp_lane_free(lane);
 }
 
-/* Pins fix B: a to_tcp=1 flow committed by on_syn but never fed through the
- * lwIP accept callback (PENDING_ACCEPT, no pcb, no h3_request) must be
- * stamped at creation time, not carry the calloc'd last_activity_us == 0
- * that would otherwise make it evictable on the very first sweep. */
+/* A PENDING_ACCEPT flow (committed by on_syn, never accepted) is stamped at
+ * creation, so the first sweep does not evict it with last_activity_us == 0. */
 static void
 test_idle_eviction_pending_accept_stamped(void)
 {
@@ -3910,15 +3597,12 @@ test_idle_eviction_activity_refresh(void)
     mqvpn_tcp_flow_t *f = setup_flow(lane, &pcb, 9006, &fake_req, &fake_stream, 1);
     ASSERT_TRUE(f != NULL, "flow established");
 
-    /* Advance to just under the original timeout, then refresh via the
-     * downlink sent-callback stamp (uplink data uses on_lwip_recv; downlink
-     * data reaches last_activity_us via on_lwip_sent, fired when lwIP ACKs
-     * our tcp_write — see the audit comment on mqvpn_tcp_lane_on_lwip_sent). */
+    /* Just under the timeout, refresh via on_lwip_sent (lwIP's ACK of our
+     * tcp_write). */
     g_fake_now += (uint64_t)(cfg.tcp_idle_timeout_sec - 1) * 1000000ULL;
     mqvpn_tcp_lane_on_lwip_sent(f, f->pcb, 0);
 
-    /* Push past what would have been the ORIGINAL creation-based deadline —
-     * the refreshed stamp must keep the flow alive here. */
+    /* Past the original deadline: the refreshed stamp keeps it alive. */
     g_fake_now += (uint64_t)(cfg.tcp_idle_timeout_sec - 1) * 1000000ULL;
     mqvpn_tcp_lane_tick(lane, g_fake_now);
 
@@ -3941,12 +3625,9 @@ test_idle_eviction_activity_refresh(void)
     mqvpn_tcp_lane_free(lane);
 }
 
-/* Pins the sweep's saved-next chain walk: two flows forced into ONE hash
- * bucket, the bucket HEAD idle and its chain successor fresh. Evicting the
- * head frees it mid-walk — the walk must continue to the successor through
- * the next pointer saved BEFORE the teardown, and must not evict the fresh
- * successor. (on_syn inserts at the bucket head, so the LAST-created flow
- * is the head.) */
+/* Two flows in one hash bucket, idle head and fresh successor: evicting the
+ * head mid-walk must continue through the saved next pointer and keep the
+ * successor. on_syn inserts at the head, so the last-created flow is it. */
 static void
 test_idle_eviction_same_bucket_head_evicted(void)
 {
@@ -3956,9 +3637,7 @@ test_idle_eviction_same_bucket_head_evicted(void)
     cfg.tcp_idle_timeout_sec = 5;
     mqvpn_tcp_lane_t *lane = mqvpn_tcp_lane_new(&cfg, 0xf007ULL, NULL, fake_clock, NULL);
 
-    /* Find a second src_port whose key lands in the same bucket as port
-     * 9100's — the test TU has full struct visibility, so compute buckets
-     * exactly the way find_flow does. */
+    /* Find a port in the same bucket as 9100, hashing as find_flow does. */
     mqvpn_flow_key_t ka = mk_std_key(9100);
     uint32_t bucket_a =
         (uint32_t)(mqvpn_flow_key_hash(&ka, lane->hash_seed) & (lane->n_buckets - 1));
@@ -4003,8 +3682,8 @@ test_idle_eviction_same_bucket_head_evicted(void)
     mqvpn_tcp_lane_free(lane);
 }
 
-/* PENDING_STREAM eviction: H3 request opened and bound (pre-2xx gate), so
- * the teardown funnel must close BOTH sides — pcb abort AND h3 close. */
+/* Evicting a PENDING_STREAM flow (request bound, pre-2xx) aborts the pcb
+ * and closes the H3 request. */
 static void
 test_idle_eviction_pending_stream(void)
 {
@@ -4061,8 +3740,7 @@ test_idle_eviction_exact_boundary(void)
     ASSERT_EQ_INT(mqvpn_tcp_lane_lookup(lane, &k, &out_raw, NULL), 1,
                   "flow still present");
 
-    /* One second later (also re-satisfies the cadence gate) the age is
-     * strictly past the timeout — now it goes. */
+    /* One second later (also past the cadence gate) it is evicted. */
     g_fake_now += 1ULL * 1000000ULL;
     mqvpn_tcp_lane_tick(lane, g_fake_now);
     mqvpn_tcp_lane_get_stats(lane, &stats);
@@ -4093,9 +3771,7 @@ test_idle_eviction_sweep_cadence_gate(void)
     mqvpn_tcp_lane_get_stats(lane, &stats);
     ASSERT_EQ_INT(stats.flows_idle_evicted, 1, "A evicted; sweep timestamp latched");
 
-    /* New flow, made idle-eligible IMMEDIATELY by backdating its stamp (the
-     * test TU has struct visibility; no legitimate stamp path could age a
-     * flow within the sub-second window this test needs). */
+    /* Backdate B's stamp so it is idle-eligible within the gate window. */
     mqvpn_tcp_flow_t *fb = setup_flow(lane, &pcb_b, 9011, &req_b, &stream_b, 1);
     ASSERT_TRUE(fb != NULL, "flow B established");
     fb->last_activity_us = 12345; /* ancient: the pre-advance baseline */
@@ -4261,14 +3937,8 @@ main(void)
     test_idle_eviction_exact_boundary();
     test_idle_eviction_sweep_cadence_gate();
 
-    /* Called last deliberately: drives a real lwIP handshake (genuine
-     * tcp_alloc'd pcb, not a stack fake like every test above) and is
-     * guarded against a failed accept (see the f != NULL / f->pcb != NULL
-     * checks inside), but it is still the one test in this file touching
-     * process-global lwIP state (tcp_active_pcbs, the pcb pools) via a real
-     * pcb — keeping it last means every other test's pass/fail has already
-     * been reported (stderr is unbuffered) even in the unexpected event
-     * this one's cleanup can't run to completion. */
+    /* Last: the only test with a real pcb in process-global lwIP state, so
+     * if its cleanup fails every other result is already reported. */
     test_accept_dual_stack_v6();
 
     fprintf(stderr, "test_tcp_lane: %d passed, %d failed\n", g_pass, g_fail);

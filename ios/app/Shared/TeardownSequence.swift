@@ -3,7 +3,7 @@
 
 import Foundation
 
-/// The fixed stop order (spec D8), as a pure function so the tests can pin
+/// The fixed stop order, as a pure function so the tests can pin
 /// it. Every step is synchronous and runs in the order of the parameters.
 /// The caller supplies real closures and runs the whole thing on the tick
 /// thread, as one task.

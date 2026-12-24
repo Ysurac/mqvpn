@@ -53,10 +53,8 @@ json_read_users(mqvpn_config_t *cfg, yyjson_val *v)
                : MQVPN_ERR_INVALID_ARG;
 }
 
-/* JSON path deliberately does NOT gate "backup_fec" on XQC_ENABLE_FEC (that
- * gate lives only at the main.c CLI call site) — known, intentional drift
- * per mqvpn_sched_names.h's header comment; config format is a compat
- * surface, do not unify. */
+/* No XQC_ENABLE_FEC gate on "backup_fec" here, unlike the CLI: see
+ * mqvpn_sched_names.h. */
 static int
 parse_scheduler_name(const char *s, mqvpn_scheduler_t *out)
 {
@@ -130,10 +128,10 @@ mqvpn_config_new(void)
     cfg->push_path_labels =
         0; /* server: push / client: adopt an operator pin — opt-in, both sides */
 
-    /* §16: reorder shim defaults (mode OFF until explicitly enabled). */
+    /* Reorder shim defaults (mode OFF). */
     mqvpn_reorder_config_default(&cfg->reorder);
 
-    /* H1: hybrid classifier defaults (disabled until explicitly enabled). */
+    /* Hybrid classifier defaults (disabled). */
     mqvpn_hybrid_config_default(&cfg->hybrid);
 
     return cfg;
@@ -966,12 +964,9 @@ mqvpn_config_set_routed_lan(mqvpn_config_t *cfg, int enable)
 
 /* ─── Reorder setters (§16.1) ───
  *
- * These write the corresponding field(s) of the embedded reorder config. They
- * do NOT enforce cross-side invariants (ingress < egress, cap power-of-two);
- * that is mqvpn_reorder_config_validate()'s job, run by the consumer when the
- * config is applied. AUTO and eval_force_no_demotion are intentionally not
- * exposed (AUTO is a later phase; eval_force_no_demotion is an internal test
- * knob). */
+ * Cross-field checks (ingress < egress, cap a power of two) are left to
+ * mqvpn_reorder_config_validate() when the config is applied. AUTO and
+ * eval_force_no_demotion (a test knob) are not exposed. */
 
 int
 mqvpn_config_set_reorder_enabled(mqvpn_config_t *cfg, mqvpn_reorder_mode_t mode)
@@ -1043,9 +1038,7 @@ mqvpn_config_add_reorder_rule(mqvpn_config_t *cfg, uint8_t proto, uint16_t port,
                               mqvpn_reorder_profile_t profile)
 {
     if (!cfg) return MQVPN_ERR_INVALID_ARG;
-    /* Bound BOTH ends: the lower bound rejects a negative enum-cast, the upper
-     * bound the last valid profile. A single (<= FIBER_LTE) test would admit
-     * negatives. */
+    /* Both bounds: a cast negative value must fail too. */
     if (profile < MQVPN_RPROF_QUIC_BULK || profile > MQVPN_RPROF_FIBER_LTE) {
         return MQVPN_ERR_INVALID_ARG;
     }
@@ -1072,10 +1065,10 @@ mqvpn_config_apply_reorder(mqvpn_config_t *cfg, const mqvpn_reorder_config_t *sr
     cfg->reorder.eval_force_no_demotion = eval;
 }
 
-/* ─── Hybrid setters (H1) ───
+/* ─── Hybrid setters ───
  *
- * The public setters take plain int/uint32_t so libmqvpn.h stays free of the
- * internal hybrid/classifier.h enum. The 0/1/2 ↔ enum mapping is pinned below. */
+ * The setters take int/uint32_t so libmqvpn.h needs no hybrid/classifier.h
+ * enum; the 0/1/2 mapping is pinned below. */
 
 _Static_assert(MQVPN_HYBRID_TCP_STREAM == 0 && MQVPN_HYBRID_TCP_RAW == 1 &&
                    MQVPN_HYBRID_TCP_AUTO == 2,
@@ -1182,10 +1175,8 @@ int
 mqvpn_config_set_hybrid_max_global_flows(mqvpn_config_t *cfg, uint32_t max_flows)
 {
     if (!cfg) return MQVPN_ERR_INVALID_ARG;
-    /* Same not-zero rule as tcp_max_flows/tcp_connect_timeout above: this is
-     * an admission cap, not an idle-style opt-out field, so 0 (admit
-     * nothing, server-wide) is rejected as a misconfiguration rather than
-     * accepted as "disabled". */
+    /* An admission cap, like tcp_max_flows: 0 would admit nothing, so it is
+     * rejected rather than read as "disabled". */
     if (max_flows == 0) return MQVPN_ERR_INVALID_ARG;
     cfg->hybrid.tcp_max_global_flows = max_flows;
     return MQVPN_OK;

@@ -4,161 +4,62 @@
 # run_udp_gso_bench.sh — UdpGso / UdpGro A/B/C/D benchmark: throughput,
 # CPU cost, receive-side counters, and latency
 #
-# Measures the win (or lack of one) from `udp_gso` (Linux TX UDP GSO /
-# batched-send registration — see src/bind/posix_offload.{c,h}; the batch
-# callback is registered by init_xquic_engine() in mqvpn_client.c and by
-# mqvpn_server_new() in mqvpn_server.c) and `udp_gro` (Linux RX UDP GRO /
-# recvmsg-based coalesced-datagram splitting — see mqvpn_udp_gro_enable(),
-# called from mqvpn_bind_posix_path_new() / mqvpn_bind_posix_server_new()
-# in src/bind/posix.c) on the SAME binary, so every comparison is purely a
-# runtime UdpGso/UdpGro
-# toggle and never a rebuild artifact (G20 — see mqvpn-dev-gates skill:
-# compiler/flag drift between arms has produced false conclusions before).
-# The binary path and its sha256 are recorded in the output header for
-# that reason.
+# Compares `udp_gso` (TX GSO / batched send, src/bind/posix_offload.c) and
+# `udp_gro` (RX GRO, mqvpn_udp_gro_enable()) as runtime toggles on the same
+# binary, so no arm differs by build; the binary path and sha256 are printed.
 #
-# Arms (single client/server pair, same 2-path netns topology as
-# run_udp_gso_config_test.sh, fresh netns/PSK/cert every run) — four
-# arms, the full 2x2 of the two independent knobs:
-#   A. "default"   — no --config / -C. udp_gso and udp_gro both default to
-#      true in src/config.c's mqvpn_config_defaults(). (udp_gso also has a
-#      library-side default in src/mqvpn_config.c because it crosses the
-#      public ABI; udp_gro is platform-only and has none — do not look for
-#      one there.)
-#   B. "disabled"  — [Advanced]/UdpGso=false via -C <ini>, udp_gro stays
-#      default true. INI content mirrors run_udp_gso_config_test.sh's
-#      Arm B exactly (== tests/test_config.c's test_advanced_udp_gso
-#      fixture).
-#   C. "gro_off"   — [Advanced]/UdpGro=false via -C <ini>, udp_gso stays
-#      default true. Mirrors run_udp_gso_config_test.sh's Arm C exactly
-#      (== tests/test_config.c's test_advanced_udp_gro fixture).
-#   D. "both_off"  — [Advanced]/UdpGso=false AND UdpGro=false via -C
-#      <ini> — the true pre-#167 baseline (neither offload wired at all).
-# All four arms pass -C to BOTH endpoints (empty extra_flags for arm A).
-# Per run we also grep both endpoints' logs for the "udp-gso: " AND
-# "udp-gro: " markers (pinned wording: the MQVPN_UDP_GSO_MARKER_* strings
-# in src/bind/posix_offload.h, platform_linux.c's udp-gro logging beside
-# each mqvpn_bind_posix_*_new() call, and run_udp_gso_config_test.sh's
-# header comment) so the printed table proves which code path actually ran
-# in each row for BOTH knobs,
-# not just which flags were passed.
+# Arms (2-path netns topology of run_udp_gso_config_test.sh, fresh each run):
+#   A. "default"   — no -C; both knobs default to true.
+#   B. "disabled"  — UdpGso=false (same INI as run_udp_gso_config_test.sh Arm B).
+#   C. "gro_off"   — UdpGro=false (same INI as run_udp_gso_config_test.sh Arm C).
+#   D. "both_off"  — both false: neither offload wired.
+# Each run checks both logs for the "udp-gso: " and "udp-gro: " markers, so
+# the table shows which code path actually ran, not just which flags were set.
 #
 # Per run:
-#   - iperf3 TCP, client (NS_CLIENT) -> server (NS_SERVER) upload, no -R.
-#     This is the same direction/idiom as bench_aggregate.sh /
-#     run_throughput_floor_test.sh (iperf3 -c ... -t DURATION -P STREAMS
-#     --json, parsed via python3 for end.sum_received / end.sum). Upload
-#     (not -R/download) is deliberate: it drives data from the CLIENT's TUN
-#     out through the CLIENT's outer UDP TX path (what UdpGso batches) and
-#     back in through the SERVER's outer UDP RX path (what UdpGro
-#     coalesces) — the same direction exercises both knobs' receive side.
-#   - CPU: both mqvpn processes (client + server, PIDs tracked by
-#     bench_env_setup.sh as $_BENCH_CLIENT_PID / $_BENCH_SERVER_PID) are
-#     sampled for the same window as the iperf3 transfer.
-#     No bench sibling in this repo uses pidstat (grepped; all CPU/RSS
-#     sampling in this tree is /proc-based, e.g.
-#     scripts/ci_stress/ci_stress_env.sh's RSS monitor, ci_stress_monitor_start), so this
-#     script prefers pidstat when present (verified empirically against the
-#     real /usr/bin/pidstat on a dev box — see comment above
-#     proc_cpu_ticks() below for exactly what was checked) and falls back
-#     to a plain /proc/[pid]/stat utime+stime delta otherwise. Either
-#     method reports whole-process CPU (all threads aggregated), confirmed
-#     empirically with a 2-thread pthread busy-loop test process reading
-#     ~200% from both methods — not just the main thread.
-#   - Transmit-side counters (per run, printed as a separate detail table —
-#     see the "Transmit-side detail" section below): the "udp-tx: sends=N
-#     datagrams=M gso_config=X" teardown telemetry line from BOTH endpoint
-#     logs, parsed under the same reaped-first / "NA" rules as the
-#     receive-side line below. datagrams/sends is the achieved batching
-#     factor, and the only runtime evidence that UdpGso did anything: the
-#     startup "udp-gso: " marker reports a kernel capability probe, so it
-#     reads identically whether every burst formed a 32-datagram GSO run or
-#     every datagram took a syscall of its own.
-#   - Receive-side counters (per run, printed as a separate detail table —
-#     see the "Receive-side detail" section below): the "udp-rx:
-#     receives=N datagrams=M gro_config=X" teardown telemetry line from
-#     BOTH endpoint logs (parsed only after the process has been reaped —
-#     it is written at teardown, so it does not exist while the process is
-#     alive; a missing line means the arm failed before carrying traffic,
-#     recorded as "NA" fields, not treated as a parse error);
-#     Udp: InErrors / RcvbufErrors from /proc/net/snmp in each namespace,
-#     sampled before and after the traffic window and reported as a
-#     before/after delta column (bulk UDP through netns can legitimately
-#     drop in any arm — this is diagnostic context for the maintainer's
-#     reading of the throughput number, never a pass/fail gate); and the
-#     effective SO_RCVBUF per endpoint (`ss -uln -m` in the namespace,
-#     max "rb" value seen) — the client requests 7 MiB
-#     (src/mqvpn_client.c's SOCKET_BUF_SIZE) and the server 1 MiB
-#     (src/platform/linux/platform_linux.c), both unchecked, and Linux
-#     clamps to rmem_max unless SO_RCVBUFFORCE succeeds, so the effective
-#     value can be far smaller than the source suggests.
-#   - Latency under load (arms "default" and "gro_off" ONLY — the kernel
-#     only coalesces packets that arrive in the same NAPI poll and
-#     gro_flush_timeout is 0 by default, so on an idle tunnel GRO and
-#     non-GRO are identical by construction and a low-rate arm would
-#     compare nothing; only these two arms isolate the UdpGro toggle under
-#     real load): `ping` runs concurrently with the iperf3
-#     window and its `rtt min/avg/max/mdev` summary is recorded, compacted
-#     into one slash-delimited token (min/avg/max/mdev, no spaces) for the
-#     row format — the raw ping output is preserved at
-#     ${LOG_DIR}/ping_<tag>.txt for the exact original line. Reported, not
-#     gated: whether any latency delta is acceptable is the maintainer's
-#     call, not this script's.
-#   - N runs per arm (default 3), medians reported (throughput/CPU only —
-#     the receive-side/latency numbers are diagnostic and printed per-run,
-#     not medianed). Arms ALTERNATE (default, disabled, gro_off, both_off,
-#     default, disabled, gro_off, both_off, ...) rather than running all of
-#     one arm then all of the next, to spread any monotonic drift (thermal
-#     throttling, netns/cert-gen warmup, etc.) evenly across all four arms
-#     instead of biasing whichever pair runs last.
+#   - iperf3 TCP upload (client -> server). Upload drives the client's UDP TX
+#     path (GSO) and the server's UDP RX path (GRO).
+#   - CPU of both mqvpn processes over the iperf3 window: pidstat when
+#     present, else /proc/[pid]/stat utime+stime. Both count all threads.
+#   - "udp-tx: sends=N datagrams=M" teardown line from both logs:
+#     datagrams/sends is the achieved batching factor. The startup "udp-gso: "
+#     marker only reports the kernel probe, so this is the only evidence GSO
+#     batched anything.
+#   - "udp-rx: receives=N datagrams=M" teardown line (read after the process
+#     is reaped; missing means the run carried no traffic, reported as "NA"),
+#     Udp InErrors/RcvbufErrors deltas from /proc/net/snmp, and the effective
+#     SO_RCVBUF from `ss -uln -m` (Linux clamps the unchecked request to
+#     rmem_max). Diagnostic only, never a gate.
+#   - Latency under load, arms "default" and "gro_off" only (the pair that
+#     isolates UdpGro; GRO cannot change anything on an idle link): ping runs
+#     during iperf3, its rtt summary is recorded, raw output kept in
+#     ${LOG_DIR}/ping_<tag>.txt.
+#   - N runs per arm (default 3), medians for throughput/CPU. Arms alternate
+#     run by run to spread drift (thermal, warmup) evenly.
 #
-# Output: a compact per-run table + per-arm medians + a receive-side detail
-# table, echoed to stdout AND appended to a file under ci_sweep_results/
-# (gitignored, transient — see AGENTS.md: ci_sweep_results/ is transient,
-# bench_results/ is the curated archive; this script deliberately does NOT
-# write bench_results/).
+# Output: tables on stdout, also appended under ci_sweep_results/ (transient;
+# this script does not write bench_results/).
 #
-# REQUIRES: root (netns + TUN), iperf3, python3, openssl (cert generation
-# via bench_env_setup.sh's bench_start_vpn_server), ping. pidstat (sysstat)
-# is OPTIONAL — auto-detected, falls back to /proc if absent.
+# REQUIRES: root, iperf3, python3, openssl, ping. pidstat is optional.
 #
-# This is a local maintainer tool, NOT wired into CI (no ci.yml/stress.yml
-# reference). It is not a throughput/CPU pass/fail gate — a completed
-# comparison always prints its table regardless of the numbers — but it
-# DOES exit nonzero (after printing the table) if: a sanitizer error fired
-# in any run, EITHER the "udp-gso: " or "udp-gro: " marker didn't match
-# the expected present/absent state for its arm in any run (a
-# silently-void A/B produced a plausible-looking table once already — see
-# MARKER_FAIL below), or every run failed and there is nothing to report.
+# Local maintainer tool, not in CI. Numbers never fail the run, but it exits
+# nonzero after printing if a sanitizer error fired, a "udp-gso: " /
+# "udp-gro: " marker did not match its arm (see MARKER_FAIL), or every run
+# failed.
 #
 # --- Optional shaped mode (UDP_GSO_BENCH_NETEM=1) ---
-# An unshaped netns never blocks a send: cwnd/pacing never bites, so
-# write_mmsg_ex is only ever called with vlen==1 and GSO measures as
-# neutral (or worse, due to per-call cmsg overhead with nothing to
-# amortize it over). Real links block: with RTT + a rate cap, cwnd/pacing
-# queues datagrams and ACK-clocked bursts hand write_mmsg_ex real vlen>1
-# batches, which is the only regime GSO can show a win in. Setting
-# UDP_GSO_BENCH_NETEM=1 applies tc netem (delay NETEM_DELAY, rate
-# NETEM_RATE — same profile on both paths, both directions) via
-# bench_env_setup.sh's bench_apply_netem, following the same shape/ordering
-# precedent as run_throughput_floor_test.sh's setup_topology and
-# bench_env_setup.sh's bench_apply_netem itself. A single
-# invocation is either fully shaped or fully unshaped — never mixed, so
-# the printed table stays a single-condition comparison (the unshaped
-# numbers already exist from prior runs). With the link saturated by
-# iperf3, CPU is no longer pinned near 100%; the meaningful comparison
-# becomes CPU% at equal throughput between arms, not raw throughput.
+# On a bare netns sends never block, so write_mmsg_ex only sees vlen==1 and
+# GSO cannot win. With netem delay + rate cap, cwnd/pacing queue datagrams
+# into real batches. Same profile on both paths and directions; one
+# invocation is all shaped or all unshaped. With the link saturated, compare
+# CPU% at equal throughput, not raw throughput.
 #
 # Usage:
 #   sudo bash scripts/ci_e2e/run_udp_gso_bench.sh [path/to/mqvpn] [duration_s] [runs]
-# Defaults: path/to/mqvpn = build/mqvpn (repo-relative), duration_s = 10,
-#           runs = 3 (per arm; 4*runs total launches, alternating over the
-#           four arms).
-# Env override: IPERF_STREAMS (default 4) — iperf3 -P parallel stream count.
-# Env override: UDP_GSO_BENCH_NETEM (default 0) — set to 1 to shape both
-#           paths with tc netem instead of running on the bare netns.
-# Env override: NETEM_DELAY (default 20ms), NETEM_RATE (default 300mbit) —
-#           only consulted when UDP_GSO_BENCH_NETEM=1.
+# Defaults: build/mqvpn, 10 s, 3 runs per arm.
+# Env: IPERF_STREAMS (default 4) — iperf3 -P.
+# Env: UDP_GSO_BENCH_NETEM (default 0) — 1 enables shaped mode.
+# Env: NETEM_DELAY (default 20ms), NETEM_RATE (default 300mbit) — shaped mode only.
 
 set -e
 
@@ -192,17 +93,10 @@ if [[ "$UDP_GSO_BENCH_NETEM" != "0" && "$UDP_GSO_BENCH_NETEM" != "1" ]]; then
     exit 2
 fi
 
-# Same profile on both paths, both directions (see the shaped-mode header
-# comment above) — bench_apply_netem takes one "netem args" string per path
-# and this script deliberately does not offer per-path asymmetry, unlike
-# BENCH_ENV_NETEM's profile table (benchmarks/bench_env_setup.sh) which sweep
-# scripts use for asymmetric Path A/B scenarios; that is out of scope here.
+# Same profile on both paths and directions; no per-path asymmetry here.
 NETEM_PROFILE="delay ${NETEM_DELAY} rate ${NETEM_RATE}"
 
-# bench_check_test_deps (benchmarks/bench_env_setup.sh): verifies
-# $MQVPN exists and resolves it to a realpath (mutates the global $MQVPN —
-# no separate existence check needed here), and verifies each named dep is
-# on PATH.
+# Resolves $MQVPN to a realpath and checks each dep is on PATH.
 bench_check_test_deps iperf3 python3 openssl ping
 
 HAVE_PIDSTAT=0
@@ -214,13 +108,8 @@ CLK_TCK="$(getconf CLK_TCK)"
 LOG_DIR="$(mktemp -d)"
 RAW_RESULTS="$(mktemp)"
 SANITIZER_FAIL=0
-# Set to 1 by check_offload_marker() (called from run_one()) when EITHER
-# the "udp-gso: " or "udp-gro: " marker doesn't match the arm's expected
-# present/absent state. A mismatch means the A/B/C/D comparison ran with
-# the wrong code path for that knob in at least one run — the printed
-# table would otherwise look like a normal, trustworthy comparison while
-# silently comparing apples to apples (or worse). Checked once at exit,
-# same shape as SANITIZER_FAIL below.
+# Set by check_offload_marker() when a "udp-gso: " / "udp-gro: " marker does
+# not match its arm: that run measured the wrong code path. Checked at exit.
 MARKER_FAIL=0
 
 OUT_DIR="${SCRIPT_DIR}/../../ci_sweep_results"
@@ -228,27 +117,20 @@ mkdir -p "$OUT_DIR"
 RESULT_FILE="${OUT_DIR}/udp_gso_bench_$(date +%Y%m%d_%H%M%S).txt"
 : > "$RESULT_FILE"
 
-# Dual stdout+file echo, with no pipe involved (G19 — a writer|grep -q /
-# writer|head pipeline can SIGPIPE-fail the writer under pipefail even on a
-# successful match; this sidesteps the whole class by never piping).
+# Echo to stdout and the file without a pipe (a pipe can SIGPIPE the writer
+# under pipefail).
 log_line() {
     printf '%s\n' "$1"
     printf '%s\n' "$1" >> "$RESULT_FILE"
 }
 
-# Named-function trap (same shape as run_udp_gso_config_test.sh): preserve
-# logs on failure, reap netns/procs via bench_cleanup, fail the whole run
-# if a sanitizer error fired in any arm even though that arm's own
-# functional steps (tunnel-up, iperf3) completed.
+# Preserve logs on failure, reap netns/procs, and fail the run on any
+# sanitizer error even if every arm's own checks passed.
 cleanup() {
     local _rc=$?
     bench_cleanup
-    # Preserve logs on ANY failure mode, not just a nonzero $_rc: a run that
-    # returns 0 (every arm's own functional check passed) can still have
-    # MARKER_FAIL or SANITIZER_FAIL set from a check that only fires after
-    # the arm itself reported success — deleting the logs before those
-    # checks are even consulted would defeat the "Logs preserved at: ..."
-    # message below for exactly the failure modes it exists to cover.
+    # MARKER_FAIL / SANITIZER_FAIL can be set while $_rc is 0, so keep the
+    # logs for those too.
     if (( _rc != 0 || MARKER_FAIL != 0 || SANITIZER_FAIL != 0 )); then
         echo "Logs preserved at: $LOG_DIR" >&2
     else
@@ -267,18 +149,12 @@ cleanup() {
 trap cleanup EXIT
 echo "Logs: $LOG_DIR"
 
-# --- G20 header facts: binary identity (path is $MQVPN itself, resolved to
-#     a realpath by bench_check_test_deps above; never touched again after
-#     this point — every one of the 4*RUNS launches below execs this exact
-#     same file) ---
+# --- Header facts: binary identity. Every launch below execs this file. ---
 BIN_SHA256="$(sha256sum "$MQVPN" | awk '{print $1}')"
 KERNEL="$(uname -r)"
 RUN_DATE="$(date -Iseconds)"
 
-# --- Per-arm INIs. All three -C variants mirror
-#     run_udp_gso_config_test.sh's Arm B/C fixtures exactly (== the
-#     tests/test_config.c test_advanced_udp_gso / test_advanced_udp_gro
-#     fixtures). Created once, reused for every run of their arm. ---
+# --- Per-arm INIs, same as run_udp_gso_config_test.sh's Arm B/C fixtures. ---
 DISABLED_INI="${LOG_DIR}/udp_gso_false.ini"
 cat >"$DISABLED_INI" <<EOF
 [Advanced]
@@ -299,11 +175,8 @@ UdpGso = false
 UdpGro = false
 EOF
 
-# --- Arm alternation sequence (drift reduction): default, disabled,
-#     gro_off, both_off, default, disabled, gro_off, both_off, ... for
-#     RUNS iterations of each — extended from the original two-arm
-#     alternation to all four arms, so drift is spread evenly across all
-#     of them rather than biasing whichever pair runs last. ---
+# --- Arm sequence: default, disabled, gro_off, both_off, repeated RUNS
+#     times, to spread drift evenly. ---
 ARM_SEQUENCE=()
 for (( i = 0; i < RUNS; i++ )); do
     ARM_SEQUENCE+=("default" "disabled" "gro_off" "both_off")
@@ -327,14 +200,8 @@ log_line " Arm order (alternating): ${ARM_SEQUENCE[*]}"
 log_line "================================================================"
 
 # --- Client launcher with extra-flags support ---
-#
-# bench_start_vpn_client (benchmarks/bench_env_setup.sh) only takes
-# a --path list, not arbitrary extra flags, so -C can't go through it. Same
-# shape as run_udp_gso_config_test.sh's start_client (scripts/ci_e2e/
-# run_udp_gso_config_test.sh's start_client): SAME flag set as
-# bench_start_vpn_client's body (including --scheduler "$BENCH_SCHEDULER",
-# previously missing here — a real flag-set gap, not just parity in name),
-# plus an extra_flags passthrough.
+# bench_start_vpn_client takes no extra flags, so -C cannot go through it.
+# Same flags as bench_start_vpn_client plus an extra_flags passthrough.
 start_client() {
     local extra_flags="$1"
     local client_log="$2"
@@ -367,13 +234,9 @@ start_client() {
     return 0
 }
 
-# End-of-run teardown: sanitizer-check both endpoints (same idiom as
-# run_udp_gso_config_test.sh's finish_arm) and clear the PID vars so the
-# next run's bench_cleanup doesn't try to re-kill an already-reaped
-# process. A sanitizer failure is recorded in the global SANITIZER_FAIL
-# (checked once at final script exit) rather than flipping this run's own
-# pass/fail — this is a bench tool, a slow/degraded run still has data
-# worth reporting.
+# Sanitizer-check both endpoints and clear the PID vars so the next
+# bench_cleanup does not re-kill a reaped process. A sanitizer failure sets
+# SANITIZER_FAIL (checked at exit) instead of dropping the run's data.
 finish_run() {
     local desc="$1" server_log="$2" client_log="$3"
     stop_and_check_sanitizer "$_BENCH_CLIENT_PID" "${desc} client" "$client_log" \
@@ -386,26 +249,10 @@ finish_run() {
 
 # --- CPU measurement helpers ---
 #
-# Verified empirically on the dev box preparing this script (real
-# /usr/bin/pidstat from sysstat, not from memory — sysstat's column set
-# has changed across versions historically, so this was checked live):
-#   - `LC_ALL=C S_TIME_FORMAT=ISO pidstat -p PID 1 N`'s "Average:" line has
-#     the shape `Average:  UID  PID  %usr  %system  %guest  %wait  %CPU
-#     CPU(-)  Command` — %CPU is field 8 (awk $8). Confirmed against a
-#     busy-loop test process (100.00 for a fully CPU-bound single thread).
-#   - S_TIME_FORMAT=ISO avoids a real footgun: pidstat's default per-sample
-#     timestamp is locale-dependent 12h "HH:MM:SS AM/PM" (adds an extra
-#     field vs. 24h), which would shift every awk column index on the
-#     *timestamped* lines. This script only ever parses the "Average:"
-#     line, which has no timestamp field and is therefore immune to that
-#     shift either way — S_TIME_FORMAT=ISO is set anyway so the raw
-#     per-sample files left in $LOG_DIR are readable un-ambiguously if a
-#     maintainer tails them by hand.
-#   - Both pidstat and /proc/[pid]/stat aggregate ALL threads of a PID into
-#     one figure, not just the main thread — confirmed with a 2-thread
-#     pthread busy-loop process reading ~200.00% from both methods. (A
-#     naive assumption that /proc/PID/stat is "just the main thread" would
-#     have been wrong and would have undercounted a multi-threaded mqvpn.)
+# pidstat's "Average:" line is `Average: UID PID %usr %system %guest %wait
+# %CPU CPU Command`, so %CPU is awk $8. It has no timestamp field; the
+# S_TIME_FORMAT=ISO is only for reading the raw per-sample files by hand.
+# Both pidstat and /proc/[pid]/stat count all threads of the PID.
 CLIENT_PIDSTAT_PID=""
 CLIENT_PIDSTAT_OUT=""
 CLIENT_T0=""
@@ -416,13 +263,9 @@ SERVER_T0=""
 SERVER_TS0=""
 
 # Cumulative CPU ticks (utime+stime) for a PID, from /proc/[pid]/stat.
-# proc(5): comm (field 2) is parenthesized and may itself contain ')', so
-# this skips past the LAST ') ' rather than splitting on whitespace
-# naively; the remainder's 0-indexed fields are state=0 ppid=1 ... utime=11
-# stime=12 (verified against the documented /proc/[pid]/stat field order
-# and against a live busy-loop process above).
-# Echoes 0 and returns 1 if the pid is gone (process died mid-measurement)
-# — callers must check the return status, not just trust a numeric 0.
+# comm (field 2) may contain ')', so split after the last ') '; then utime
+# and stime are 0-indexed fields 11 and 12.
+# Echoes 0 and returns 1 if the pid is gone; callers must check the status.
 proc_cpu_ticks() {
     local pid="$1" line rest
     line="$(cat "/proc/${pid}/stat" 2>/dev/null)"
@@ -462,10 +305,8 @@ cpu_start_server() {
     fi
 }
 
-# Echoes a %CPU float. On any measurement failure this echoes "0.0" (so the
-# printed table still has a well-formed number) but ALSO prints the actual
-# observed failure to stderr first (G19: failure paths print actual
-# values, not just a silently-plausible number).
+# Echoes a %CPU float. On failure echoes "0.0" so the table stays well-formed,
+# after printing the real failure to stderr.
 cpu_finish_client() {
     local pid="$1"
     if [ "$HAVE_PIDSTAT" -eq 1 ]; then
@@ -533,14 +374,9 @@ print(f'{max(pct, 0.0):.1f}')
 # --- Offload marker helpers (udp-gso: / udp-gro:) ---
 #
 # offload_marker_state <marker> <server_log> <client_log>
-# Echoes "present" (marker found on both ends), "absent" (found on
-# neither), or "MIXED(s=X,c=Y)" (found on only one end — should not
-# happen but is reported, not silently coerced). Grep the log FILES
-# directly (no writer | grep -q pipeline — G19: a pipefail'd
-# writer|grep -q can SIGPIPE-fail the writer even on a successful match).
-# Pure computation, no globals touched — safe to call via command
-# substitution (unlike check_offload_marker below, which must NOT be
-# called that way).
+# Echoes "present" (both ends), "absent" (neither), or "MIXED(s=X,c=Y)".
+# Greps the files directly: a pipefail'd `writer | grep -q` can fail on a
+# match via SIGPIPE. No globals touched, so command substitution is fine.
 offload_marker_state() {
     local marker="$1" server_log="$2" client_log="$3"
     local server_hits client_hits
@@ -559,17 +395,9 @@ offload_marker_state() {
 }
 
 # check_offload_marker <label> <state> <expect_present:0|1> <server_log> <client_log>
-# Compares an already-computed marker state (from offload_marker_state)
-# against its arm's expectation and sets the script-global MARKER_FAIL on
-# mismatch. MUST be called directly, NOT via command substitution — a
-# `x=$(check_offload_marker ...)` would run this in a subshell and the
-# MARKER_FAIL=1 assignment would be lost when the subshell exits.
-# A mismatch means this run's throughput/CPU/latency numbers were
-# measured against the WRONG code path for that knob (e.g. the "disabled"
-# arm actually ran with GSO registered) — a silently-void A/B produced a
-# plausible-looking table once already. This is a hard failure, not a
-# WARN: the run's row stays in the table (the state fields still report
-# what was actually observed) but the script fails loudly at exit.
+# Sets MARKER_FAIL when <state> does not match the arm. Call it directly,
+# not via $(...): a subshell would lose the assignment. The row stays in the
+# table with the observed state, and the script fails at exit.
 check_offload_marker() {
     local label="$1" state="$2" expect_present="$3" server_log="$4" client_log="$5"
     local expect_state="absent"
@@ -587,15 +415,11 @@ check_offload_marker() {
     return 0
 }
 
-# --- Receive-side diagnostic helpers (Step 5: not a pass/fail gate) ---
+# --- Receive-side diagnostic helpers (not a pass/fail gate) ---
 #
 # snmp_udp_counters <netns>
-# Echoes "InErrors RcvbufErrors" (two space-separated integers) from
-# /proc/net/snmp's Udp: section inside the given netns. Locates the two
-# columns BY NAME from the Udp: header line (not a fixed index), so a
-# kernel that reorders or adds Udp: columns doesn't silently misalign
-# this. Echoes "0 0" if the netns/file/columns are unavailable —
-# diagnostic-only data, never a pass/fail gate (see file header).
+# Echoes "InErrors RcvbufErrors" from /proc/net/snmp's Udp: section, finding
+# the columns by header name. Echoes "0 0" when unavailable.
 snmp_udp_counters() {
     local ns="$1" out
     out="$(ip netns exec "$ns" awk '
@@ -610,13 +434,8 @@ snmp_udp_counters() {
 }
 
 # effective_rcvbuf <netns>
-# Echoes the effective SO_RCVBUF (bytes, kernel-doubled "rb" value from
-# `ss -uln -m`) of mqvpn's UDP socket(s) in the given netns — the max
-# across all UDP sockets found, since a client with N paths opens N
-# sockets that all request the same size. Diagnostic only: SO_RCVBUF is
-# unchecked and Linux clamps to rmem_max unless SO_RCVBUFFORCE succeeds,
-# so this can be far smaller than the source constant suggests (see file
-# header). Echoes "NA" if no UDP socket / no skmem info is found.
+# Echoes the largest effective SO_RCVBUF ("rb" from `ss -uln -m`) over the
+# UDP sockets in the netns (a client opens one per path), or "NA".
 effective_rcvbuf() {
     local ns="$1" max
     max="$(ip netns exec "$ns" ss -uln -m 2>/dev/null | awk '
@@ -646,16 +465,8 @@ run_one() {
     bench_cleanup
     bench_setup_netns
 
-    # Shaped mode: apply tc netem to BOTH path veths, both directions (same
-    # precedent as bench_apply_netem itself — benchmarks/bench_env_setup.sh
-    # — and run_throughput_floor_test.sh's setup_topology), after
-    # bench_setup_netns and before the server starts, so the shaping is in
-    # place before any packet (including the handshake) crosses the netns.
-    # bench_cleanup (called at the top of every run_one, and by the EXIT
-    # trap) already runs `tc qdisc del ... root` for every path slot — see
-    # bench_env_setup.sh — so no separate per-arm teardown is needed
-    # here; the qdisc this call adds is torn down by the very next
-    # bench_cleanup, same as bench_setup_netns's veths are.
+    # Shaped mode: netem on both path veths, before the server starts so the
+    # handshake is shaped too. bench_cleanup removes the qdisc.
     if [ "$UDP_GSO_BENCH_NETEM" -eq 1 ]; then
         if ! bench_apply_netem "$NETEM_PROFILE" "$NETEM_PROFILE"; then
             echo "  FAIL: tc netem apply failed" >&2
@@ -679,25 +490,17 @@ run_one() {
         return 1
     fi
 
-    # udp-gso: / udp-gro: marker checks. Wording pinned by the
-    # MQVPN_UDP_GSO_MARKER_* strings in src/bind/posix_offload.h (udp-gso)
-    # and platform_linux.c's udp-gro logging beside each
-    # mqvpn_bind_posix_*_new() call (udp-gro), and by
-    # run_udp_gso_config_test.sh; keep all in sync if either ever
-    # changes. check_offload_marker is called directly (not via `x=$(...)`)
-    # so its MARKER_FAIL=1 assignment isn't lost in a subshell.
+    # Marker wording comes from MQVPN_UDP_GSO_MARKER_* (posix_offload.h) and
+    # platform_linux.c's udp-gro log; keep run_udp_gso_config_test.sh in sync.
+    # check_offload_marker is called directly so MARKER_FAIL survives.
     local gso_state gro_state
     gso_state="$(offload_marker_state "udp-gso: " "$server_log" "$client_log")"
     gro_state="$(offload_marker_state "udp-gro: " "$server_log" "$client_log")"
     check_offload_marker "udp-gso" "$gso_state" "$expect_gso" "$server_log" "$client_log"
     check_offload_marker "udp-gro" "$gro_state" "$expect_gro" "$server_log" "$client_log"
 
-    # Receive-side diagnostics captured while both endpoints' sockets are
-    # still live (before finish_run below tears them down): effective
-    # SO_RCVBUF, per-interface gro_flush_timeout, and a "before" SNMP
-    # sample bracketing the traffic window that follows. None of this
-    # gates the run (see file header) — it is reported alongside the
-    # throughput/CPU numbers for the maintainer's own reading.
+    # Sample while both sockets are live; the SNMP "before" sample brackets
+    # the traffic window below. Diagnostic only.
     local c_rcvbuf s_rcvbuf gro_flush_c gro_flush_s
     c_rcvbuf="$(effective_rcvbuf "$NS_CLIENT")"
     s_rcvbuf="$(effective_rcvbuf "$NS_SERVER")"
@@ -710,10 +513,7 @@ run_one() {
     read -r c_inerr0 c_rberr0 <<< "$(snmp_udp_counters "$NS_CLIENT")"
     read -r s_inerr0 s_rberr0 <<< "$(snmp_udp_counters "$NS_SERVER")"
 
-    # iperf3 TCP upload (client -> server, no -R): same idiom as
-    # bench_aggregate.sh's "Single-path measurement" / run_throughput_floor_test.sh's
-    # run_iperf3_mbps, minus -R (see header comment for why upload, not
-    # download, is the deliberate direction here).
+    # iperf3 TCP upload (client -> server, no -R; see header for why).
     ip netns exec "$NS_SERVER" iperf3 -s -B "$TUNNEL_SERVER_IP" -1 &>/dev/null &
     local iperf_srv_pid=$!
     sleep 1
@@ -721,13 +521,8 @@ run_one() {
     cpu_start_client "$_BENCH_CLIENT_PID" "$tag"
     cpu_start_server "$_BENCH_SERVER_PID" "$tag"
 
-    # Latency under load — arms "default" and "gro_off" ONLY: these are
-    # the two arms that isolate the UdpGro toggle (the other two arms
-    # differ only in UdpGso, which does not affect delivery ordering/
-    # timing on the receive side). See file header for why an idle-link
-    # low-rate arm would measure nothing. ping_out's filename is unique
-    # PER RUN (via $tag = "${arm_label}_r${run_idx}"), not per arm — RUNS
-    # repeats of the same arm must not overwrite each other's output.
+    # Latency only for the "default" / "gro_off" pair (see header). The file
+    # name is per run so repeats of an arm do not overwrite each other.
     local ping_out="" PING_PID=""
     if [ "$arm_label" = "default" ] || [ "$arm_label" = "gro_off" ]; then
         ping_out="${LOG_DIR}/ping_${tag}.txt"
@@ -742,19 +537,13 @@ run_one() {
         -c "$TUNNEL_SERVER_IP" -t "$DURATION" -P "$IPERF_STREAMS" --json \
         >"$iperf_json" 2>/dev/null || true
 
-    # Kill before wait: `iperf3 -s -1` exits only after it has served a
-    # client, so if the tunnel died between bench_wait_tunnel and the client
-    # above, the client fails (swallowed by `|| true`) and the one-shot
-    # server would keep listening forever — wait would then hang with no
-    # global timeout to rescue it. In the success path the server has
-    # already exited and the kill is a no-op.
+    # `iperf3 -s -1` exits only after serving a client; if the client failed,
+    # wait would hang forever, so kill first (a no-op on success).
     kill "$iperf_srv_pid" 2>/dev/null || true
     wait "$iperf_srv_pid" 2>/dev/null || true
 
-    # Reap the background ping BEFORE the result row is written: ping
-    # emits its rtt summary only at exit, so parsing earlier is a race
-    # that silently yields no line — and an unreaped ping outlives netns
-    # teardown. Its own exit status is not the run's verdict.
+    # ping prints its rtt summary only at exit, so reap it before parsing;
+    # it must also not outlive netns teardown.
     if [ -n "$PING_PID" ]; then
         wait "$PING_PID" 2>/dev/null || true
     fi
@@ -781,10 +570,8 @@ except Exception:
 ")"
     rm -f "$iperf_json"
 
-    # "After" SNMP sample + deltas. These counters are netns/kernel-level
-    # cumulative totals unaffected by killing the mqvpn process below, so
-    # sampling here (bracketing the actual traffic window) rather than
-    # after finish_run gives the same, more precisely-scoped numbers.
+    # SNMP counters are netns-wide and survive the mqvpn exit, so sampling
+    # here scopes them to the traffic window.
     local c_inerr1 c_rberr1 s_inerr1 s_rberr1
     read -r c_inerr1 c_rberr1 <<< "$(snmp_udp_counters "$NS_CLIENT")"
     read -r s_inerr1 s_rberr1 <<< "$(snmp_udp_counters "$NS_SERVER")"
@@ -793,11 +580,8 @@ except Exception:
     local s_inerr_d=$(( s_inerr1 - s_inerr0 ))
     local s_rberr_d=$(( s_rberr1 - s_rberr0 ))
 
-    # ping's own "rtt min/avg/max/mdev = a/b/c/d ms" summary line is only
-    # written at exit (already reaped above). Field 4 of that line is
-    # "a/b/c/d" with no embedded whitespace, so it fits the RAW_RESULTS
-    # row as one token; the full original line (and every individual
-    # sample) stays in $ping_out for anyone who wants it verbatim.
+    # Field 4 of "rtt min/avg/max/mdev = a/b/c/d ms" is one token; the full
+    # output stays in $ping_out.
     local rtt="NA"
     if [ -n "$ping_out" ] && [ -f "$ping_out" ]; then
         rtt="$(awk '/^rtt/ {print $4}' "$ping_out" 2>/dev/null)"
@@ -811,19 +595,11 @@ except Exception:
          "  snmp_delta(InErrors/RcvbufErrors): client=${c_inerr_d}/${c_rberr_d}" \
          "server=${s_inerr_d}/${s_rberr_d}"
 
-    # Reap both endpoints BEFORE reading the udp-rx teardown telemetry
-    # line: it is emitted from the `cleanup:` label in main(), i.e. only
-    # after the process has fully exited — reading the log files any
-    # earlier would race a line that does not exist yet.
+    # The udp-rx line is written at process exit, so reap first.
     finish_run "$tag" "$server_log" "$client_log"
 
-    # udp-rx: receives=N datagrams=M gro_config=X — emitted unconditionally
-    # at teardown by BOTH endpoints (see platform_linux.c's two `cleanup:`
-    # labels), including when UdpGro is off (gro_config=0). A missing line
-    # means this arm failed before carrying traffic, not a parse error —
-    # the two early startup-failure `return 1` paths above already cover
-    # that case for the run's own pass/fail, so here it just becomes "NA"
-    # data in an otherwise-successful-looking row.
+    # udp-rx: emitted at teardown by both endpoints, also with UdpGro off
+    # (gro_config=0). Missing means the run carried no traffic: "NA".
     local c_rx c_receives c_datagrams c_gro_cfg
     local s_rx s_receives s_datagrams s_gro_cfg
     c_rx="$(grep "udp-rx: " "$client_log" 2>/dev/null | tail -1 || true)"
@@ -851,14 +627,8 @@ except Exception:
     echo "  udp-rx: client receives=${c_receives} datagrams=${c_datagrams} gro_config=${c_gro_cfg}" \
          " server receives=${s_receives} datagrams=${s_datagrams} gro_config=${s_gro_cfg}"
 
-    # udp-tx: sends=N datagrams=M gso_config=X — the transmit-side
-    # counterpart, emitted unconditionally at teardown by BOTH endpoints
-    # (mqvpn_client_destroy / mqvpn_server_destroy), including when UdpGso is
-    # off (gso_config=0). datagrams/sends is the achieved batching factor:
-    # 1.0 means every datagram cost its own syscall, a state the startup
-    # "udp-gso: " marker cannot distinguish from a fully batched run because
-    # it only reports the kernel capability probe. Same NA convention as the
-    # udp-rx block above.
+    # udp-tx: emitted at teardown by both endpoints, also with UdpGso off
+    # (gso_config=0). datagrams/sends 1.0 means no batching. Same NA rule.
     local c_tx c_sends c_tx_dgrams c_gso_cfg
     local s_tx s_sends s_tx_dgrams s_gso_cfg
     c_tx="$(grep "udp-tx: " "$client_log" 2>/dev/null | tail -1 || true)"
@@ -886,10 +656,8 @@ except Exception:
     echo "  udp-tx: client sends=${c_sends} datagrams=${c_tx_dgrams} gso_config=${c_gso_cfg}" \
          " server sends=${s_sends} datagrams=${s_tx_dgrams} gso_config=${s_gso_cfg}"
 
-    # RAW_RESULTS row — every field is guaranteed whitespace-free (see
-    # comments above) so the fixed-column-count parse in the Python table
-    # generator below stays valid. Field order MUST match FIELD_NAMES in
-    # the PYEOF block later in this script.
+    # Every field is whitespace-free. Field order MUST match FIELD_NAMES in
+    # the PYEOF block below.
     printf '%s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s\n' \
         "$arm_label" "$run_idx" "$mbps" "$client_cpu" "$server_cpu" \
         "$gso_state" "$gro_state" \
@@ -905,11 +673,7 @@ except Exception:
 }
 
 # --- Main loop: alternate arms, RUNS launches per arm ---
-#
-# Four arms, not two: a two-way if/else here would silently only ever
-# launch the two arms it happens to know about even if ARM_SEQUENCE above
-# already lists four names — see the trailing *) branch, which turns an
-# unrecognized arm into a hard error instead of a silent fall-through.
+# An unknown arm name is a hard error (the *) branch).
 declare -A ARM_RUN_COUNT=( [default]=0 [disabled]=0 [gro_off]=0 [both_off]=0 )
 for arm in "${ARM_SEQUENCE[@]}"; do
     ARM_RUN_COUNT[$arm]=$(( ARM_RUN_COUNT[$arm] + 1 ))
@@ -944,13 +708,9 @@ for arm in "${ARM_SEQUENCE[@]}"; do
 
     if ! run_one "$arm" "$expect_gso" "$expect_gro" "$extra_flags" "$run_idx"; then
         echo "  WARN: run ${arm} #${run_idx} did not complete cleanly (see $LOG_DIR)" >&2
-        # run_one returns early on setup failure, i.e. WITHOUT reaching its
-        # finish_run — and finish_run is what sanitizer-checks both endpoints.
-        # Without this, a run that died *because* of a sanitizer error would
-        # be reported as a mere WARN and the script could still exit 0, which
-        # contradicts the header's promise to fail on any sanitizer error.
-        # stop_and_check_sanitizer returns 0 for an empty PID, so calling this
-        # when an endpoint never started is a no-op.
+        # run_one returns before finish_run on setup failure; run it here so
+        # a sanitizer error that killed the run still fails the script. An
+        # empty PID is a no-op.
         finish_run "${arm} #${run_idx} (failed run)" \
             "${LOG_DIR}/${arm}_r${run_idx}_server.log" \
             "${LOG_DIR}/${arm}_r${run_idx}_client.log"

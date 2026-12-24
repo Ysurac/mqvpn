@@ -4,19 +4,14 @@
 #
 # sweep_single_path.sh — single-path baseline for the reorder report.
 #
-# Companion to sweep_reorder.sh. For each environment in the ENV_NETEM table
-# (sourced verbatim so the two sweeps stay in lockstep), runs the inner
-# picoquicdemo bulk GET over a SINGLE veth path using that environment's
-# Path A netem, then again using its Path B netem. The result answers a
-# question the OFF-vs-ON table cannot: "is multipath + reorder actually
-# faster than just picking the better single path?" If best-single >>
-# best-ON, the right recommendation is "don't multipath", not "tune the
-# reorder buffer".
+# Companion to sweep_reorder.sh. For each environment, runs the same inner
+# picoquicdemo bulk GET over one veth path, once with the env's Path A netem
+# and once with its Path B netem. Answers whether multipath + reorder beats
+# simply using the better single path.
 #
 # Differences from sweep_reorder.sh:
 #   * N_PATHS=1 (only veth-a0/veth-a1 exist).
-#   * No reorder-param sweep — [Reorder] Enabled=false (a single path has no
-#     cross-path reordering for the buffer to fix).
+#   * [Reorder] Enabled=false: one path has no cross-path reordering.
 #   * Per env, two cells: the CSV `leg` column carries A for Path A's netem
 #     and B for Path B's netem, both applied to the same lone veth pair.
 #
@@ -36,10 +31,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 source "${SCRIPT_DIR}/bench_env_setup.sh"
 
 # ─── Sweep table ─────────────────────────────────────────────────────────────
-# Bound by nameref to BENCH_ENV_NETEM (defined in bench_env_setup.sh) so the
-# perf sweep and the single-path baseline cannot drift on netem. Drift would
-# silently invalidate the 3-way comparison in sweep_reorder_analyze.py (the
-# joins are by env_name only).
+# BENCH_ENV_NETEM from bench_env_setup.sh (see the note there).
 declare -n ENV_NETEM=BENCH_ENV_NETEM
 
 REPEATS="${REPEATS:-3}"

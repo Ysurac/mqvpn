@@ -239,7 +239,7 @@ fun SettingsScreen(
                         "For networks that drop large packets. The server must have PMTUD on too.",
                         s.pmtud, editable, last = false,
                     ) { v -> settingsVm.update { it.copy(pmtud = v) } }
-                    ToggleRow("Bluetooth connections", "Allow a paired phone's internet as an extra path", s.bluetoothPathEnabled, editable, last = true) { v ->
+                    ToggleRow("Bluetooth connections", "Allow a paired phone's internet as an extra path", s.bluetoothPathEnabled, editable, last = false) { v ->
                         // Same rule as Paths: never leave zero enabled connections.
                         if (v || s.copy(bluetoothPathEnabled = false).pathPolicyValid()) {
                             btBlocked = false
@@ -247,6 +247,20 @@ fun SettingsScreen(
                         } else btBlocked = true
                     }
                     if (btBlocked) Text(LAST_PATH_CAPTION, color = c.red, fontSize = 11.sp, modifier = Modifier.padding(bottom = 8.dp))
+                    Column(Modifier.padding(vertical = 8.dp)) {
+                        OutlinedTextField(
+                            value = s.dnsServers,
+                            onValueChange = { t -> settingsVm.update { it.copy(dnsServers = t) } },
+                            label = { Text("DNS servers") },
+                            placeholder = { Text("8.8.8.8, 1.1.1.1") },
+                            supportingText = { Text(errors["dnsServers"] ?: "IPv4 or IPv6 addresses, comma-separated. Leave empty for the default.") },
+                            isError = errors.containsKey("dnsServers"),
+                            singleLine = true,
+                            enabled = editable,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
             }
         }

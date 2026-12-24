@@ -2,51 +2,22 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 /*
- * test_server_preaccept_dos.c — Regression for an unauthenticated,
- * pre-handshake remote DoS in the server accept path (type confusion).
+ * test_server_preaccept_dos.c — sends the server makes before a connection
+ * reaches cb_h3_conn_create must not crash it.
  *
- * Root cause (before the fix)
- * ---------------------------
- * A server QUIC connection starts life with conn->user_data == the engine
- * handle (mqvpn_server_t *), passed to xqc_engine_packet_process(). xquic sets the
- * SERVER_ACCEPT flag while parsing the *header* of the first Initial packet
- * (xqc_packet.c: xqc_conn_server_accept), i.e. BEFORE the ClientHello CRYPTO
- * is decrypted and TLS runs. From that point on, every server->client send
- * goes through transport_cbs.write_socket (== cb_write_socket), which casts
- * conn->user_data to svr_conn_t* and dereferences ->server.
+ * xquic marks a connection accepted while parsing the first Initial's header,
+ * before TLS runs, and from then on routes its sends through cb_write_socket.
+ * A connection whose ALPN never matches never reaches cb_h3_conn_create, yet
+ * TLS failure still flushes a CONNECTION_CLOSE. The server therefore binds a
+ * real svr_conn_t in cb_accept; were conn->user_data still the server handle,
+ * cb_write_socket would misread it as an svr_conn_t, a remote unauthenticated
+ * crash any QUIC scanner could trigger.
  *
- * conn->user_data is only rebound to a real per-connection svr_conn_t* inside
- * cb_h3_conn_create — and that fires ONLY when a registered H3 ALPN is
- * selected. If ALPN selection never succeeds (client offers an ALPN the
- * server does not support, or no SNI makes the cert callback fail first), the
- * rebind never happens, yet TLS failure makes the server flush a
- * CONNECTION_CLOSE through cb_write_socket. cb_write_socket then treats the
- * mqvpn_server_t* as an svr_conn_t*: ->server reads the first 8 bytes of the
- * embedded mqvpn_config_t (config.server_host[0..7]) as a pointer, and
- * svr_do_send() dereferences it (->udp_fd). On a server config server_host is
- * empty (mqvpn_config_set_listen fills listen_addr, not server_host), so those
- * 8 bytes are zero and this manifests as a NULL-pointer deref; a config with a
- * non-empty server_host would deref a wild pointer instead. Either way it is a
- * remote, unauthenticated crash — a bare `:443` QUIC scanner probe triggers it.
+ * A raw xquic client offers a bogus ALPN ("mqvpn-dos-probe") over loopback;
+ * the test sees the server's close datagram arrive and the server survive.
+ * Step 5 covers conn_closing for a connection the server never accepted.
  *
- * Reproduction
- * ------------
- * Drive a raw xquic client that offers a bogus ALPN ("mqvpn-dos-probe") at an
- * mqvpn server over loopback UDP. The server accepts the Initial but never
- * reaches cb_h3_conn_create (no H3 ALPN match), then emits a
- * no_application_protocol CONNECTION_CLOSE through the type-confused callback.
- *
- *   - Pre-fix:  the server process SIGSEGVs (ASan: SEGV on unknown address)
- *               inside svr_do_send() before this test can assert anything.
- *   - Post-fix: the server binds a real svr_conn_t at accept time, so
- *               cb_write_socket sends the CONNECTION_CLOSE cleanly and the
- *               process survives. We observe that close datagram arriving at
- *               the client socket and assert the server stayed up.
- *
- * A second probe (step 5) covers xquic's conn_closing callback, which can fire
- * for a connection the server never accepted.
- *
- * No root, no TUN, no elevated privileges: two loopback UDP sockets only.
+ * No root or TUN device: two loopback UDP sockets only.
  */
 
 #include <stdio.h>
@@ -291,10 +262,8 @@ main(void)
         return 1;
     }
 
-    /* The client must register the ALPN it offers so xquic can attach an
-     * application-layer context to the connection. Zeroed callbacks are fine
-     * — the handshake never completes. This is client-side only; the SERVER
-     * still knows only "h3", so ALPN selection there fails. */
+    /* xquic needs the offered ALPN registered on the client; zeroed callbacks
+     * do, since the handshake never completes. The server knows only "h3". */
     static const char *kProbeAlpn = "mqvpn-dos-probe";
     xqc_app_proto_callbacks_t ap_cbs;
     memset(&ap_cbs, 0, sizeof(ap_cbs));
@@ -323,9 +292,7 @@ main(void)
     }
 
     /* 4. Pump. The server accepts the Initial, fails ALPN selection, and
-     * flushes a CONNECTION_CLOSE through cb_write_socket. Pre-fix that is a
-     * type-confused deref → SIGSEGV here. Post-fix the close is sent cleanly
-     * and arrives on cli_fd. */
+     * sends a CONNECTION_CLOSE through cb_write_socket to cli_fd. */
     int svr_close_datagrams = 0;
     int svr_recv_pkts = 0;
     uint8_t buf[65536];
@@ -334,10 +301,8 @@ main(void)
         /* attacker flushes queued packets (Initial + retransmits) */
         xqc_engine_main_logic(atk);
 
-        /* client -> server: feed the probe into the server engine. The bind
-         * returns the number of receives it performed; with GRO left off
-         * (svr_bopts.udp_gro == 0) that is one per datagram, which is what
-         * the [loop done] diagnostic below has always counted. */
+        /* client -> server. With GRO off (svr_bopts.udp_gro == 0) the bind
+         * returns one receive per datagram. */
         int nrecv = mqvpn_bind_posix_server_drain(svr_tctx, svr, 64);
         if (nrecv > 0) svr_recv_pkts += nrecv;
 
@@ -395,9 +360,8 @@ main(void)
         rc = 1;
     }
 
-    /* 6. Assert: reaching here at all means the server did NOT crash on the
-     * hostile pre-accept send. The observed close datagram proves the
-     * (formerly type-confused) write path ran with a valid connection. */
+    /* 6. Reaching here means the server survived; the close datagram shows
+     * the pre-accept send path ran with a valid connection. */
     if (svr_close_datagrams > 0) {
         printf("  server survived hostile no-ALPN probe (close datagrams=%d)   PASS\n",
                svr_close_datagrams);

@@ -60,7 +60,7 @@ class PlatformTrustDeviceTest {
         val client = NativeBridge.clientNew(cfg, NoopCallbacks())
         try {
             assertTrue(client != 0L)
-            // clientNew installs on the handle; ordering vs the config copy is pinned by review (see nativeConfigHasPlatformVerifier)
+            // proves the install, not that it precedes the config copy (see nativeConfigHasPlatformVerifier)
             assertTrue(NativeBridgeTestSeams.nativeConfigHasPlatformVerifier(cfg))
         } finally {
             if (client != 0L) NativeBridge.reactorClientDestroy(reactor, client)

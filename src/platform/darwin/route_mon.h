@@ -18,18 +18,13 @@
 #include "netmon_common.h" /* shared decision layer + RECOVER_INTERVAL_SEC /
                             * PATH_RECOVER_FAILURE_LIMIT / recover_dropped_paths_cb */
 
-/* Analog of NETLINK_BUF_SIZE — on_route_event / route probe read buffer. */
+/* Read buffer for on_route_event and the route probe. */
 #define ROUTE_BUF_SIZE 8192
-/* Run the drop-capable resync every Nth recovery tick (~15s at
- * RECOVER_INTERVAL_SEC=3). xnu's routing socket delivers no overflow
- * notification (no recv-side ENOBUFS, no SO_RERROR), so a periodic
- * reconcile is the only sound trigger for catching missed drop events. */
+/* route_resync runs every Nth recovery tick (~15 s); see route_resync. */
 #define RESYNC_EVERY_N_TICKS 5
 
-/* Open the PF_ROUTE socket, subscribe to link/addr events and register
- * the read event on p->eb. Returns 0 on success, -1 if PF_ROUTE is
- * unavailable (p->rt_fd stays -1; the client still runs, only the
- * recovery accelerator is lost). */
+/* Open the PF_ROUTE socket and register its read event on p->eb. Returns
+ * -1 if that fails (p->rt_fd stays -1; recovery then relies on the timer). */
 int setup_route_socket(platform_ctx_t *p);
 
 #endif /* MQVPN_PLATFORM_ROUTE_MON_H */

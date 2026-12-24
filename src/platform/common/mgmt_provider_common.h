@@ -41,11 +41,9 @@ const char *mgmt_prov_timeout_text(mqvpn_path_fail_t fail,
  * Only reads the client, so a callback may call it. */
 void mgmt_prov_path_error(const mqvpn_client_t *client, mqvpn_path_handle_t h,
                           mgmt_path_error_t *out);
-/* 1 when a path with this cause reports a connection that failed by itself
- * (session_ctl_on_tunnel_closed returned 1): NO_ANSWER or SEND (a DROPPED
- * path said so when it closed), and not a tunnel setup the platform aborted
- * (setup_failed: 1003, no path's doing, and session.closed is already
- * recorded). */
+/* 1 for NO_ANSWER or SEND unless setup_failed: the path still has to report
+ * the failed attempt. A DROPPED path reported it when it closed; an aborted
+ * tunnel setup (1003) is no path's doing. */
 int mgmt_prov_fail_reported(mqvpn_path_fail_t fail, int setup_failed);
 /* mgmt_prov_fail_reported for path h, with its current status in *st (0 when
  * client is NULL or h is unknown). The platforms record a path event, with

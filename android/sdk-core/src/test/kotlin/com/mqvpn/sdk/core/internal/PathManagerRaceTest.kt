@@ -30,21 +30,14 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Verifies the race-fix in [PathManager.handleEvent]:
- * if onLost fires while bindAndDetachUdp is running on Dispatchers.IO,
- * the post-bind executor block must NOT call addPath. Otherwise a path
- * slot would be leaked, bound to an already-dead Network handle.
- * Also the bad-fd chain: the ledger is cleared WITHOUT a close, and the
- * network is re-added on the next capability update.
+ * [PathManager.handleEvent]: a network lost while its socket is being bound
+ * must not get a path (it would leak, bound to a dead Network). Also the
+ * bad-fd chain: the ledger is cleared without a close, and the network is
+ * re-added on the next capability update.
  *
- * Tests use a synchronous [MqvpnExecutor], injected [bindUdp] / [closeFd]
- * lambdas (so PathBinder and the native close are bypassed), and a real
- * [NetworkMonitor] whose internal map is manipulated via reflection to
- * simulate the active set.
- *
- * [MqvpnTunnel] is reflectively constructed with handle=0 (= destroyed):
- * every method returns an error without a JNI call, so `libmqvpn_jni` is
- * never loaded here.
+ * A synchronous [MqvpnExecutor], injected bindUdp / closeFd, a real
+ * [NetworkMonitor] whose active set is set via reflection, and a destroyed
+ * [MqvpnTunnel] (handle 0, so no JNI is loaded).
  */
 @RunWith(RobolectricTestRunner::class)
 class PathManagerRaceTest {

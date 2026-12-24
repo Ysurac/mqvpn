@@ -61,7 +61,7 @@ typedef struct mqvpn_dgram_tx_s {
     uint64_t masque_stream_id;
     size_t dgram_mss; /* 0 until xquic reports one */
 
-    /* Reorder stamping (§5): reorder_tx is NULL when reorder is off; stamps
+    /* Reorder stamping: reorder_tx is NULL when reorder is off; stamps
      * go out only once the peer advertised mqvpn-reorder. */
     mqvpn_reorder_tx_t *reorder_tx;
     int peer_reorder_supported;

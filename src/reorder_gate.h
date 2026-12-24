@@ -5,21 +5,10 @@
 #define MQVPN_REORDER_GATE_H
 
 /*
- * reorder_gate.h — shared TUN-ingress reorder-TX gating (STAMP/RAW/DROP_MTU)
- * and the rate-limited ICMP Packet-Too-Big it calls for (the bucket lives in
- * icmp.h), shared by mqvpn_client.c and mqvpn_server.c (§5/§9 of the reorder
- * design; RFC 9484-adjacent PTB on the TUN side).
- *
- * Header-only (static inline), same pattern as reorder.h: no xquic headers,
- * so it stays unit-testable and link-light. Callers own their own clock
- * (client_now_us()/now_us() for the reorder peek, mqvpn_clock_mono_ms() for
- * the PTB bucket) and pass it in — this header has no wall-clock/monotonic-clock
- * dependency of its own, which also means no POSIX/Win32 headers are needed
- * here (unlike reorder.h's platform split, there is nothing to guard).
- *
- * Design note: the two known caller differences (PTB source address, clock
- * value) stay at the call site by construction — this header takes the
- * source address and both clocks as parameters instead of deriving them.
+ * reorder_gate.h — TUN-ingress reorder gating (STAMP / RAW / DROP_MTU)
+ * and the rate-limited ICMP Packet-Too-Big it calls for, shared by the client
+ * and server. Header-only with no xquic headers. Callers pass in the clocks
+ * and the PTB source address, the parts that differ between them.
  */
 
 #include <stddef.h>
@@ -36,21 +25,15 @@ extern "C" {
 
 /* ───────────────────────── reorder-TX gate decision ────────────────────────
  *
- * §5/§9: reorder gating decides STAMP vs RAW vs DROP_MTU. Stamping is
- * additionally gated on peer support (§19.3/§19.4): until the peer
- * advertises mqvpn-reorder, everything stays RAW (wire-compatible with
- * non-reorder peers). udp_mss is the max inner IP that fits the DATAGRAM;
- * with reorder a STAMP consumes MQVPN_REORDER_HDR_LEN of those bytes (§9), so
- * the peek uses udp_mss as the "max inner without reorder" budget.
+ * Until the peer advertises mqvpn-reorder everything stays RAW.
+ * udp_mss is the largest inner packet that fits the DATAGRAM without the
+ * reorder header; a STAMP spends MQVPN_REORDER_HDR_LEN of it.
  */
 typedef enum {
-    MQVPN_RGATE_STAMP, /* *do_stamp set, peek->hdr filled: caller stamps + sends */
+    MQVPN_RGATE_STAMP, /* peek->hdr filled: caller stamps and sends */
     MQVPN_RGATE_RAW,   /* proceed RAW (no header prepended) */
-    /* Both DROP verdicts mean: drop the packet and consider a PTB via
-     * mqvpn_rgate_send_ptb() with *out_mtu. They are split only so the
-     * caller can pick its own log wording (log text differs between the two
-     * historically — see mqvpn_server.c's two distinct LOG_D strings) — the
-     * ICMP type/code/rate-limit handling is identical either way. */
+    /* Both DROP verdicts: drop and consider a PTB via mqvpn_rgate_send_ptb()
+     * with *out_mtu. Split only so callers can log them differently. */
     MQVPN_RGATE_DROP_REORDER_MTU, /* stamped form would exceed the DATAGRAM
                                    * budget; out_mtu = reorder-reduced
                                    * effective MTU (udp_mss - HDR_LEN) */
@@ -59,15 +42,9 @@ typedef enum {
 } mqvpn_rgate_verdict_t;
 
 /*
- * Decide STAMP / RAW / DROP for one TUN-read inner-IP packet.
- *
- * reorder_tx may be NULL (no reorder engine for this connection/session).
- * The MQVPN_RGATE_STAMP return value is the single source of truth for
- * whether the caller stamps ("do_stamp"); there is no separate out-flag.
- * peek->action is written whenever the reorder branch runs (the peek
- * memsets *peek and sets action on every path — see reorder_tx.h); hdr/flow
- * are meaningful only on STAMP. *out_mtu is written only on the two DROP
- * verdicts.
+ * Decide STAMP / RAW / DROP for one inner packet read from TUN. reorder_tx may
+ * be NULL. peek is written whenever the reorder branch runs, but hdr/flow are
+ * meaningful only on STAMP. *out_mtu is written only on the DROP verdicts.
  */
 static inline mqvpn_rgate_verdict_t
 mqvpn_rgate_decide(mqvpn_reorder_tx_t *reorder_tx, int peer_reorder_supported,
@@ -82,8 +59,7 @@ mqvpn_rgate_decide(mqvpn_reorder_tx_t *reorder_tx, int peer_reorder_supported,
         if (act == MQVPN_REORDER_TX_STAMP) {
             return MQVPN_RGATE_STAMP;
         } else if (act == MQVPN_REORDER_TX_DROP_MTU) {
-            /* MQVPN_REORDER_HDR_LEN + len exceeds the DATAGRAM payload:
-             * advertise the reorder-reduced effective MTU. */
+            /* Advertise the MTU reduced by the reorder header. */
             *out_mtu =
                 udp_mss > MQVPN_REORDER_HDR_LEN ? udp_mss - MQVPN_REORDER_HDR_LEN : 0;
             return MQVPN_RGATE_DROP_REORDER_MTU;
@@ -91,10 +67,7 @@ mqvpn_rgate_decide(mqvpn_reorder_tx_t *reorder_tx, int peer_reorder_supported,
         /* MQVPN_REORDER_TX_RAW falls through to the RAW/oversize check. */
     }
 
-    /* ICMP PTB if a RAW packet exceeds tunnel capacity. (When stamping, the
-     * §9 MTU reduction already keeps len within budget; the DROP_MTU branch
-     * above covers the stamped over-MTU case, hence the early returns
-     * above.) */
+    /* A RAW packet that exceeds the tunnel. */
     if (udp_mss > 0 && len > udp_mss) {
         *out_mtu = udp_mss;
         return MQVPN_RGATE_DROP_RAW_MTU;
@@ -143,16 +116,11 @@ mqvpn_rgate_unmove(uint8_t *frame, size_t off)
 }
 
 /*
- * Send a rate-limited ICMP(v6) Packet-Too-Big for a dropped packet, per the
- * PTB gate above. `ip_ver` is 4 or 6. `addr_ok` gates whether the caller's
- * source address is currently usable (client: conn->addr_assigned /
- * conn->addr6_assigned; server: always, its pool has the family) — when
- * false, no token is consumed. Neither is one for a packet that may draw no
- * ICMP error (see icmp.h). `src_ip` is 4 bytes
- * for ip_ver==4, 16 bytes for ip_ver==6. On ip_ver==4 an mtu above the
- * 16-bit ICMP field silently clamps to 0xFFFF (v6 carries the full 32-bit
- * value) — same as the historical inline emission. Returns 1 if the ICMP was
- * actually sent, so the caller can log it; 0 otherwise.
+ * Send a rate-limited ICMP(v6) Packet-Too-Big for a dropped packet. `addr_ok`
+ * says whether the caller has a usable source address of that family; when
+ * false, or when the packet may draw no ICMP error (see icmp.h), no token is
+ * spent. `src_ip` is 4 or 16 bytes per `ip_ver`. A v4 mtu above 16 bits
+ * clamps to 0xFFFF. Returns 1 if the ICMP was sent.
  */
 static inline int
 mqvpn_rgate_send_ptb(mqvpn_ptb_bucket_t *bucket, int64_t now_ms, uint8_t ip_ver,

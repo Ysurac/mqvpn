@@ -19,19 +19,6 @@ import com.mqvpn.sdk.runtime.MqvpnExecutor
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 
-/**
- * Bridges [NetworkEvent]s from NetworkMonitor to libmqvpn path management.
- *
- * Kotlin owns the sockets (creates, pins, closes); the native reactor owns
- * their I/O (bind ctx, poll, drain on the engine thread). Mobile lifecycle:
- * remove + add, never drop/reactivate.
- *
- * Execution context:
- * - handleEvent() runs on IO dispatcher (caller provides)
- * - Socket creation (blocking I/O) happens on calling thread
- * - tunnel.addPath/connect/removePath/pathReleased are serialized via executor.call
- * - handleBadFd() is called by the executor ON the engine thread
- */
 /** Failover: networks of a type the config marks as backup are the backups of the others. */
 internal fun isBackupPath(config: MqvpnConfig, path: NetworkPath): Boolean =
     config.scheduler == MqvpnConfig.Scheduler.FAILOVER && when (path.type) {
@@ -42,6 +29,16 @@ internal fun isBackupPath(config: MqvpnConfig, path: NetworkPath): Boolean =
         PathType.OTHER -> false
     }
 
+/**
+ * Bridges [NetworkEvent]s from NetworkMonitor to libmqvpn path management.
+ *
+ * Kotlin owns the sockets (creates, pins, closes); the native reactor owns
+ * their I/O. Mobile lifecycle: remove + add, never drop/reactivate.
+ *
+ * Threads: [handleEvent] runs on the IO dispatcher and binds sockets there;
+ * every tunnel call goes through executor.call; [handleBadFd] runs on the
+ * engine thread.
+ */
 internal class PathManager(
     private val executor: MqvpnExecutor,
     private val tunnel: MqvpnTunnel,
@@ -80,7 +77,6 @@ internal class PathManager(
         val network = event.path.network
         val name = event.path.name
 
-        // Step 1: Create socket (blocking I/O, runs on IO thread)
         val fd = bindUdp(network, serverHost, serverPort, protector)
         if (fd < 0) {
             Log.e(TAG, "Failed to bind socket for $name, will retry on next event")
@@ -88,13 +84,10 @@ internal class PathManager(
             return
         }
 
-        // Step 2: Add path + connect on the engine thread. The fd is ours
-        // until the block registers it (null = the hand-over was refused).
+        // The fd is ours until the block registers it (null = refused).
         val handle = handOver {
-            // onLost can fire on a binder thread while bind was running on IO.
-            // If the network is no longer in NetworkMonitor's active set, abort
-            // — adding a path bound to an already-dead Network would leak a slot
-            // (Lost wouldn't fire again for this Network).
+            // The network may have been lost during the bind; its Lost has
+            // already fired, so a path added now would never be removed.
             if (!networkMonitor.activeNetworks.containsKey(network)) {
                 Log.i(TAG, "Network $name lost during bind, discarding fd")
                 return@handOver ABORT_LOST_DURING_BIND
@@ -127,10 +120,9 @@ internal class PathManager(
         val network = event.path.network
         val name = event.path.name
 
-        // One engine-thread block: remove (library abandons the path, the
-        // reactor stops polling) → close (ours) → released (the library
-        // finalises the transport). Same thread, same block: no fd-reuse race.
-        // A refused hand-over means the session's cleanup closes every fd.
+        // remove → close → released in one engine-thread block, so the
+        // reactor never polls the fd between the close and the release. If
+        // refused, the session's cleanup closes every fd.
         val handle = handOver {
             val h = pathHandles.remove(network) ?: return@handOver -1L
             val fd = pathFds.remove(h)
@@ -149,11 +141,10 @@ internal class PathManager(
     }
 
     /**
-     * Engine-thread hand-over of fd ownership. Runs [block] to completion or
-     * is refused up front — never cancelled mid-flight: service shutdown
-     * cancels the IO scope while binds are in flight, and a skipped block
-     * would leave an fd nobody closes (or, after a registration, one we must
-     * not close). Null = the executor stopped before the block ran.
+     * Runs [block] on the engine thread to completion, never cancelled
+     * mid-flight: shutdown cancels the IO scope during binds, and a skipped
+     * block would leak an fd (or close one already registered). Null = the
+     * executor stopped before the block ran.
      */
     private suspend fun <T> handOver(block: () -> T): T? =
         try {
@@ -164,11 +155,9 @@ internal class PathManager(
 
     /**
      * The reactor found the path's fd closed behind us (POLLNVAL). Engine
-     * thread (called by the executor's onBadFd). The number may already
-     * belong to another socket, so it is dropped from the ledger WITHOUT a
-     * close. No Lost comes while the Network stays up, so it also leaves the
-     * monitor's set, as on a bind failure: the next capability update
-     * re-adds the path with a fresh fd.
+     * thread. The number may already belong to another socket, so it is
+     * dropped without a close. The network also leaves the monitor's set, so
+     * the next capability update re-adds the path with a fresh fd.
      */
     fun handleBadFd(handle: Long) {
         val network = pathHandles.entries.firstOrNull { it.value == handle }?.key
@@ -209,12 +198,7 @@ internal class PathManager(
             if (err != 0) Log.w(TAG, "close fd=$fd failed: ${OsConstants.errnoName(err) ?: err}")
         }
 
-        /**
-         * Sentinel returned from the executor block in [handleAvailable] when
-         * the network was lost during the IO bind step. Must not collide with
-         * any negative error code returned by [MqvpnTunnel.addPath] (xquic /
-         * JNI errors are small negatives in the 0..-32 range).
-         */
+        /** [handleAvailable]: network lost during the bind. Below every [MqvpnTunnel.addPath] error. */
         private const val ABORT_LOST_DURING_BIND = -1000L
     }
 }

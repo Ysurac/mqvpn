@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
-#define _GNU_SOURCE    /* glibc gates sendmmsg/struct mmsghdr behind    \
-                          _GNU_SOURCE, and no build target here defines \
-                          it. Must precede every #include. */
+#define _GNU_SOURCE /* sendmmsg, struct mmsghdr; must precede every #include */
 #include "bind/posix_offload.h"
 #if defined(__linux__)
-/* All implementation, includes included, stays inside this __linux__
- * block: netinet/udp.h etc. do not exist on Windows/macOS, and the
- * Windows compile is this file's only CI gate there. */
+/* Everything, includes too, stays inside __linux__: netinet/udp.h is
+ * Linux-only and this file is also compiled on Windows. */
 
 #  include <errno.h>
 #  include <netinet/in.h>
@@ -25,9 +22,7 @@
 #  endif
 
 #  ifdef MQVPN_OFFLOAD_TEST_SEAM
-/* Fault-injection seam for unit tests: prototypes live in posix_offload.h
- * (tests/test_bind_posix_offload.c defines these symbols; the header declaration
- * makes those definitions compiler-checked against this mapping). */
+/* Test seam; prototypes in posix_offload.h. */
 #    define OFFLOAD_SENDMSG  mqvpn_seam_sendmsg
 #    define OFFLOAD_SENDMMSG mqvpn_seam_sendmmsg
 #    define OFFLOAD_RECVMSG  mqvpn_seam_recvmsg
@@ -49,9 +44,7 @@ mqvpn_gso_run_len(const struct iovec *iov, size_t cnt)
     return cnt;
 }
 
-/* Stateless capability probe: does the kernel accept UDP_SEGMENT? Uses a
- * real socket — not seam-interceptable — since it tests an actual kernel
- * property, not a fault-injection scenario. */
+/* Uses a real socket, not the test seam: it probes the actual kernel. */
 int
 mqvpn_udp_gso_probe(void)
 {
@@ -84,10 +77,7 @@ mqvpn_gro_seg_len(size_t len, size_t seg, size_t off)
 {
     if (off >= len) return 0;
     size_t rest = len - off;
-    /* seg == 0: no cmsg, one datagram. seg >= rest: the short final segment.
-     * A segment size larger than the whole buffer cannot occur in a valid
-     * untruncated kernel result; this shape still delivers it as a single
-     * datagram rather than discarding a packet the kernel considers fine. */
+    /* seg == 0: no cmsg, one datagram. seg >= rest: the last segment. */
     if (seg == 0 || seg >= rest) return rest;
     return seg;
 }
@@ -183,10 +173,7 @@ send_one_run(int fd, const struct iovec *iov, size_t run, uint16_t seg,
     return r;
 }
 
-/* Sends the whole batch via one sendmmsg() call (non-GSO fallback / GSO
- * disabled path). cnt is capped at MQVPN_OFFLOAD_MAX_BATCH (== 32 ==
- * XQC_MAX_SEND_MSG_ONCE) — see the forward-compat invariant on
- * mqvpn_udp_send_batch() in posix_offload.h. */
+/* Sends the whole batch with one sendmmsg() (no GSO). */
 static ssize_t
 send_batch_mmsg(int fd, const struct iovec *iov, unsigned int cnt,
                 const struct sockaddr *peer, socklen_t peerlen, mqvpn_tx_counters_t *tx,
@@ -213,9 +200,6 @@ send_batch_mmsg(int fd, const struct iovec *iov, unsigned int cnt,
         r = OFFLOAD_SENDMMSG(fd, mv, cnt, MSG_DONTWAIT);
     } while (r < 0 && errno == EINTR);
     if (r > 0) {
-        /* One syscall carried r datagrams — the whole point of the fallback
-         * path, and indistinguishable from r separate sendto()s in every
-         * other counter we keep. */
         tx->sends++;
         tx->datagrams += (uint64_t)r;
         for (int i = 0; i < r; i++)
@@ -224,29 +208,14 @@ send_batch_mmsg(int fd, const struct iovec *iov, unsigned int cnt,
     return r;
 }
 
-/* Errnos that indicate the *kernel/NIC* rejected UDP_SEGMENT itself (as
- * opposed to an ordinary transient send failure) — evidence to sticky-
- * disable GSO for the rest of this socket's lifetime.
+/* Errnos meaning the kernel or NIC rejected UDP_SEGMENT itself; they disable
+ * GSO for the rest of the socket's life.
  *
- * EMSGSIZE is in the set because a GSO superpacket must fit the route's
- * cached PMTU per segment: the kernel refuses to build it when
- * gso_size + IP/UDP headers exceed the PMTU (udp_send_skb), while the very
- * same datagrams sent WITHOUT the cmsg are locally fragmented under Linux's
- * default IP_PMTUDISC_WANT and delivered. Real-network case that found
- * this: QUIC payload 1428B (1456B on wire) over a PMTU-1454 route — every
- * cmsg-carrying run failed EMSGSIZE forever while the engine retried,
- * collapsing uplink to ~1 Mbps; sticky sendmmsg fallback restores the
- * pre-GSO delivery behavior. Only run > 1 sends classify (see the caller):
- * a cmsg-less EMSGSIZE stays a plain hard error.
- *
- * Without PMTUD this is the end state: the fallback delivers by local IP
- * fragmentation (Linux default IP_PMTUDISC_WANT), a pre-existing RFC 9000
- * §14 deviation this module inherits rather than introduces, and one that
- * still blackholes on fragment-dropping middleboxes. With PMTUD on, the
- * sockets have DF set, an EMSGSIZE is a lost packet (see the callers), and
- * xquic lowers its packet size when larger ones stop getting through, so
- * packets shrink below the route PMTU and this classification stops
- * firing. */
+ * EMSGSIZE counts because each GSO segment must fit the route PMTU
+ * (udp_send_skb), while the same datagrams without the cmsg are fragmented
+ * locally (IP_PMTUDISC_WANT) and delivered. Without that fallback a
+ * PMTU-1454 route failed every run forever. With PMTUD on (DF set) EMSGSIZE
+ * is a lost packet instead and xquic shrinks its packets. */
 static int
 gso_class_error(int e)
 {
@@ -281,8 +250,7 @@ mqvpn_udp_send_batch_from(int fd, const struct iovec *iov, unsigned int cnt,
     if (!use_gso || *gso_disabled) {
         ssize_t r = send_batch_mmsg(fd, iov, cnt, peer, peerlen, tx, src);
         if (r > 0) return r;
-        /* The first datagram is larger than the interface allows and DF is
-         * set (PMTUD): drop it, QUIC sees a lost packet. */
+        /* First datagram too big with DF set (PMTUD): drop it as a loss. */
         if (errno == EMSGSIZE) return 1;
         return (errno == EAGAIN || errno == EWOULDBLOCK) ? MQVPN_SEND_EAGAIN
                                                          : MQVPN_SEND_ERR;
@@ -331,16 +299,10 @@ mqvpn_udp_send_batch_from(int fd, const struct iovec *iov, unsigned int cnt,
             continue;
         }
         if (r < 0) {
-            /* A GSO-class errno is only evidence of a GSO failure when this
-             * send actually carried the UDP_SEGMENT cmsg (run > 1); a plain
-             * single-datagram sendmsg EINVAL/EIO must not sticky-disable. */
+            /* Only a send that carried the cmsg (run > 1) is evidence. */
             if (run > 1 && gso_class_error(errno)) {
-                /* Sticky, any burst position. The stored value IS the
-                 * classifying errno (always nonzero), so callers can log
-                 * WHY this socket fell back — errno itself is not
-                 * trustworthy by the time they observe the transition (the
-                 * in-call retry below may have succeeded and overwritten
-                 * it). Truthiness is all the gating logic ever reads. */
+                /* Store the errno itself so callers can log the reason; the
+                 * retry below may overwrite errno. */
                 *gso_disabled = errno;
                 if (sent == 0) /* in-call retry only at 0 sent */
                     return mqvpn_udp_send_batch_from(fd, iov, cnt, peer, peerlen, 0,
@@ -351,8 +313,6 @@ mqvpn_udp_send_batch_from(int fd, const struct iovec *iov, unsigned int cnt,
                                                              : MQVPN_SEND_ERR;
         }
         tx->bytes += (uint64_t)r;
-        /* One sendmsg carried `run` datagrams: run > 1 means the UDP_SEGMENT
-         * cmsg was attached and the kernel fanned the buffer out. */
         tx->sends++;
         tx->datagrams += run;
         sent += (unsigned int)run;
@@ -391,9 +351,7 @@ mqvpn_udp_recv_segmented_to(int fd, void *buf, size_t buflen, struct sockaddr *p
 
     ssize_t n;
     do {
-        /* msg_namelen / msg_controllen / msg_flags are value-result: the
-         * kernel overwrites them, so every call — retries included — starts
-         * from full capacity. */
+        /* The kernel overwrites the value-result fields; reset on every try. */
         memset(&msg, 0, sizeof(msg));
         iov.iov_base = buf;
         iov.iov_len = buflen;
@@ -409,12 +367,8 @@ mqvpn_udp_recv_segmented_to(int fd, void *buf, size_t buflen, struct sockaddr *p
 
     *peerlen = msg.msg_namelen;
 
-    /* Never hand a truncated buffer to the library as a whole datagram: the
-     * QUIC packet at the tail would be silently cut. The 64 KB caller buffer
-     * makes this unreachable in practice — but that is an assumption about
-     * the current kernel's coalescing bound, not a documented ABI ceiling
-     * (udp(7) promises only "multiple datagrams worth of data"), so the check
-     * stays and an oversize aggregate is discarded rather than mangled. */
+    /* Drop a truncated buffer rather than deliver a cut packet. The 64 KB
+     * caller buffer should prevent it, but udp(7) documents no GRO bound. */
     if (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) return MQVPN_RECV_DROP;
 
     for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm != NULL;

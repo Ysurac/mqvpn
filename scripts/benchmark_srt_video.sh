@@ -69,17 +69,14 @@ trap cleanup EXIT
 
 # ---- test clips --------------------------------------------------------
 # resolve_clip <stream-rate-mbps>: sets CLIP / CLIP_DESC / TS_OFFSET for the
-# condition about to run. Each condition streams at its table-defined rate,
-# so the clip is per-condition. Default: generated testsrc2 1080p CBR at the
-# given rate (cached per rate). SRT_BENCH_CLIP overrides for ALL selected
-# conditions — combine with SRT_BENCH_ONLY to give each condition its own
-# real-footage clip at the right bitrate.
+# condition about to run. Default: a generated testsrc2 1080p CBR clip at
+# that rate (cached). SRT_BENCH_CLIP overrides for all selected conditions
+# (pair it with SRT_BENCH_ONLY).
 CLIP=""; CLIP_DESC=""; TS_OFFSET=""
 resolve_clip() {
     local rate="$1"
-    # SRT_BENCH_CLIP_DIR: directory holding per-rate real-footage clips
-    # named clip_<rate>m.mp4 — lets one invocation run every condition
-    # with the right clip. SRT_BENCH_CLIP (single file) takes precedence.
+    # SRT_BENCH_CLIP_DIR: per-rate clips named clip_<rate>m.mp4.
+    # SRT_BENCH_CLIP takes precedence.
     if [ -z "${SRT_BENCH_CLIP:-}" ] && [ -n "${SRT_BENCH_CLIP_DIR:-}" ] \
         && [ -f "${SRT_BENCH_CLIP_DIR}/clip_${rate}m.mp4" ]; then
         SRT_BENCH_CLIP_RESOLVED="${SRT_BENCH_CLIP_DIR}/clip_${rate}m.mp4"
@@ -116,11 +113,9 @@ resolve_clip() {
         CLIP_DESC="testsrc2 1080p/${FPS}fps/${DURATION}s h264 ${rate}M CBR (generated)"
     fi
 
-    # mpegts remuxing adds a constant initial PTS offset (~1.4s by default).
-    # Measure it from a local remux of THIS clip so a recording's first PTS
-    # can be mapped back onto the source timeline for VMAF head alignment.
-    # Fail fast: a non-numeric TS_OFFSET would abort analyze() mid-matrix
-    # (it gets embedded into awk source).
+    # mpegts remuxing adds a constant initial PTS offset (~1.4s); measure it
+    # on this clip to align recordings for VMAF. Must be numeric: analyze()
+    # embeds it in awk source.
     local ref="${WORK_DIR}/ref_${rate}m.ts"
     ffmpeg -nostdin -hide_banner -loglevel error -y -i "$CLIP" -c copy -f mpegts "$ref"
     TS_OFFSET=$(ffprobe -v error -select_streams v:0 -show_entries frame=pts_time \
@@ -144,8 +139,7 @@ video_run() {
     # Sender shaping, SRT_BENCH_SENDCAP switch:
     #   on  (default): broadcast-style CBR mux (-muxrate ≈ rate + 3%) plus
     #        the official live config maxbw=0 / inputbw=muxrate / oheadbw=25
-    #   off: plain -re-paced mpegts with libsrt default bandwidth control —
-    #        the configuration of the original starved-link demo runs
+    #   off: plain -re-paced mpegts with libsrt default bandwidth control
     local muxrate=$(( rate_mbps * 1030000 ))
     local inputbw=$(( muxrate / 8 ))
     local sendcap="&maxbw=0&inputbw=${inputbw}&oheadbw=25"
@@ -157,18 +151,12 @@ video_run() {
     REC_FILE="${WORK_DIR}/${run_id}.ts"
     rm -f "$REC_FILE"   # never let a stale recording masquerade as this run's
 
-    # Process logs go to WORK_DIR (not OUT_DIR): they are diagnostics, kept
-    # only when a run fails; OUT_DIR is the tracked archive.
-    # ffmpeg (unlike srt-xtransmit) rejects a host-less srt:// URL — spell
-    # out 0.0.0.0 for the listener.
-    # -nostdin is LOAD-BEARING on both streaming ffmpegs: with a tty stdin,
-    # ffmpeg calls tcsetattr, and the timeout-wrapped sender lives in its own
-    # (background) process group — the kernel then STOPS it with SIGTTOU and
-    # the run hangs silently (diagnosed via strace, 2026-08-01).
-    # lossmaxttl on the receiver is part of the unified recommended config
-    # (same knob and default as tier 1): without it, multipath reordering
-    # triggers an SRT NAK/retrans storm and the C1 arm collapses
-    # (measured: VMAF 6.2 vs 90+ with it).
+    # Process logs go to WORK_DIR (kept only on failure); OUT_DIR is the
+    # tracked archive. ffmpeg needs 0.0.0.0 in the listener's srt:// URL.
+    # -nostdin on both ffmpegs: with a tty stdin the background sender gets
+    # SIGTTOU and the run hangs.
+    # Receiver lossmaxttl as in tier 1: without it multipath reordering
+    # causes a NAK/retransmit storm (VMAF 6.2 vs 90+).
     local lmttl="${SRT_BENCH_LOSSMAXTTL:-32}"
     local rcv_url="srt://0.0.0.0:${SRT_PORT}?mode=listener&latency=${latency_us}"
     [ "$lmttl" != "0" ] && rcv_url="${rcv_url}&lossmaxttl=${lmttl}"
@@ -216,9 +204,8 @@ analyze() {
         return 0
     fi
 
-    # Truncation check: with libvmaf shortest=1, a run whose sender died at
-    # 20s would be compared only over those 20s and could report a HIGH
-    # VMAF for a mostly-lost stream. Require ~90% of the intended duration.
+    # libvmaf shortest=1 would score a truncated recording only over what
+    # arrived; require ~90% of the intended duration.
     local rec_dur
     rec_dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$rec" 2>/dev/null || true)
     if ! [[ "$rec_dur" =~ ^[0-9.]+$ ]] \
@@ -286,17 +273,14 @@ analyze() {
         A_VMAF[$run_id]="vmaf-failed"
     fi
 
-    # 4) stills: first detected freeze instant (if any) + one fixed sample.
-    #    Fixed timestamps alone can miss stochastic C3 corruption entirely;
-    #    2 stills/run (8 total) keeps the tracked archive small — the claim
-    #    needs one ugly frame and one clean frame.
+    # 4) stills: the first freeze (if any) plus one fixed sample; fixed
+    #    times alone can miss C3 corruption. Two per run keeps the archive
+    #    small.
     local ft t
     ft=$(awk -F': ' '/lavfi\.freezedetect\.freeze_start/ { printf "%.0f", $NF; exit }' "$frlog" || true)
     for t in ${ft:+"$ft"} 30; do
-        # OUTPUT seek (-ss AFTER -i): decode from the start so the extracted
-        # frame is fully reconstructed. Input seek lands mid-GOP on mpegts
-        # and produces reference-less garbage frames even from clean
-        # recordings — which defeats the whole point of comparison stills.
+        # Output seek (-ss after -i): an input seek lands mid-GOP on mpegts
+        # and yields garbage frames even from clean recordings.
         ffmpeg -nostdin -hide_banner -loglevel error -y -fflags +genpts \
             -i "$rec" -ss "$t" -frames:v 1 \
             "${OUT_DIR}/${run_id}_t${t}.png" || true
@@ -335,9 +319,8 @@ video_condition() {
         run_id="${cond}_${arm}"
         RUNS+=("$run_id")
         echo "== ${run_id}"
-        # Clear this run's stale stills up front — EVERY failure path below
-        # (vpn-failed, run-failed, analyze early returns) must not leave a
-        # previous invocation's PNGs to be swept into the tracked archive.
+        # Clear stale stills first, so no failure path leaves an earlier
+        # invocation's PNGs for the tracked archive.
         rm -f "${OUT_DIR}/${run_id}"_t*.png
         ok=1
         if [ "$arm" = mqvpn-2path ]; then
@@ -367,12 +350,9 @@ video_condition() {
     clear_tc
 }
 
-# Conditions: V1 is a tier-2-only visual-demo condition (defined in the
-# report's conditions section): two weak uplinks (congested cellular /
-# ADSL class) that cannot carry a standard FHD distribution bitrate
-# individually. The rest match the tier-1 table. C3h hardcodes the same
-# harsher gemodel that tier 1 reaches via SRT_BENCH_GEMODEL, so a single
-# invocation covers the full tier-2 matrix.
+# V1 is tier-2 only: two weak uplinks that each cannot carry an FHD stream.
+# The rest match tier 1; C3h hardcodes the harsher gemodel tier 1 gets via
+# SRT_BENCH_GEMODEL.
 video_condition V1 \
     "6mbit" "delay 20ms limit 70" \
     "6mbit" "delay 20ms limit 70" 150 8

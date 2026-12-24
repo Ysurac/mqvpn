@@ -4,14 +4,10 @@
 /*
  * netlink_mon.c — Netlink link/address monitor (Linux Layer A)
  *
- * Everything Linux-netlink-specific lives here: RTM_* event parsing and
- * dispatch, plus the small platform adapters the shared decision layer
- * (src/platform/posix/netmon_common.c) calls back into. The drop /
- * reactivate / re-add decisions themselves — previously hand-synchronized
- * with Darwin's route_mon.c — live once in netmon_common.c.
- *
- * Split out of platform_linux.c so the reactor skeleton there stays free
- * of netlink types.
+ * RTM_* event parsing and dispatch, plus the platform adapters that the
+ * shared decision layer (src/platform/posix/netmon_common.c, also used by
+ * Darwin) calls back into. Kept out of platform_linux.c so the reactor there
+ * stays free of netlink types.
  */
 
 #include "platform_internal.h"
@@ -60,9 +56,8 @@ netmon_platform_transport_create(platform_ctx_t *p, int fd, const char *ifname)
         LOG_WRN("%s: transport setup for re-add %s failed", netmon_log_tag, ifname);
         return NULL;
     }
-    /* Re-added paths get a brand-new fd: the startup GRO decision is
-     * reproduced by the bind; only the log line is ours. No script pins THIS
-     * wording (the "udp-gro: " prefix is what the config test greps). */
+    /* A re-added path has a new fd; the bind repeats the startup GRO
+     * decision, only this log line is ours (e2e greps just "udp-gro: "). */
     if (p->udp_gro) {
         if (mqvpn_bind_posix_path_gro_enabled(ctx))
             LOG_INF("udp-gro: enabled on re-added path '%s'", ifname);
@@ -223,24 +218,13 @@ handle_rtm_newaddr(platform_ctx_t *p, struct nlmsghdr *nh)
         netmon_try_reactivate_by_ifname(p, ifname);
 }
 
-/* RTM_DELADDR: an address was removed while the link stayed up. NetworkManager
- * `nmcli dev disconnect`, a connection-profile switch, and DHCP lease expiry
- * all remove addresses WITHOUT toggling IFF_UP or carrier — so neither the
- * admin-down nor the carrier-loss branch of handle_rtm_newlink fires (no link
- * event at all), and the write-error path never triggers either: the device
- * is still up with a route, so sends keep succeeding into a black hole until
- * the address returns. If the removal leaves no usable source address of the
- * server's family, drop the path so the scheduler fails over immediately;
- * RTM_NEWADDR re-adds it when an address comes back.
- *
- * The tracked / still-up-and-running / definitely-address-less gates live in
- * netmon_on_addr_removed (shared with Darwin): admin down and link teardown
- * flush addresses too, and the kernel emits those RTM_DELADDRs BEFORE the
- * corresponding link event (`ip link del` -> v4 DELADDR before DELLINK; v6
- * admin down -> DELADDR before NEWLINK). Acting on them here would steal the
- * drop from the more specific handler and misreport the public reason as
- * ADDR_REMOVED. nmcli/DHCP address loss keeps IFF_UP and carrier set, so the
- * gate never blocks the case this handler exists for. */
+/* RTM_DELADDR: an address went away while the link stayed up (nmcli
+ * disconnect, profile switch, DHCP expiry). No link event fires and sends
+ * keep succeeding into a black hole, so drop the path when no usable source
+ * address of the server's family is left; RTM_NEWADDR re-adds it. The gates
+ * are in netmon_on_addr_removed. Its up-and-running gate matters: on admin
+ * down or link delete the kernel sends RTM_DELADDR before the link event, and
+ * dropping here would report ADDR_REMOVED instead of the link reason. */
 static void
 handle_rtm_deladdr(platform_ctx_t *p, struct nlmsghdr *nh)
 {
@@ -251,9 +235,8 @@ handle_rtm_deladdr(platform_ctx_t *p, struct nlmsghdr *nh)
     netmon_on_addr_removed(p, ifname, ifa->ifa_family);
 }
 
-/* RTM_DELLINK: interface gone. The shared drop path uses drop_path
- * semantics (not orderly close) so surviving paths aren't blocked by
- * xquic shutdown handshakes. */
+/* RTM_DELLINK: interface gone. Drop, not orderly close, so surviving paths
+ * are not held up by a shutdown handshake. */
 static void
 handle_rtm_dellink(platform_ctx_t *p, struct nlmsghdr *nh)
 {
@@ -262,32 +245,10 @@ handle_rtm_dellink(platform_ctx_t *p, struct nlmsghdr *nh)
     netmon_drop_paths_by_ifname(p, ifname, MQVPN_PLATFORM_REASON_RTM_DELLINK);
 }
 
-/* Decide whether this RTM_NEWLINK is a carrier-loss event we should drop on.
- *
- * Gate on IFLA_OPERSTATE rather than !IFF_RUNNING. IFF_RUNNING also clears
- * during wifi association / dormant transitions, so an !IFF_RUNNING-based
- * gate would burn one path_id slot per wifi roam.
- *
- * Drop only on a definite operational-down report (RFC 2863): IF_OPER_DOWN
- * (link admin/peer down) or IF_OPER_LOWERLAYERDOWN (e.g. underlying ethernet
- * of a vlan/bridge went away). IF_OPER_DORMANT (wifi associating),
- * IF_OPER_UNKNOWN (driver doesn't report; common on virtual interfaces) and
- * IF_OPER_TESTING are tolerated — the carrier-up handler / recovery timer
- * will still re-add once IFF_RUNNING + has_ip become true.
- *
- * The IFF_UP term below is checked for defensiveness but is redundant in
- * practice: the caller (handle_rtm_newlink) already short-circuits on
- * admin_down before ever consulting this function, so IFF_UP is always 1
- * by the time we get here. It's kept only in case a future caller invokes
- * this helper without that same admin_down pre-check. The operstate
- * condition above is what actually protects the IFF_UP=1 flap cases (wifi
- * DORMANT/UNKNOWN etc.) from being misread as carrier loss.
- *
- * Note this function does not need to special-case admin-down to preserve
- * the fixed XQC_MAX_PATHS_COUNT (8) path_id budget — that budget is
- * obsolete since the draft-21 dynamic path cap work (paths now grow/shrink
- * via PATHS_BLOCKED / MAX_PATH_ID rather than a fixed array). Admin-down is
- * instead handled explicitly and immediately by the caller. */
+/* Carrier loss = a definite RFC 2863 down report: IF_OPER_DOWN or
+ * IF_OPER_LOWERLAYERDOWN. Not !IFF_RUNNING, which also clears while Wi-Fi
+ * associates and would drop a path on every roam. DORMANT, UNKNOWN (common on
+ * virtual interfaces) and TESTING are tolerated. */
 static int
 is_carrier_loss(struct ifinfomsg *ifi, int operstate)
 {
@@ -404,10 +365,8 @@ on_netlink_event(evutil_socket_t fd, short what, void *arg)
         }
         if (len <= 0) break;
 
-        /* NLMSG_NEXT subtracts the *aligned* length, so the cursor can go
-         * negative by up to 3 bytes on the last message; it must stay signed.
-         * ssize_t (not int) also keeps NLMSG_OK's `nlmsg_len <= nlen` a
-         * signed/signed comparison under -Wextra. */
+        /* Signed: NLMSG_NEXT can take it up to 3 bytes below zero. ssize_t
+         * also keeps NLMSG_OK's comparison signed/signed under -Wextra. */
         ssize_t nlen = len;
         for (struct nlmsghdr *nh = (struct nlmsghdr *)buf; NLMSG_OK(nh, nlen);
              nh = NLMSG_NEXT(nh, nlen)) {
@@ -421,10 +380,8 @@ on_netlink_event(evutil_socket_t fd, short what, void *arg)
     }
     if (overflow) netlink_resync(p);
 
-    /* Netlink handlers may have created/dropped paths (queuing frames such
-     * as PATH_CHALLENGE inside xquic) — drive the engine and re-arm the
-     * tick from the engine's new wakeup request, exactly as on_socket_read
-     * does. Without this the queued frames wait for an unrelated timer. */
+    /* The handlers may have queued frames (PATH_CHALLENGE): tick now, as
+     * on_socket_read does, instead of waiting for an unrelated timer. */
     mqvpn_client_tick(p->client);
     schedule_next_tick(p);
 }

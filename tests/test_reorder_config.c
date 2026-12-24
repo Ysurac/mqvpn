@@ -2,20 +2,16 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 /*
- * test_reorder_config.c — unit tests for the reorder config surfaces
- * (design spec v2.5 §16.1 / §16.2):
+ * test_reorder_config.c — unit tests for the reorder config surfaces:
  *
- *   - Task 4.1: public builder API setters (mqvpn_config_set_reorder_*),
- *     each writing the right field of the embedded mqvpn_reorder_config_t,
- *     with the result still passing mqvpn_reorder_config_validate().
- *   - Task 4.2: INI [Reorder] / repeated [ReorderRule] parsing into the
- *     file-config struct, including the Enabled true/false mapping (any other
- *     value fails the load) and the unknown-key-warns-but-does-not-fail
- *     forward-compat rule.
+ *   - builder setters (mqvpn_config_set_reorder_*): each writes its field of
+ *     the embedded mqvpn_reorder_config_t, and the result still validates.
+ *   - INI [Reorder] / repeated [ReorderRule] and the JSON equivalent: Enabled
+ *     accepts only true/false, an unknown key warns but does not fail.
+ *   - finalize precedence and the INI/JSON -> libmqvpn bridge.
  *
- * Builder-side tests reach the embedded config through mqvpn_internal.h
- * (the test links src/mqvpn_config.c, so the opaque struct is visible).
- * INI-side tests read the file-config struct's embedded reorder config.
+ * Builder tests see the opaque config through mqvpn_internal.h (the test
+ * links src/mqvpn_config.c).
  */
 #include "config.h"
 #include "libmqvpn.h"
@@ -51,7 +47,7 @@ static int g_pass = 0, g_fail = 0;
         }                                        \
     } while (0)
 
-/* ──────────────────────── Task 4.1: builder setters ───────────────────────── */
+/* ──────────────────────── builder setters ───────────────────────── */
 
 static void
 test_builder_default_embedded(void)
@@ -209,14 +205,11 @@ test_builder_add_rule_overflow(void)
     mqvpn_config_free(cfg);
 }
 
-/* ──────────────────────── Task 4.2: INI parsing ───────────────────────────── */
+/* ──────────────────────── INI parsing ───────────────────────────── */
 
-/* Safe accumulating append for the config-string builders below. Manages the
- * running offset internally so the size argument can never be derived from a
- * prior snprintf return value (which would underflow `bufsz - *n` once a write
- * truncates). On truncation it fails an assertion and stops appending — that
- * means the fixed test buffer is too small for the case (a test-setup bug), not
- * a silent overflow. */
+/* Appending snprintf for the config-string builders below. It keeps the
+ * offset itself so `bufsz - *n` cannot underflow after a truncated write; a
+ * truncation fails an assertion (the test buffer is too small). */
 static void cfg_append(char *buf, size_t bufsz, size_t *n, const char *fmt, ...)
     __attribute__((__format__(__printf__, 4, 5)));
 
@@ -446,7 +439,7 @@ test_ini_unknown_key_warns_no_fail(void)
 static void
 test_ini_validate_rejects_idle_inversion(void)
 {
-    /* ingress >= egress must be rejected by validate (§14.2). The parser stores
+    /* ingress >= egress must be rejected by validate. The parser stores
      * the raw values; validate is the gate. */
     const char *ini = "[Reorder]\n"
                       "Enabled = true\n"
@@ -471,9 +464,7 @@ test_ini_over_cap_rule_rejected(void)
     /* Emit MQVPN_REORDER_MAX_RULES + 1 [ReorderRule] sections with distinct
      * ports (8000..8000+cap). The over-cap section must be dropped entirely:
      * n_rules stays at the cap AND the last accepted rule (rules[cap-1]) keeps
-     * its own port (8000 + cap - 1), NOT the over-cap section's port. A
-     * regression where the over-cap keys land on rules[cap-1] would clobber it
-     * to 8000 + cap (the 17th port). */
+     * its own port (8000 + cap - 1), not the over-cap section's. */
     char ini[2048];
     size_t n = 0;
     cfg_append(ini, sizeof(ini), &n, "[Reorder]\nEnabled = true\n");
@@ -523,7 +514,7 @@ test_ini_rule_out_of_range_keeps_defaults(void)
     ASSERT_EQ_INT(cfg.reorder.rules[0].port, 4242, "valid port applied");
 }
 
-/* ──────────────────────── Task: JSON parsing ──────────────────────────────
+/* ──────────────────────── JSON parsing ──────────────────────────────
  *
  * The JSON loader (mqvpn_config_load_json_filecfg) must populate
  * file_cfg.reorder identically to the INI parser, reusing the same value
@@ -632,14 +623,9 @@ test_json_reorder_absent(void)
     ASSERT_EQ_INT(cfg.reorder.n_rules, 0, "absent → no rules");
 }
 
-/* Regression: a reorder object larger than the old 512-byte stack buffer must
- * NOT be silently dropped. The object below — every scalar key, with generous
- * indentation/whitespace — measures ~720 bytes (well over 512). Before the
- * span-based bound (json_object_end), the whole object was ignored and the
- * scalars/has_explicit_* flags stayed at defaults. The sibling reorder_rules
- * array carries its OWN max_wait_ms (77) that must NOT leak into the global
- * has_explicit_wait/max_wait_ms — proving the bound still stops at the object's
- * closing brace. */
+/* A reorder object over 512 bytes (~720, every scalar key) is parsed whole. The
+ * sibling reorder_rules array carries its own max_wait_ms (77), which must not
+ * leak into the global has_explicit_wait/max_wait_ms. */
 static void
 test_json_reorder_large_object_not_dropped(void)
 {
@@ -666,8 +652,7 @@ test_json_reorder_large_object_not_dropped(void)
         " \"max_wait_ms\": 77 }\n"
         "  ]\n"
         "}\n";
-    /* Pin the >512 precondition so the regression can't be neutered by a future
-     * whitespace trim that shrinks the object back under the old cliff. */
+    /* Precondition: the object must stay over 512 bytes. */
     const char *ro = strstr(json, "\"reorder\"");
     const char *brace = ro ? strchr(ro, '{') : NULL;
     const char *close = brace ? strchr(brace, '}') : NULL;
@@ -755,11 +740,9 @@ test_json_ini_parity(void)
 
 /* ──────────────── Bridge: INI file_cfg.reorder → libmqvpn config ──────────────
  *
- * The CLI path copies mqvpn_file_config_t.reorder into the platform cfg, and the
- * platform builder calls mqvpn_config_apply_reorder() to translate it into the
- * libmqvpn config via the public setters. This exercises that exact translation
- * function on a config parsed from INI, proving [Reorder]/[ReorderRule] reaches
- * the engine config (mode ON + rule present) rather than being silently ignored. */
+ * The platform builder hands the parsed reorder config to
+ * mqvpn_config_apply_reorder(); [Reorder]/[ReorderRule] from INI must reach
+ * the libmqvpn config (mode ON, rule present). */
 static void
 test_bridge_ini_reaches_libmqvpn_config(void)
 {
@@ -940,7 +923,7 @@ test_profile_preset(void)
     ASSERT_EQ_INT(cap, 9, "default_udp cap untouched");
 }
 
-/* ──────────────────── Task 2.2: finalize precedence ─────────────────────── */
+/* ──────────────────── finalize precedence ─────────────────────── */
 
 static void
 test_param_precedence(void)
@@ -1025,7 +1008,7 @@ test_resolved_cap_pow2(void)
                   "bad rule cap falls through to preset tier");
 }
 
-/* ──────────────── Task 2.3: INI per-rule params + global explicit ──────────── */
+/* ──────────────── INI per-rule params + global explicit ──────────── */
 
 static void
 test_ini_rule_profile_only_resolves_preset(void)
@@ -1134,7 +1117,7 @@ test_ini_rule_wait_zero_rejected(void)
                   "(e) resolves to preset, not 0");
 }
 
-/* ──────────────── Task 2.4: JSON per-rule + builder + bridge ──────────────── */
+/* ──────────────── JSON per-rule + builder + bridge ──────────────── */
 
 static void
 test_json_rule_params_and_parity(void)
@@ -1183,7 +1166,7 @@ test_json_global_explicit_flag(void)
 static void
 test_builder_add_rule_new_profiles(void)
 {
-    /* (c) builder accepts the new fiber_lte profile (was rejected by 0..2 guard). */
+    /* (c) builder accepts the fiber_lte profile. */
     mqvpn_config_t *cfg = mqvpn_config_new();
     if (!cfg) return;
     ASSERT_EQ_INT(mqvpn_config_add_reorder_rule(cfg, 17, 443, MQVPN_RPROF_FIBER_LTE),
@@ -1230,7 +1213,7 @@ test_bridge_struct_copy_carries_params(void)
 int
 main(void)
 {
-    /* Task 4.1 */
+    /* builder setters */
     test_builder_default_embedded();
     test_builder_set_enabled();
     test_builder_set_wait();
@@ -1241,7 +1224,7 @@ main(void)
     test_builder_add_rule();
     test_builder_add_rule_overflow();
 
-    /* Task 4.2 */
+    /* INI parsing */
     test_ini_defaults_no_section();
     test_ini_reorder_full();
     test_ini_enabled_mapping();
@@ -1273,18 +1256,18 @@ main(void)
     /* Chunk 1: profile→preset helper */
     test_profile_preset();
 
-    /* Task 2.2: finalize precedence + cap pow2 defense */
+    /* finalize precedence + cap pow2 defense */
     test_param_precedence();
     test_resolved_cap_pow2();
 
-    /* Task 2.3: INI per-rule params + global explicit flag */
+    /* INI per-rule params + global explicit flag */
     test_ini_rule_profile_only_resolves_preset();
     test_ini_global_explicit_beats_preset();
     test_ini_rule_explicit_wait();
     test_ini_rule_cap_nonpow2_rejected();
     test_ini_rule_wait_zero_rejected();
 
-    /* Task 2.4: JSON per-rule + builder guard + struct-copy bridge */
+    /* JSON per-rule + builder guard + struct-copy bridge */
     test_json_rule_params_and_parity();
     test_json_global_explicit_flag();
     test_builder_add_rule_new_profiles();

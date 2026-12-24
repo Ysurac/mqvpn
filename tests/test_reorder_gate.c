@@ -2,14 +2,12 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 /*
- * test_reorder_gate.c — unit tests for src/reorder_gate.h: the shared
- * STAMP/RAW/DROP_MTU decision (mqvpn_rgate_decide) and the PTB token-bucket
- * rate limiter (mqvpn_ptb_bucket_*, now in src/icmp.h), extracted from the
- * near-identical TUN-ingress blocks in mqvpn_client.c and mqvpn_server.c.
+ * test_reorder_gate.c — unit tests for src/reorder_gate.h: the STAMP/RAW/
+ * DROP_MTU decision (mqvpn_rgate_decide) the client and server TUN ingress
+ * share, and the PTB token bucket (mqvpn_ptb_bucket_*, src/icmp.h).
  *
- * Build: see CMakeLists.txt (test_reorder_gate target). Links reorder_tx.c
- * (for the peek mqvpn_rgate_decide wraps) + icmp.c (for the PTB packet
- * mqvpn_rgate_send_ptb emits) + log.c.
+ * Links reorder_tx.c (the peek mqvpn_rgate_decide wraps), icmp.c (the PTB
+ * mqvpn_rgate_send_ptb emits) and log.c.
  */
 #include "reorder_gate.h"
 
@@ -109,7 +107,7 @@ test_decide_no_reorder_tx_raw(void)
 }
 
 /* Peer hasn't advertised reorder support: stays RAW even with a live engine
- * and an eligible flow (§19.3/§19.4 peer gate). */
+ * and an eligible flow. */
 static void
 test_decide_peer_unsupported_raw(void)
 {
@@ -260,8 +258,7 @@ reset_cap(void)
     memset(&g_cap, 0, sizeof(g_cap));
 }
 
-/* addr_ok==0 must skip the send AND not consume a token (mirrors the
- * historical `addr_assigned && ptb_rate_allow(...)` short-circuit). */
+/* addr_ok==0 skips the send without taking a token. */
 static void
 test_send_ptb_addr_not_ok_no_token_consumed(void)
 {

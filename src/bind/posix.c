@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
-/* src/bind/posix.c — bundled POSIX transport (see include/mqvpn_bind_posix.h).
- * The ONLY place in the library, together with posix_offload.c, that issues
- * socket syscalls, apart from the Linux-only hybrid server egress lane
- * src/hybrid/tcp_egress.c (by design; the sans-I/O gate's named exclusion). */
+/* Bundled POSIX transport (see include/mqvpn_bind_posix.h). With posix_offload.c
+ * and src/hybrid/tcp_egress.c, the only library code that issues socket
+ * syscalls (the sans-I/O lint's named exclusions). */
 
 #define _GNU_SOURCE /* sendmmsg / struct mmsghdr via posix_offload.h (Linux) */
 #include "mqvpn_bind_posix.h"
@@ -26,13 +25,19 @@
 /* Allocation seam for the unit tests (NO_MEMORY constructor paths). */
 void *mqvpn_seam_calloc(size_t n, size_t sz);
 #  define BIND_CALLOC mqvpn_seam_calloc
+/* Single-datagram send seam for the unit tests (a datagram the kernel
+ * refuses); the tests' definition is the real sendto() unless armed. */
+ssize_t mqvpn_seam_sendto(int fd, const void *buf, size_t len, int flags,
+                          const struct sockaddr *to, socklen_t tolen);
+#  define BIND_SENDTO mqvpn_seam_sendto
 #else
 #  define BIND_CALLOC calloc
+#  define BIND_SENDTO sendto
 #endif
 
-/* was mqvpn_client.c SOCKET_BUF_SIZE */
+/* SO_SNDBUF/SO_RCVBUF when opts leave it 0 */
 #define BIND_POSIX_DEFAULT_SOCKBUF (7 * 1024 * 1024)
-/* was platform SOCK_BUF_SIZE */
+/* one receive, large enough for a GRO burst */
 #define BIND_POSIX_RX_BUF 65536
 /* accepted-prefix cap; the core re-offers the rest */
 #define BIND_POSIX_MAX_BATCH 32
@@ -65,12 +70,9 @@ typedef struct {
     int gso_disabled; /* sticky classifying errno; per path (one destination) */
 } bind_path_ctx_t;
 
-/* Open-addressed hash (linear probing, power-of-two capacity, backward-shift
- * deletion so no tombstones accumulate) of scopes that hit a GSO-class
- * failure. Only DISABLED scopes are stored, so scope 0 (transient) can never
- * leave an entry behind, the common case (every client fine) costs one
- * probe, and the hot path stays O(1) even when every client is
- * narrow-PMTU. Keys are never 0 (0 = empty slot). */
+/* Open-addressed hash (linear probing, backward-shift deletion) of the scopes
+ * whose GSO is disabled. Only failed scopes are stored, so the common case
+ * costs one probe. Key 0 marks an empty slot. */
 typedef struct {
     mqvpn_server_tx_scope_t scope;
     int gso_disabled;
@@ -161,9 +163,8 @@ gro_seg_len_portable(size_t len, size_t seg, size_t off)
 #endif
 }
 
-/* dont_fragment: DF on @fd. Called after the allocation and before anything
- * else touches the fd, so that any failure leaves the fd as it was. 0, or -1
- * with errno set. */
+/* Sets DF on @fd if opts ask for it. Called before anything else touches the
+ * fd, so a failure leaves it as it was. 0, or -1 with errno set. */
 static int
 bind_apply_dontfrag(int fd, const mqvpn_bind_posix_opts_t *opts)
 {
@@ -213,8 +214,7 @@ bind_common_init(bind_common_t *c, int fd, const mqvpn_bind_posix_opts_t *opts_i
     if (c->gso_allowed && !g_gso_probed) {
         g_gso_probed = 1;
         g_gso_available = mqvpn_udp_gso_probe();
-        /* Startup capability marker; only ever emitted when the policy
-         * allows GSO, so its ABSENCE with UdpGso=false stays assertable. */
+        /* Logged only when GSO is allowed: e2e asserts its absence otherwise. */
         LOG_INF("%s", g_gso_available ? MQVPN_UDP_GSO_MARKER_ENABLED
                                       : MQVPN_UDP_GSO_MARKER_UNAVAILABLE);
     }
@@ -234,10 +234,34 @@ bind_opts_valid(int fd, const mqvpn_bind_posix_opts_t *opts, void **out_ctx)
 
 /* ── TX ── */
 
-/* Send up to BIND_POSIX_MAX_BATCH datagrams; contiguous-prefix contract.
- * gso_disabled is the caller's sticky slot (per path / per scope). warned
- * (nullable) gates the fallback WARN for callers whose slot is NOT sticky
- * (server scope 0): NULL = the sticky flag itself makes the log one-shot. */
+/* The kernel dropped the datagram but the socket still works: a netfilter or
+ * eBPF verdict (EPERM), or no buffer or memory (ENOBUFS, ENOMEM). Treat it as
+ * a lost packet: as a hard error xquic would close the connection. Route and
+ * socket errors stay hard errors. */
+static int
+send_errno_drops_datagram(int e)
+{
+    return e == EPERM || e == ENOBUFS || e == ENOMEM;
+}
+
+/* Counts the dropped datagram as sent; logs only when the errno differs from
+ * the last one logged on this socket. */
+static int
+bind_send_dropped(bind_common_t *c, int e)
+{
+    if (e != c->send_errno_logged) {
+        c->send_errno_logged = e;
+        char lbl[32];
+        LOG_WRN("bind-posix: send on %s: %s, datagram dropped",
+                bind_label(c, lbl, sizeof(lbl)), strerror(e));
+    }
+    return 1;
+}
+
+/* Send up to BIND_POSIX_MAX_BATCH datagrams; returns the sent prefix length.
+ * gso_disabled is the caller's sticky slot (per path / per scope). warned makes
+ * the fallback WARN one-shot when the slot is not sticky (server scope 0);
+ * NULL otherwise. */
 static int
 bind_send(bind_common_t *c, int *gso_disabled, int *warned, const mqvpn_datagram_t *bufs,
           unsigned n, const struct sockaddr *peer, socklen_t peer_len,
@@ -248,19 +272,15 @@ bind_send(bind_common_t *c, int *gso_disabled, int *warned, const mqvpn_datagram
 #if defined(__linux__)
     int use_gso = c->gso_allowed && g_gso_available;
     if (n == 1) {
-        /* Single datagram: plain sendto(), the syscall the core issued for
-         * this case before the refactor. A run of one never carries a
-         * UDP_SEGMENT cmsg and never classifies as a GSO failure, so this is
-         * behaviourally identical to send_batch for n == 1 on every arm and
-         * keeps the syscall mix (and CPU/packet) exactly as before. */
+        /* Plain sendto(): a run of one never uses GSO. */
         ssize_t r;
         if (src && src->family) {
             r = mqvpn_udp_send_one_from(c->fd, bufs[0].data, bufs[0].len, peer, peer_len,
                                         src);
         } else {
             do {
-                r = sendto(c->fd, bufs[0].data, bufs[0].len, MSG_DONTWAIT, peer,
-                           peer_len);
+                r = BIND_SENDTO(c->fd, bufs[0].data, bufs[0].len, MSG_DONTWAIT, peer,
+                                peer_len);
             } while (r < 0 && errno == EINTR);
         }
         if (r >= 0) {
@@ -271,14 +291,10 @@ bind_send(bind_common_t *c, int *gso_disabled, int *warned, const mqvpn_datagram
         if (errno == EAGAIN || errno == EWOULDBLOCK) return MQVPN_TX_WOULD_BLOCK;
         /* too large for the interface with DF set (PMTUD): a lost packet */
         if (errno == EMSGSIZE) return 1;
-        /* Hard failure. The server logged this errno before the refactor
-         * (its single-datagram helper owned a sendto()); the client did not,
-         * because this arm carries every non-batched datagram and a dead
-         * interface would emit one line per packet. Logging only an errno
-         * that differs from the last one logged on this socket (A, B, A logs
-         * three lines) gives both sides each change of reason without the
-         * spam. */
         int e = errno;
+        if (send_errno_drops_datagram(e)) return bind_send_dropped(c, e);
+        /* Hard failure. Log only a change of errno: a dead interface fails
+         * every packet. */
         if (e != c->send_errno_logged) {
             c->send_errno_logged = e;
             char lbl1[32];
@@ -301,10 +317,7 @@ bind_send(bind_common_t *c, int *gso_disabled, int *warned, const mqvpn_datagram
      * it. Meaningful only when r == MQVPN_SEND_ERR. */
     int send_errno = errno;
     if (was_gso && *gso_disabled && !(warned && *warned)) {
-        /* One-shot per sticky slot (or per ctx for scope 0). Keeps the
-         * "udp-gso: " prefix; cannot fire when the policy disallows GSO
-         * (use_gso == 0 never sets the flag), so the Arm-B absence contract
-         * holds. */
+        /* Once per sticky slot (per ctx for scope 0); never when GSO is off. */
         if (warned) *warned = 1;
         char lbl[32];
         LOG_WRN("udp-gso: runtime GSO failure (%s), sticky fallback to sendmmsg on %s",
@@ -314,13 +327,10 @@ bind_send(bind_common_t *c, int *gso_disabled, int *warned, const mqvpn_datagram
     c->tx.tx_datagrams += tx.datagrams;
     if (r > 0) return (int)r;
     if (r == MQVPN_SEND_EAGAIN) return MQVPN_TX_WOULD_BLOCK;
-    /* The errno home for a hard batch failure: xquic's |error send mmsg| line
-     * carries none (and the client drops it), and MQVPN_TX_FAILED can
-     * escalate to a connection close. GSO-class errors are absorbed by the
-     * sticky fallback inside mqvpn_udp_send_batch, but a path whose interface
-     * is down fails here on every burst, so the same guard as the
-     * single-datagram arm applies: a line only when the errno differs from
-     * the last one logged on this socket. */
+    /* The first datagram was turned away: that one is lost. */
+    if (send_errno_drops_datagram(send_errno)) return bind_send_dropped(c, send_errno);
+    /* The only log of a hard batch errno (xquic's line has none). Log only a
+     * change of errno, as above. */
     if (send_errno != c->send_errno_logged) {
         c->send_errno_logged = send_errno;
         char errlbl[32];
@@ -336,11 +346,15 @@ bind_send(bind_common_t *c, int *gso_disabled, int *warned, const mqvpn_datagram
     for (; sent < n; sent++) {
         ssize_t r;
         do {
-            r = sendto(c->fd, bufs[sent].data, bufs[sent].len, MSG_DONTWAIT, peer,
-                       peer_len);
+            r = BIND_SENDTO(c->fd, bufs[sent].data, bufs[sent].len, MSG_DONTWAIT, peer,
+                            peer_len);
         } while (r < 0 && errno == EINTR);
         /* too large for the interface with DF set (PMTUD): a lost packet */
         if (r < 0 && errno == EMSGSIZE) continue;
+        if (r < 0 && send_errno_drops_datagram(errno)) {
+            bind_send_dropped(c, errno);
+            continue;
+        }
         if (r < 0) break;
         c->tx.tx_sends++;
         c->tx.tx_datagrams++;
@@ -381,11 +395,8 @@ bind_recv_one(bind_common_t *c, uint8_t *buf, bind_deliver_fn deliver, void *arg
                                     (struct sockaddr *)&peer, &peer_len, &seg, &drops,
                                     local);
     /* The kernel reports a wrapping 32-bit total; sum its forward steps. Since
-     * Linux 6.18 an older total can arrive after a newer one (each NUMA node
-     * reads it before taking the queue lock), so a backward step is skipped.
-     * The step is a signed 32-bit difference, which assumes fewer than 2^31
-     * drops between two datagrams read: a larger jump looks like a stale
-     * total, so it is skipped too and the baseline stays where it was. */
+     * Linux 6.18 an older total can arrive after a newer one (per-NUMA reads),
+     * so a backward step (signed 32-bit difference) is skipped. */
     int32_t d = (int32_t)(drops - c->rx_queue_last);
     if (d > 0) {
         c->rx_queue_drops += (uint32_t)d;
@@ -524,10 +535,8 @@ mqvpn_bind_posix_path_gro_errno(const void *ctx)
 static void
 bind_fill_stats(const bind_common_t *c, mqvpn_bind_posix_stats_t *out)
 {
-    /* NULL is a programming error with no sane recovery: assert.
-     * struct_size is ABI input from a possibly older caller, so it is
-     * validated, not asserted — below sizeof(uint32_t) the write-back at the
-     * end would run past a buffer that small, so return without touching it. */
+    /* NULL is a programming error. struct_size comes from a possibly older
+     * caller: below sizeof(uint32_t) even the write-back would overflow. */
     assert(c != NULL && out != NULL && "bind-posix: get_stats called with NULL");
     if (!c || !out || out->struct_size < sizeof(uint32_t)) return;
     mqvpn_bind_posix_stats_t full = {
@@ -615,17 +624,13 @@ static void
 scope_insert(bind_server_ctx_t *s, mqvpn_server_tx_scope_t scope, int gso_disabled)
 {
     if ((s->n + 1) * 2 > s->cap && scope_grow(s) < 0) {
-        /* Out of memory: degrade conservatively — GSO off for every scope
-         * from now on — rather than forgetting the failure and re-probing a
-         * known-bad path on every send. */
+        /* Out of memory: GSO off for every scope rather than retry a known-bad
+         * path on every send. */
         s->gso_disabled_all = gso_disabled;
         LOG_WRN("udp-gso: scope table allocation failed, GSO disabled for all peers");
         return;
     }
-    /* 0 is the empty-slot marker, so it can never be a key: inserting it would
-     * bump s->n while leaving the slot indistinguishable from free, inflating
-     * the load factor and truncating later probe runs. Callers gate on
-     * scope != 0; this pins that they keep doing so. */
+    /* 0 is the empty-slot marker; callers never insert it. */
     assert(scope != 0);
     size_t i = scope_hash(scope, s->cap);
     while (s->tab[i].scope)

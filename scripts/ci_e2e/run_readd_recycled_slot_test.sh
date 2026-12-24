@@ -5,13 +5,12 @@
 # slot was recycled by another path's re-add must still be re-added by the
 # recovery timer.
 #
-# add_path reuses the first fully released library slot (CLOSED_FREE) for
-# any new path, under a new handle, so once another path's re-add takes a
-# dropped path's slot, that path's old handle is gone from
-# mqvpn_client_get_paths(). The recovery timer used to retry only handles
-# the library still listed as CLOSED: such a path came back only if a link
-# or address event happened to fire after its route returned. A route
-# appearing emits no event the client listens for — the case built here.
+# add_path reuses the first fully released library slot (CLOSED_FREE) under
+# a new handle, so once another path's re-add takes a dropped path's slot,
+# the old handle is gone from mqvpn_client_get_paths(). The recovery timer
+# must still treat that path as a re-add candidate (path_readd_candidate()):
+# a route appearing emits no event the client listens for, so nothing else
+# brings it back. This test builds that case.
 #
 # Topology (three paths, configured in the order K, A, B):
 #   vpn-client-rs                 vpn-server-rs

@@ -7,14 +7,8 @@
 #
 # Phase 1 (handshake): all 8 paths reach state_label=="active" and tunnel ping
 # works.
-# Phase 2 (control API): get_status JSON is valid, n_paths reflects all 8,
-# and at least one path reports srtt_ms>0 (proves traffic flowed). Per-field
-# coverage and size bound are covered by tests/test_control_socket.c
-# at the unit level.
-#
-# rev2: consolidated from test_e2e_8paths_handshake.sh +
-#       test_e2e_control_api_8paths.sh; relies on shared helpers in
-#       bench_env_setup.sh.
+# Phase 2 (control API): get_status is valid JSON and the client's bytes_tx
+# grows under ping load. Per-field coverage is in tests/test_control_socket.c.
 #
 # Requires: root, netns support, netcat-openbsd, jq
 # Usage: sudo ./test_e2e_8paths.sh [mqvpn-binary]
@@ -47,8 +41,7 @@ for (( i=0; i<N_PATHS; i++ )); do
 done
 
 bench_start_vpn_client "$paths_arg" "$CLIENT_LOG"
-# bench_wait_tunnel only confirms path 0 + handshake (single ping to TUN
-# server). 8-path validation is covered by the control API poll below.
+# bench_wait_tunnel only proves path 0; the control API poll below checks all 8.
 bench_wait_tunnel 20
 
 # ─── Phase 1: handshake ───────────────────────────────────────────────────
@@ -86,7 +79,7 @@ else
 fi
 
 # ─── Phase 2: control API JSON shape ──────────────────────────────────────
-# Push a few packets so srtt_ms / bytes_tx fields are populated per path.
+# Push a few packets so bytes_tx grows.
 ip netns exec "$NS_CLIENT" ping -c 10 -i 0.2 -W 2 "$TUNNEL_SERVER_IP" >/dev/null 2>&1 || true
 sleep 2
 status_p2="$(bench_query_control "$CTRL_PORT" get_status)"
@@ -98,9 +91,7 @@ else
     echo "PASS: get_status response is valid JSON"
 fi
 
-# Verify traffic actually flowed during Phase 2 by checking the per-client
-# total grew. srtt_ms / per-path srtt aren't reliable here: in netns
-# localhost RTT is sub-ms and truncates to 0 in the JSON's ms field.
+# Check bytes_tx, not srtt_ms: netns RTT is sub-ms and reads 0 in ms.
 tx_p1=$(echo "$status_p1" | jq '.clients[0].bytes_tx // 0')
 tx_p2=$(echo "$status_p2" | jq '.clients[0].bytes_tx // 0')
 if [ "$tx_p2" -gt "$tx_p1" ]; then

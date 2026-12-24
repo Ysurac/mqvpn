@@ -2,22 +2,13 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 /*
- * mqvpn_sched_names.h — single source of truth for scheduler/CC
- * string<->enum mapping.
+ * mqvpn_sched_names.h — the one string<->enum table for scheduler, CC and
+ * reinjection names. Parsers and status/log formatters use these helpers.
+ * xquic-free, so code and tests that do not link xquic can include it.
  *
- * Every parser (CLI --scheduler/--cc, JSON config builder) and every
- * formatter (server status/log labels) must go through the helpers here
- * instead of hand-duplicating the string tables. This is deliberately
- * xquic-free (unlike mqvpn_scheduler.h) so it can be included from
- * xquic-independent TUs (main.c, mqvpn_config.c, mqvpn_server.c) and from
- * unit tests that don't link xquic.
- *
- * Policy that stays OUT of this table (kept at call sites, per-surface):
- *   - whether "backup_fec" is accepted depends on the XQC_ENABLE_FEC /
- *     XQC_ENABLE_XOR build flags, and main.c's CLI surface enforces that
- *     gate while mqvpn_config.c's JSON surface does not (known, intentional
- *     drift — config format is a compatibility surface, do not unify).
- *     Look up the name here first, then apply the site-specific gate.
+ * The XQC_ENABLE_FEC gate on "backup_fec" stays at the call site: the CLI
+ * (main.c) applies it, the JSON config (mqvpn_config.c) does not, and the
+ * config format is a compatibility surface, so do not unify them.
  */
 #ifndef MQVPN_SCHED_NAMES_H
 #define MQVPN_SCHED_NAMES_H
@@ -88,8 +79,7 @@ mqvpn_sched_from_name_n(const char *s, size_t len)
 }
 
 /* mqvpn_sched_to_name: canonical name for status/log use. Returns "unknown"
- * for any value outside the table, matching the pre-refactor default case
- * in mqvpn_server.c's mqvpn_scheduler_label(). */
+ * for any value outside the table. */
 static inline const char *
 mqvpn_sched_to_name(mqvpn_scheduler_t sched)
 {
@@ -187,15 +177,9 @@ case enum_val: return 1;
     }
 }
 
-/* Compile-time coverage check: this switch has no `default`, so -Wswitch
- * (built with -Werror in the project's CI sanitizer job, see AGENTS.md G11)
- * turns "a new mqvpn_scheduler_t enumerator was added to libmqvpn.h but not
- * to MQVPN_SCHED_LIST" into a build failure. Never called; exists purely for
- * the compiler to typecheck it. This is stronger than a row-count
- * _Static_assert: it checks membership in both directions (every enumerator
- * has a table row via -Wswitch, every table row names a real enumerator via
- * the case labels), not just cardinality — and the enum values themselves
- * are ABI-fixed in libmqvpn.h, so the case labels double as a pin. */
+/* Never called. With no `default`, clang's -Wswitch and the sanitizer
+ * build's -Werror fail the build when an enumerator in libmqvpn.h has no row
+ * in its list; a row naming no enumerator fails to compile. */
 static inline void
 mqvpn_sched_list_covers_enum_(mqvpn_scheduler_t sched)
 {

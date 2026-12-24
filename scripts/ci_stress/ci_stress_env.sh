@@ -42,10 +42,8 @@ TUNNEL_SERVER_IP="10.0.0.1"
 VPN_LISTEN_PORT="4433"
 CI_STRESS_LOG_LEVEL="${CI_STRESS_LOG_LEVEL:-warn}"
 
-# Optional log capture. When a caller sets these before ci_stress_start_server
-# / ci_stress_start_client, that VPN process's stdout+stderr goes to the named
-# file instead of being inherited. Only scripts that assert on log content opt
-# in (ci_stress_failover.sh); the others keep today's inline console output.
+# Optional log capture: set before ci_stress_start_server/_client to send that
+# process's output to a file instead of the console (ci_stress_failover.sh).
 CI_STRESS_SERVER_LOG="${CI_STRESS_SERVER_LOG:-}"
 CI_STRESS_CLIENT_LOG="${CI_STRESS_CLIENT_LOG:-}"
 
@@ -130,22 +128,13 @@ ci_stress_cleanup_stale() {
 
 # ── Path B route to the server ──
 
-# The server (IP_A_SERVER_ADDR) lives on Path A's subnet, so Path B reaches it
-# only through this via-route. Without it a SO_BINDTODEVICE socket on B still
-# sends (the kernel assumes the destination is on-link and the veth peer
-# answers the ARP), but the client's path re-add gate
-# (src/platform/linux/route_check.c, RTM_F_FIB_MATCH) sees no FIB route and
-# defers the re-add forever — B never comes back after its first fault.
-# Same route as the ci_e2e dual-path suites. Any script that faults Path B
-# must call this again on recovery.
+# The server is on Path A's subnet, so Path B reaches it only through this
+# via-route. Without it B still sends (on-link fallback), but the client's
+# re-add gate (src/platform/linux/route_check.c, RTM_F_FIB_MATCH) finds no
+# FIB route and B never comes back after a fault. Call again on recovery.
 #
-# `replace`, not `add`: whether the route survived the fault depends on how
-# the path was broken. An admin down flushes every route through the link,
-# but a carrier loss (peer down) keeps them and only flags them linkdown --
-# so `add` would succeed in one case and fail with EEXIST in the other.
-# `replace` states the intent ("this route must exist now") for both, which
-# is what lets callers drop the `|| true` that would otherwise hide a real
-# failure such as a missing namespace.
+# `replace`, not `add`: admin down flushes the route but carrier loss keeps
+# it, and `add` would then fail with EEXIST.
 ci_stress_add_path_b_route() {
     ip netns exec "$NS_CLIENT" ip route replace "$IP_A_SUBNET" via "$IP_B_SERVER_ADDR" \
         dev "$VETH_B0" metric 200
@@ -191,9 +180,8 @@ ci_stress_setup_netns() {
     # Verify
     ip netns exec "$NS_CLIENT" ping -c 1 -W 1 "$IP_A_SERVER_ADDR" >/dev/null
     ip netns exec "$NS_CLIENT" ping -c 1 -W 1 "$IP_B_SERVER_ADDR" >/dev/null
-    # The exact FIB query the re-add gate performs. A ping via B cannot tell
-    # the difference (the on-link fallback also answers), this can: it fails
-    # with "No route" when only the fallback would carry Path B.
+    # The FIB query the re-add gate makes; a ping cannot tell, since the
+    # on-link fallback also answers.
     ip netns exec "$NS_CLIENT" ip route get "$IP_A_SERVER_ADDR" oif "$VETH_B0" fibmatch >/dev/null
 
     echo "OK: netns created"
@@ -371,13 +359,9 @@ ci_stress_check_sanitizer() {
 # Wait until <pattern> (extended regex) appears in <log> after line
 # <start_line>. Returns 0 on match, 1 on timeout.
 #
-# G19: deliberately awk, not `tail -n +N | grep -q`. These scripts run under
-# `set -o pipefail`, where a grep that exits at its first match can SIGPIPE
-# the writer and turn a match into a spurious timeout -- the exact hazard
-# scripts/ci_e2e/e2e_lib.sh documents but does not have to handle, because no
-# consumer of that library sets pipefail. awk reads to EOF and uses no pipe
-# at all. The pattern travels through the environment so awk does not
-# reprocess its backslashes the way -v would.
+# awk, not `tail -n +N | grep -q`: under pipefail an early-exiting grep can
+# SIGPIPE the writer and turn a match into a timeout. The pattern goes through
+# the environment because -v would reprocess its backslashes.
 ci_stress_wait_log_after() {
     local log="$1" pattern="$2" start_line="$3" timeout="${4:-15}"
     local elapsed=0
@@ -438,16 +422,10 @@ ci_stress_monitor_stop() {
 
 # True when the binary under test is an ASan build.
 #
-# ASan reserves a large shadow region and quarantines freed memory instead of
-# returning it, so a sanitizer build's RSS climbs by hundreds of percent with
-# nothing leaking -- which is why the growth check below is skipped for them.
-# Leak coverage does not depend on it: LeakSanitizer still runs at exit and
-# the fd check still applies.
-#
-# Detect it from the binary, not from ASAN_OPTIONS: that variable is a tuning
-# knob rather than a marker, and a caller who simply did not export it turns a
-# clean run red for the wrong reason. The variable is still honoured as a
-# fallback for when the binary cannot be read.
+# ASan's shadow and quarantine grow RSS by hundreds of percent with no leak,
+# so the growth check below skips ASan builds (LeakSanitizer and the fd check
+# still apply). A set ASAN_OPTIONS counts as ASan; otherwise the binary is
+# checked for __asan_init, so a caller need not export ASAN_OPTIONS.
 ci_stress_is_asan_build() {
     [ -n "${ASAN_OPTIONS:-}" ] && return 0
     LC_ALL=C grep -qa "__asan_init" "$MQVPN" 2>/dev/null

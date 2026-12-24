@@ -13,10 +13,8 @@ import org.junit.Test
 
 /**
  * A destroyed tunnel (client handle 0) answers every call without a JNI
- * call: a task queued behind the cleanup that destroyed the client (a path
- * event, say) must never reach a freed pointer. Reaching NativeBridge here
- * would throw UnsatisfiedLinkError in the unit-test JVM, so "no exception"
- * is the proof.
+ * call. Reaching NativeBridge would throw UnsatisfiedLinkError on the JVM,
+ * so "no exception" is the proof.
  */
 class MqvpnTunnelTest {
     private val t = TestReflection.createDummyTunnel()

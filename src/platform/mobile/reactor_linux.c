@@ -52,13 +52,9 @@ reactor_os_wake(mqvpn_mobile_reactor_t *r)
 void
 reactor_os_consume_wake(mqvpn_mobile_reactor_t *r)
 {
-    /* A non-EFD_SEMAPHORE eventfd read returns the whole counter and resets
-     * it atomically: one read consumes every pending wake; a second one
-     * would only report EAGAIN. POLLIN was reported, so the result needs no
-     * handling: on EAGAIN there is nothing to consume, and an EINTR leaves
-     * the counter set, so the next poll() returns at once. Assigned, not
-     * cast to void: gcc's -Wunused-result (read() under _FORTIFY_SOURCE)
-     * ignores a (void) cast. */
+    /* One read resets the whole counter. The result needs no handling: an
+     * EINTR leaves the counter set, so the next poll() returns at once.
+     * Assigned, not cast to void: -Wunused-result ignores a (void) cast. */
     uint64_t v;
     ssize_t n = read(r->os_fd, &v, sizeof(v));
     (void)n;

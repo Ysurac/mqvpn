@@ -6,8 +6,8 @@
 #
 # Run only on a disposable host with systemd (a CI runner): the test installs
 # and purges packages, starts mqvpn-server on UDP 10443, changes iptables and
-# sysctls, and adds a dummy interface. The numbers in the phase names are the
-# assertion numbers of the packaging plan.
+# sysctls, adds a dummy interface, and enables an mqvpn-client@ci instance
+# that runs a sleep. The numbers in the phase names are assertion IDs.
 #
 # Usage: sudo scripts/ci_e2e/run_deb_install_test.sh DEB_DIR OLD_MQVPN_DEB
 #   DEB_DIR        the three debs of this build
@@ -27,6 +27,18 @@ CONF=/etc/mqvpn/server.conf
 CRT=/etc/mqvpn/server.crt
 KEY=/etc/mqvpn/server.key
 UNIT=mqvpn-server.service
+CLIENT=mqvpn-client@ci.service
+# More instances, none started: one enabled and masked at runtime, one linked
+# with Requires=, one enabled with a relative link, and a unit file of the
+# admin's own with an instance name.
+CLIENT_RT=mqvpn-client@ci-runtime.service
+CLIENT_RQ=mqvpn-client@ci-requires.service
+CLIENT_REL=mqvpn-client@ci-relative.service
+CLIENT_OWN=mqvpn-client@ci-own.service
+# Started, and exits with an error when stopped, as a client does whose
+# cleanup fails.
+CLIENT_FAIL=mqvpn-client@ci-fail.service
+TEMPLATE=/usr/lib/systemd/system/mqvpn-client@.service
 WORK=$(mktemp -d)
 LOG=$WORK/apt.log
 # Not under /tmp: the unit has PrivateTmp=true and would not see it.
@@ -58,6 +70,14 @@ cleanup() {
     ip link del mqvpnci0 2>/dev/null || true
     ip addr del 10.0.0.1/24 dev lo 2>/dev/null || true
     rm -rf "$WORK" "$CERT_DIR"
+    systemctl disable --now "$CLIENT" >/dev/null 2>&1 || true
+    systemctl unmask --runtime "$CLIENT_RT" >/dev/null 2>&1 || true
+    systemctl disable --runtime "$CLIENT_RT" >/dev/null 2>&1 || true
+    systemctl disable "$CLIENT_RQ" "$CLIENT_OWN" >/dev/null 2>&1 || true
+    rm -f "/etc/systemd/system/$CLIENT_OWN" "/etc/systemd/system/multi-user.target.requires/$CLIENT_RQ" \
+        "/etc/systemd/system/multi-user.target.wants/$CLIENT_REL"
+    rm -rf "/run/systemd/system/$CLIENT.d" "/run/systemd/system/$CLIENT_FAIL.d"
+    systemctl reset-failed "$CLIENT_FAIL" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -86,6 +106,35 @@ wait_active() {
 }
 is_inactive() { ! systemctl --quiet is-active "$UNIT"; }
 is_enabled() { [ "$(systemctl is-enabled "$UNIT" 2>/dev/null)" = enabled ]; }
+client_active() { systemctl --quiet is-active "$CLIENT"; }
+client_inactive() { ! client_active; }
+client_enabled() { [ "$(systemctl is-enabled "$CLIENT" 2>/dev/null)" = enabled ]; }
+# The symlinks to the client template in the .wants and .requires
+# directories, persistent and runtime.
+template_links() {
+    local link
+    for link in /etc/systemd/system/*.wants/mqvpn-client@* /etc/systemd/system/*.requires/mqvpn-client@* \
+        /run/systemd/system/*.wants/mqvpn-client@* /run/systemd/system/*.requires/mqvpn-client@*; do
+        if [ -L "$link" ] && [ "$(readlink -f "$link")" = "$TEMPLATE" ]; then echo "$link"; fi
+    done
+}
+own_enabled() { [ -L "/etc/systemd/system/multi-user.target.wants/$CLIENT_OWN" ]; }
+# After the removal: of the links to the template, only the Requires= one,
+# and the admin's own unit still enabled. Says what is wrong.
+links_after_removal() {
+    local links rc=0
+    links=$(template_links)
+    if [ "$links" != "/etc/systemd/system/multi-user.target.requires/$CLIENT_RQ" ]; then
+        echo "links to the template: ${links//$'\n'/ } (expected only the Requires= link of $CLIENT_RQ)"
+        rc=1
+    fi
+    if ! own_enabled; then
+        echo "$CLIENT_OWN is no longer enabled"
+        rc=1
+    fi
+    return "$rc"
+}
+client_pid() { systemctl show -p MainPID --value "$CLIENT"; }
 mode_is() { [ "$(stat -c %a "$1")" = "$2" ]; }
 conf_has() { grep -qxF "$1" "$CONF"; }
 auth_key() { sed -n '/^\[Auth\]/,/^\[/ s/^Key = //p' "$CONF"; }
@@ -98,6 +147,7 @@ nat_rule_count() {
 nat_rule_present() { local n; n=$(nat_rule_count) && [ "$n" -gt 0 ]; }
 nat_rule_absent() { local n; n=$(nat_rule_count) && [ "$n" -eq 0 ]; }
 log_has() { grep -qF "$1" "$LOG"; }
+log_lacks() { ! log_has "$1"; }
 # ldd -r exits 0 when it reports an undefined symbol, so read its output.
 no_undefined_symbols() { local out; out=$(ldd -r "$1" 2>&1) || return 1; ! grep -q 'undefined symbol' <<< "$out"; }
 main_pid() { systemctl show -p MainPID --value "$UNIT"; }
@@ -369,6 +419,78 @@ check "17.5: libmqvpn.a is gone" test ! -e /usr/lib/libmqvpn.a
 check "17.5: the first install of mqvpn-server starts the server" wait_active
 purge_all
 rm -f "$CONF" "$CRT" "$KEY"
+
+# ── 19: removing mqvpn stops and disables the client instances ──────────────
+
+phase "19: a reinstall (prerm upgrade) leaves a client instance running; apt-get remove mqvpn stops and disables it"
+apt_run install "$RT" || fail "apt-get install mqvpn"
+# A stand-in for a connected client: the instance runs a sleep, so the test
+# needs no server, client configuration or TUN device.
+mkdir -p "/run/systemd/system/$CLIENT.d"
+printf '%s\n' '[Service]' 'ExecStartPre=' 'ExecStart=' 'ExecStart=/bin/sleep infinity' 'ReadWritePaths=' \
+    > "/run/systemd/system/$CLIENT.d/ci.conf"
+systemctl daemon-reload
+systemctl enable --now "$CLIENT" >/dev/null 2>&1 || fail "19: systemctl enable --now $CLIENT"
+check "19: $CLIENT is enabled" client_enabled
+check "19: $CLIENT is active" client_active
+mkdir -p "/run/systemd/system/$CLIENT_FAIL.d"
+cat > "/run/systemd/system/$CLIENT_FAIL.d/ci.conf" <<'EOF'
+[Service]
+ExecStartPre=
+ExecStart=
+ExecStart=/bin/sh -c 'trap "exit 1" TERM; sleep infinity & wait'
+ReadWritePaths=
+EOF
+systemctl daemon-reload
+systemctl start "$CLIENT_FAIL" >/dev/null 2>&1 || fail "19: systemctl start $CLIENT_FAIL"
+check "19: $CLIENT_FAIL is active" systemctl --quiet is-active "$CLIENT_FAIL"
+CLIENT_PID=$(client_pid)
+apt_run install --reinstall "$RT" || fail "19: apt-get install --reinstall mqvpn"
+check "19: the reinstall left $CLIENT running" test "$(client_pid)" = "$CLIENT_PID"
+check "19: the reinstall left $CLIENT enabled" client_enabled
+systemctl enable --runtime "$CLIENT_RT" >/dev/null 2>&1 || fail "19: systemctl enable --runtime $CLIENT_RT"
+systemctl mask --runtime "$CLIENT_RT" >/dev/null 2>&1 || fail "19: systemctl mask --runtime $CLIENT_RT"
+systemctl add-requires multi-user.target "$CLIENT_RQ" >/dev/null 2>&1 \
+    || fail "19: systemctl add-requires multi-user.target $CLIENT_RQ"
+ln -s "../../../..$TEMPLATE" "/etc/systemd/system/multi-user.target.wants/$CLIENT_REL"
+printf '%s\n' '[Service]' 'ExecStart=/bin/sleep infinity' '[Install]' 'WantedBy=multi-user.target' \
+    > "/etc/systemd/system/$CLIENT_OWN"
+systemctl daemon-reload
+systemctl enable "$CLIENT_OWN" >/dev/null 2>&1 || fail "19: systemctl enable $CLIENT_OWN"
+check "19: $CLIENT, $CLIENT_RT, $CLIENT_RQ and $CLIENT_REL have one symlink each to the template" \
+    test "$(template_links | wc -l)" -eq 4
+check "19: $CLIENT_OWN is enabled" own_enabled
+apt_run remove mqvpn || fail "apt-get remove mqvpn"
+check "19: the removal stopped $CLIENT" client_inactive
+check "19: the removal said that $CLIENT_FAIL failed as it stopped" \
+    log_has "mqvpn: $CLIENT_FAIL failed as it stopped"
+check "19: the removal said nothing about $CLIENT" log_lacks "mqvpn: $CLIENT "
+check "19: the removal left only the Requires= link to the template and kept $CLIENT_OWN enabled" \
+    links_after_removal
+systemctl unmask --runtime "$CLIENT_RT" >/dev/null 2>&1 || true
+systemctl disable "$CLIENT_OWN" >/dev/null 2>&1 || true
+systemctl reset-failed "$CLIENT_FAIL" >/dev/null 2>&1 || true
+rm -rf "/run/systemd/system/$CLIENT_FAIL.d"
+rm -f "/etc/systemd/system/$CLIENT_OWN" "/etc/systemd/system/multi-user.target.requires/$CLIENT_RQ" \
+    "/etc/systemd/system/multi-user.target.wants/$CLIENT_REL"
+systemctl daemon-reload
+purge_all
+
+phase "19b: apt-get remove mqvpn under a policy-rc.d that returns 101 keeps a running client enabled"
+apt_run install "$RT" || fail "apt-get install mqvpn"
+systemctl daemon-reload
+systemctl enable --now "$CLIENT" >/dev/null 2>&1 || fail "19b: systemctl enable --now $CLIENT"
+printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
+chmod 755 /usr/sbin/policy-rc.d
+apt_run remove mqvpn || fail "apt-get remove mqvpn under policy-rc.d"
+rm -f /usr/sbin/policy-rc.d
+check "19b: $CLIENT still runs" client_active
+check "19b: $CLIENT keeps its enablement symlink" test -L "/etc/systemd/system/multi-user.target.wants/$CLIENT"
+systemctl stop "$CLIENT" >/dev/null 2>&1 || true
+rm -f "/etc/systemd/system/multi-user.target.wants/$CLIENT"
+rm -rf "/run/systemd/system/$CLIENT.d"
+systemctl daemon-reload
+purge_all
 
 echo ""
 echo "=== run_deb_install_test: PASS ==="

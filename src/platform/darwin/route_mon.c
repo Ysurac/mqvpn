@@ -4,17 +4,10 @@
 /*
  * route_mon.c — PF_ROUTE link/address monitor (Darwin Layer A)
  *
- * Everything Darwin-PF_ROUTE-specific lives here: RTM_* event parsing and
- * dispatch, the SIOCGIFMEDIA carrier probe, the timer-driven resync (xnu's
- * routing socket has no overflow signal), the scoped route probes, and the
- * small platform adapters the shared decision layer
- * (src/platform/posix/netmon_common.c) calls back into. The drop /
- * reactivate / re-add decisions themselves — previously byte-diffed
- * function by function against Linux netlink_mon.c — live once in
- * netmon_common.c.
- *
- * Split out of platform_darwin.c so the reactor skeleton there stays free
- * of PF_ROUTE types.
+ * The PF_ROUTE side: RTM_* parsing, the SIOCGIFMEDIA carrier probe, the
+ * timer-driven resync (xnu's routing socket has no overflow signal), the
+ * scoped route probes, and the adapters netmon_common.c calls. The drop /
+ * reactivate / re-add decisions live in netmon_common.c.
  */
 
 #ifdef __APPLE__
@@ -42,9 +35,7 @@
 #  include <net/if_dl.h>
 #  include <net/if_media.h> /* IFM_AVALID / IFM_ACTIVE for the carrier probe */
 #  include <net/route.h>
-/* struct if_data (embedded by value in if_msghdr) is defined in
- * <net/if_var.h>; net/if.h pulls it in on default configs — kept
- * explicit. The msghdr structs themselves live in net/if.h. */
+/* struct if_data (inside if_msghdr); net/if.h usually pulls it in. */
 #  include <net/if_var.h>
 #  include <ifaddrs.h>
 #  include <netinet/in.h>
@@ -55,10 +46,8 @@
 
 const char *const netmon_log_tag = "routemon";
 
-/* Darwin deviation from the Linux SO_BINDTODEVICE pin: IP_BOUND_IF /
- * IPV6_BOUND_IF pin by index and are family-specific. Applied after
- * bind() exactly like the startup-loop order in client_session_start (platform_darwin.c).
- */
+/* IP_BOUND_IF / IPV6_BOUND_IF pin by index, per family. Applied after
+ * bind(), as in client_session_start. */
 int
 netmon_platform_pin_socket(int fd, const char *ifname, sa_family_t af)
 {
@@ -84,11 +73,10 @@ netmon_platform_transport_create(platform_ctx_t *p, int fd, const char *ifname)
     return ctx;
 }
 
-/* #F1: the interface flap that dropped this path also flushed its scoped
- * server pin — restore it BEFORE the re-added path sends its first
- * PATH_CHALLENGE, or the challenge dies with ENETUNREACH (rationale at
- * darwin_scoped_server_pin). Best-effort: on failure keep today's behavior
- * and let xquic's challenge retransmits probe the route. */
+/* The flap that dropped this path also flushed its scoped server pin:
+ * restore it before the first PATH_CHALLENGE, or that fails with
+ * ENETUNREACH (see darwin_scoped_server_pin). Best effort: xquic's
+ * retransmits cover a failure. */
 void
 netmon_platform_pre_readd(platform_ctx_t *p, const char *ifname)
 {
@@ -98,40 +86,25 @@ netmon_platform_pre_readd(platform_ctx_t *p, const char *ifname)
 int
 netmon_platform_pre_reactivate(platform_ctx_t *p, platform_path_t *s, const char *ifname)
 {
-    /* Lesson from the Windows port: interface re-enable can renumber the ifindex,
-     * and IP_BOUND_IF/IPV6_BOUND_IF pin by index — a stale pin would
-     * silently send traffic out the wrong interface on the very fd
-     * we're about to hand back to xquic. Re-apply the pin now that the
-     * route gate (top of the shared caller) has already passed and this
-     * slot is resolved as a genuine reactivate candidate — placing it
-     * any earlier would waste a syscall + log on every poll for
-     * routeless or ineligible ifaces. If the pin fails, skip reactivate
-     * for this slot; the recovery timer / next event will retry. */
+    /* Re-enabling an interface can change its index, and the pin is by
+     * index: re-pin, or the fd sends out the wrong interface. On failure
+     * skip; the recovery timer retries. */
     sa_family_t af = (sa_family_t)p->server_addr.ss_family;
     if (darwin_pin_socket_to_iface(s->fd, ifname, af) < 0) {
         LOG_WRN("routemon: reactivate %s skipped: iface pin failed", ifname);
         return -1;
     }
 
-    /* #F1: twin of the pre-readd pin above — restore the scoped server pin
-     * before the reactivated path sends its first PATH_CHALLENGE. */
+    /* As in netmon_platform_pre_readd. */
     if (p->routing_configured) (void)darwin_scoped_server_pin(p, ifname);
     return 0;
 }
 
-/* Darwin addition (no Linux counterpart): xnu's routing socket has no
- * overflow notification (see route_resync), so the drop-capable reconcile
- * can only be timer-driven. It runs BEFORE the shared re-add/reactivate
- * scan on purpose: drops must land first so the scan re-evaluates the
- * reconciled library state — in the reverse order the scan could
- * reactivate a slot from stale pre-drop state (IFF_RUNNING does not
- * reliably track carrier on Darwin, so the scan's own gates cannot be
- * trusted to catch a carrier loss the resync exists to detect), only for
- * the resync to tear it straight back down. The static counter is
- * throttle-class state (same class as the shared layer's log debounce),
- * not a lifecycle mirror. Always returns 1: the resync may have queued
- * PATH_ABANDONs, so even a failed lib-state query in the shared caller
- * must drive the engine before re-arming. */
+/* Runs route_resync every RESYNC_EVERY_N_TICKS, before the shared re-add
+ * scan: drops must land first, or the scan could reactivate a slot whose
+ * carrier is gone (IFF_RUNNING does not track carrier reliably on Darwin).
+ * Returns 1 because the resync may have queued PATH_ABANDONs that the
+ * engine must send. */
 static void route_resync(platform_ctx_t *p); /* defined with the Layer A parsers */
 
 int
@@ -149,16 +122,12 @@ netmon_platform_pre_scan(platform_ctx_t *p)
  * IFM_ACTIVE is meaningful — media-less virtual interfaces (utun, ...)
  * and drivers that don't implement media status leave it clear.
  *
- * Returns 1 = carrier definitely down (IFM_AVALID set, IFM_ACTIVE clear),
- * 0 = carrier present, -1 = unknown (ioctl failed or media status not
- * supported). Callers must fail safe: NEVER drop a path on -1 — the same
- * doctrine as iface_has_usable_ip's -1. Per-driver IFM_AVALID/IFM_ACTIVE
- * reporting is unverified on hardware. */
+ * Returns 1 = carrier definitely down, 0 = present, -1 = unknown. Never
+ * drop a path on -1. Per-driver reporting is unverified on hardware. */
 static int
 iface_carrier_down(const char *ifname)
 {
-    /* Darwin deviation: no SOCK_CLOEXEC socket() flag — set FD_CLOEXEC
-     * post-hoc via fcntl instead. */
+    /* No SOCK_CLOEXEC on Darwin. */
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s < 0) return -1;
     fcntl(s, F_SETFD, FD_CLOEXEC);
@@ -176,37 +145,15 @@ iface_carrier_down(const char *ifname)
  *  Layer A: PF_ROUTE message parsing + reactor (canon: netlink_mon.c event layer)
  * ================================================================ */
 
-/* Round the trailing sockaddr length up to the message stride. xnu packs
- * and parses routing-socket sockaddrs with 4-byte ROUNDUP32 (see route(4)
- * consumers: network_cmds route.c, netstat); an 8-byte stride desyncs
- * parsing after any 4-aligned sockaddr length. A sa_len==0 entry advances
- * by the roundup minimum (4), preserving the infinite-loop guard. */
+/* xnu aligns routing-socket sockaddrs to 4 bytes (not 8). sa_len 0 still
+ * advances 4, so a bad message cannot loop forever. */
 #  define ROUTE_SA_ROUNDUP(a) \
       ((a) > 0 ? (1 + (((a) - 1) | (sizeof(uint32_t) - 1))) : sizeof(uint32_t))
 
-/* The shared recover_dropped_paths_cb (netmon_common.c) drives the timer;
- * Darwin's resync runs from netmon_platform_pre_scan above.
- * ----------------------------------------------------------------
- * BSD routing-socket message parsing. This is the only genuine rewrite
- * in Layer A — netlink's RTA_* attribute walk and PF_ROUTE's sockaddr
- * array are different wire formats, but both existing for the same
- * reason (extensible per-message metadata), so the walker below plays
- * the same role as nlmsg_get_ifname()/nlmsg_get_operstate() in
- * netlink_mon.c.
- * ---------------------------------------------------------------- */
-
-/* Walk the sockaddr array appended after a routing-socket message header,
- * honoring the addrs bitmask (ifam_addrs / rtm_addrs / ifm_addrs) exactly
- * like route(4) describes: bit i present <=> a sockaddr for RTAX_i follows,
- * in ascending RTAX order. Returns the sockaddr for `want_idx` (e.g.
- * RTAX_IFP, RTAX_IFA) if the bit is set and it fits within [addrs, end),
- * else NULL.
- *
- * `addrs` points at the first byte after the fixed message header; `end`
- * bounds the scan to what actually arrived (rtm_msglen), guarding against
- * walking past a truncated read. A sa_len==0 entry (permitted by the ABI
- * for a masked-but-empty slot) still advances by the roundup minimum, or a
- * pathological/corrupt message could spin this loop forever. */
+/* Walk the sockaddrs after a routing-socket header: bit i of the addrs mask
+ * means a sockaddr for RTAX_i follows, in RTAX order (route(4)). Returns
+ * the one for `want_idx` if present and wholly inside [addrs, end), else
+ * NULL. */
 static const struct sockaddr *
 route_msg_get_addr(const char *addrs, const char *end, int addrs_mask, int want_idx)
 {
@@ -216,18 +163,13 @@ route_msg_get_addr(const char *addrs, const char *end, int addrs_mask, int want_
         if ((size_t)(end - cp) < 2) break; /* not enough room for sa_len/sa_family */
         const struct sockaddr *sa = (const struct sockaddr *)(const void *)cp;
         size_t step = ROUTE_SA_ROUNDUP((int)sa->sa_len);
-        /* A truncated read can leave a declared sa_len reaching past what
-         * actually arrived; only hand back a sockaddr whose full declared
-         * span is inside the message (fail safe — caller treats NULL like
-         * "not present"). */
         if (i == want_idx) return ((size_t)(end - cp) >= (size_t)sa->sa_len) ? sa : NULL;
         cp += step;
     }
     return NULL;
 }
 
-/* RTA_IFP convenience wrapper: same walk, cast to sockaddr_dl and checked
- * for AF_LINK (the family carrying an interface name). */
+/* The RTAX_IFP sockaddr_dl (it carries the interface name), or NULL. */
 static const struct sockaddr_dl *
 route_msg_get_ifp(const char *addrs, const char *end, int addrs_mask)
 {
@@ -236,37 +178,18 @@ route_msg_get_ifp(const char *addrs, const char *end, int addrs_mask)
     return (const struct sockaddr_dl *)(const void *)sa;
 }
 
-/* Resolve an interface name for a routing-socket message: prefer the
- * message's RTA_IFP sockaddr_dl name (works even after the interface has
- * been destroyed, when if_indextoname() would fail), else fall back to
- * if_indextoname() by index. Plays the same role nlmsg_get_ifname() plays
- * for RTM_DELLINK on Linux (netlink_mon.c) — except Darwin has no
- * RTM_IFANNOUNCE to announce full interface destruction, so there is no
- * single message type where this fallback is guaranteed to matter; every
- * caller below must run it.
- *
- * `ifname_size` is taken explicitly (rather than sizeof(ifname) computed
- * in here) because this is a function, not a macro: a `char *ifname`
- * parameter has decayed from its caller's array, so sizeof(ifname) inside
- * this function would silently measure a pointer, not IFNAMSIZ. Every
- * call site passes sizeof(ifname) from its own local `char ifname[IFNAMSIZ]`
- * array, so the effective bound is identical to inlining the check.
- *
- * Returns 1 on success (ifname filled). Returns 0 if both sources failed —
- * meaning the interface is already fully gone — after running the detach
- * fallback: scan tracked slots and drop any whose iface definitely no
- * longer exists (if_nametoindex fails with ENXIO). */
+/* Interface name for a routing-socket message: the RTAX_IFP name (still
+ * valid after the interface is gone), else if_indextoname(). Darwin has no
+ * RTM_IFANNOUNCE, so this is where a vanished interface is noticed: if
+ * both fail, drop every tracked slot whose interface no longer exists and
+ * return 0. Returns 1 with ifname filled otherwise. */
 static int
 route_resolve_ifname(platform_ctx_t *p, const struct sockaddr_dl *sdl, unsigned int index,
                      char *ifname, size_t ifname_size)
 {
     if (sdl && sdl->sdl_nlen > 0 &&
         sdl->sdl_len >= offsetof(struct sockaddr_dl, sdl_data)) {
-        /* Bounded copy only — sdl_data is NOT NUL-terminated, so
-         * strcpy/strlen/%s directly on it would read past the interface
-         * name into whatever link-layer address bytes follow it. Clamp by
-         * BOTH the declared name length and how many bytes the sockaddr's
-         * own sdl_len says physically exist after the header. */
+        /* sdl_data is not NUL-terminated: clamp by sdl_nlen and sdl_len. */
         size_t avail = sdl->sdl_len - offsetof(struct sockaddr_dl, sdl_data);
         size_t n = sdl->sdl_nlen;
         if (n > avail) n = avail;
@@ -282,14 +205,9 @@ route_resolve_ifname(platform_ctx_t *p, const struct sockaddr_dl *sdl, unsigned 
     for (int i = 0; i < p->n_paths; i++) {
         const char *tracked_ifname = p->paths[i].iface;
         if (tracked_ifname[0] == '\0') continue;
-        /* Only a definite ENXIO ("no such interface") counts as gone:
-         * if_nametoindex is getifaddrs-backed on Darwin and can fail for
-         * resource reasons (ENOMEM) — such failures are correlated across
-         * slots, so treating any 0-return as "gone" could mass-drop every
-         * path at once. Unknown fails safe, the same doctrine as the -1
-         * returns of iface_has_usable_ip / iface_carrier_down. The exact
-         * errno xnu sets for a vanished interface is unverified on
-         * hardware. */
+        /* Only ENXIO means gone: if_nametoindex can also fail for resource
+         * reasons (ENOMEM), for every slot at once. That xnu reports ENXIO
+         * here is unverified on hardware. */
         errno = 0;
         if (if_nametoindex(tracked_ifname) == 0 && errno == ENXIO)
             netmon_drop_paths_by_ifname(p, tracked_ifname,
@@ -313,23 +231,11 @@ handle_rtm_newaddr(platform_ctx_t *p, const struct ifa_msghdr *ifam, const char 
         netmon_try_reactivate_by_ifname(p, ifname);
 }
 
-/* RTM_DELADDR: an address was removed while the link stayed up. NetworkManager
- * `nmcli dev disconnect`, a connection-profile switch, and DHCP lease expiry
- * all remove addresses WITHOUT toggling IFF_UP or carrier — so neither the
- * admin-down nor the carrier-loss branch of handle_rtm_newlink fires (no link
- * event at all), and the write-error path never triggers either: the device
- * is still up with a route, so sends keep succeeding into a black hole until
- * the address returns. If the removal leaves no usable source address of the
- * server's family, drop the path so the scheduler fails over immediately;
- * RTM_NEWADDR re-adds it when an address comes back.
- *
- * Only acts while the link is still up-and-running: admin down and link
- * teardown flush addresses too, and the kernel emits those RTM_DELADDRs
- * BEFORE the corresponding link event (`ip link del` -> v4 DELADDR before
- * DELLINK; v6 admin down -> DELADDR before NEWLINK). Acting on them here
- * would steal the drop from the more specific handler and misreport the
- * public reason as ADDR_REMOVED. nmcli/DHCP address loss keeps IFF_UP and
- * carrier set, so the gate never blocks the case this handler exists for. */
+/* RTM_DELADDR: an address went away while the link stayed up (e.g. DHCP
+ * lease expiry). No link event fires and sends black-hole, so drop the path
+ * if no usable address of the server's family is left; RTM_NEWADDR re-adds
+ * it. netmon_on_addr_removed acts only while the link is up and running,
+ * so an admin-down or teardown keeps its own drop reason. */
 static void
 handle_rtm_deladdr(platform_ctx_t *p, const struct ifa_msghdr *ifam, const char *addrs,
                    const char *addrs_end)
@@ -343,23 +249,13 @@ handle_rtm_deladdr(platform_ctx_t *p, const struct ifa_msghdr *ifam, const char 
     const struct sockaddr_dl *sdl = route_msg_get_ifp(addrs, addrs_end, ifam->ifam_addrs);
     if (!route_resolve_ifname(p, sdl, ifam->ifam_index, ifname, sizeof(ifname))) return;
 
-    /* Tracked / still-up-and-running / definitely-address-less gates are
-     * shared with the Linux twin. */
     netmon_on_addr_removed(p, ifname, ifa_sa->sa_family);
 }
 
-/* RTM_IFINFO: link state changed (admin flags or carrier). Maps canon's
- * handle_rtm_newlink + handle_rtm_dellink + is_carrier_loss onto Darwin's
- * single link-info message type — PF_ROUTE has no RTM_DELLINK; a fully
- * removed interface is instead caught above in route_resolve_ifname's
- * detach fallback, which returns early before this function's body runs.
- *
- * Darwin has no RFC 2863 operational-state ladder (Linux's IFLA_OPERSTATE
- * with IF_OPER_DORMANT / TESTING / UNKNOWN tiers to tolerate during a wifi
- * association) and its if_data carries no link-state field at all —
- * SIOCGIFMEDIA (IFM_AVALID/IFM_ACTIVE) is the native carrier source, so
- * the carrier branch queries it on-event instead of parsing it from the
- * message. */
+/* RTM_IFINFO: admin flags or carrier changed. PF_ROUTE has no
+ * RTM_DELLINK (a removed interface is caught in route_resolve_ifname), and
+ * the message carries no link state, so carrier is queried with
+ * SIOCGIFMEDIA. */
 static void
 handle_rtm_ifinfo(platform_ctx_t *p, const struct if_msghdr *ifm, const char *addrs,
                   const char *addrs_end)
@@ -373,10 +269,8 @@ handle_rtm_ifinfo(platform_ctx_t *p, const struct if_msghdr *ifm, const char *ad
         netmon_drop_paths_by_ifname(p, ifname, MQVPN_PLATFORM_REASON_ADMIN_DOWN);
         return;
     }
-    /* Query-on-event: whether xnu even delivers an RTM_IFINFO on a pure
-     * carrier change is unverified on hardware — if it doesn't, the
-     * periodic resync in recover_dropped_paths_cb catches the loss within
-     * RESYNC_EVERY_N_TICKS ticks. -1 (unknown, e.g. utun) never drops. */
+    /* Whether xnu sends RTM_IFINFO on a pure carrier change is unverified;
+     * if not, route_resync catches it. -1 (e.g. utun) never drops. */
     if (iface_carrier_down(ifname) == 1) {
         netmon_drop_paths_by_ifname(p, ifname, MQVPN_PLATFORM_REASON_CARRIER_LOST);
         return;
@@ -391,35 +285,17 @@ handle_rtm_ifinfo(platform_ctx_t *p, const struct if_msghdr *ifm, const char *ad
     netmon_try_reactivate_by_ifname(p, ifname);
 }
 
-/* Drop-capable periodic resync. xnu's routing socket gives no overflow
- * signal to react to: raw_input() silently discards a broadcast when
- * appending it to a full receive buffer fails (no recv-side ENOBUFS, no
- * SO_RERROR) — so unlike Linux netlink there is no event that tells us a
- * message was missed. This reconcile therefore runs periodically from
- * recover_dropped_paths_cb (every RESYNC_EVERY_N_TICKS ticks) rather than
- * on an overflow notification.
- *
- * For each tracked slot, evaluate iface-gone / admin-down / carrier-down /
- * usable-IP-lost and drop through the same netmon_drop_paths_by_ifname() path the
- * one-shot handlers above use. Re-add is intentionally NOT duplicated
- * here — the timer body's re-add/reactivate scan runs right after this in
- * the same callback, over the state this reconcile just settled.
- *
- * getifaddrs() returns one entry per interface×family (v4, v6, link) —
- * naive per-record judgment would evaluate admin state once per family
- * and could double-drop; this evaluates each tracked slot exactly once
- * with fixed per-predicate sources: presence = any entry with the slot's
- * name exists in this snapshot (definite — no separate resolver call, so
- * no correlated-failure mode); admin = the AF_LINK entry's ifa_flags;
- * carrier = SIOCGIFMEDIA via iface_carrier_down (its -1 never drops);
- * address = iface_has_usable_ip (its -1 never drops either). */
+/* Periodic drop-only resync (see netmon_platform_pre_scan). xnu silently
+ * discards routing messages on a full receive buffer, with no error to
+ * react to, so missed events are caught here. Per tracked slot, once:
+ * interface gone, admin down, carrier down, or no usable address. Re-add
+ * is left to the scan that follows. */
 static void
 route_resync(platform_ctx_t *p)
 {
     struct ifaddrs *ifa_list = NULL;
     if (getifaddrs(&ifa_list) < 0) {
-        /* Fail safe (skip entirely), but visibly: the drop backstop did
-         * not run this round; the next resync tick covers it. */
+        /* Skip this round; the next resync covers it. */
         LOG_WRN("routemon: resync skipped: getifaddrs: %s", strerror(errno));
         return;
     }
@@ -475,21 +351,14 @@ on_route_event(evutil_socket_t fd, short what, void *arg)
             if (len < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
                 break; /* drained — the normal exit */
             if (len < 0 && errno == ENOBUFS) {
-                /* Belt-and-braces: xnu is not known to ever deliver
-                 * recv-side ENOBUFS on a routing socket (raw_input drops
-                 * silently on receive-buffer overflow — the reason the
-                 * resync is timer-driven from recover_dropped_paths_cb,
-                 * and the reason the RTM_GET probe below bounds its read
-                 * with SO_RCVTIMEO instead of trusting an error). Kept in
-                 * case that ever changes: it costs nothing and would
-                 * tighten resync latency from ~15s to the event. */
+                /* xnu is not known to report ENOBUFS here; if it ever
+                 * does, resync now instead of within ~15 s. */
                 LOG_WRN("routemon: ENOBUFS on route socket, running full resync");
                 route_resync(p);
                 break;
             }
-            /* EOF (len==0) or an unexpected errno: neither should happen
-             * on a PF_ROUTE socket. Debounced so a persistently broken
-             * socket doesn't flood the log from EV_PERSIST re-fires. */
+            /* EOF or unexpected errno: should not happen. Throttled, as
+             * EV_PERSIST re-fires. */
             static unsigned int recv_err_throttle;
             if (recv_err_throttle++ % 10 == 0)
                 LOG_WRN("routemon: route socket recv failed: %s (len=%zd)",
@@ -537,10 +406,8 @@ on_route_event(evutil_socket_t fd, short what, void *arg)
         }
     }
 
-    /* Route handlers may have created/dropped paths (queuing frames such
-     * as PATH_CHALLENGE inside xquic) — drive the engine and re-arm the
-     * tick from the engine's new wakeup request, exactly as on_socket_read
-     * does. Without this the queued frames wait for an unrelated timer. */
+    /* The handlers may have queued frames (PATH_CHALLENGE): drive the
+     * engine now rather than at an unrelated timer. */
     mqvpn_client_tick(p->client);
     schedule_next_tick(p);
 }
@@ -556,12 +423,7 @@ setup_route_socket(platform_ctx_t *p)
     }
     fcntl(p->rt_fd, F_SETFD, FD_CLOEXEC);
 
-    /* Raise the receive buffer as the first line of overflow mitigation —
-     * this reduces but does not eliminate message loss under a
-     * carrier-flap storm (xnu drops silently on a full buffer, with no
-     * signal to the reader); the periodic resync driven by
-     * recover_dropped_paths_cb is the correctness backstop for whatever
-     * this doesn't catch. */
+    /* Fewer lost messages in a flap storm; route_resync catches the rest. */
     int bufsize = 256 * 1024;
     if (setsockopt(p->rt_fd, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize)) < 0)
         LOG_WRN("routemon: SO_RCVBUF failed: %s (overflow mitigation weakened)",
@@ -575,9 +437,7 @@ setup_route_socket(platform_ctx_t *p)
         return -1;
     }
 
-    /* No group subscribe/bind: PF_ROUTE delivers every RTM_* to every
-     * reader on the socket (unlike netlink's multicast groups), so there
-     * is nothing to opt into here. */
+    /* PF_ROUTE delivers every RTM_* to every reader: nothing to subscribe. */
     p->ev_route = event_new(p->eb, p->rt_fd, EV_READ | EV_PERSIST, on_route_event, p);
     if (!p->ev_route) {
         LOG_WRN("routemon: event_new failed (OOM?)");
@@ -590,51 +450,24 @@ setup_route_socket(platform_ctx_t *p)
     return 0;
 }
 
-/* FIB-level "does this iface have a route to the server" probe, used by
- * the path re-add / reactivate gates. New code (no Linux clone source —
- * route_check.c's RTM_F_FIB_MATCH netlink query has no PF_ROUTE analog;
- * read route_check.c for the contract/style this mirrors).
+/* One scoped RTM_GET (RTF_IFSCOPE + rtm_index): is there a route to `dst`
+ * via `ifindex`? An unscoped lookup would answer for whatever interface
+ * the kernel picks, not this one. Returns 1 = route, 0 = definitely none,
+ * -1 = probe failed (callers fail open).
  *
- * Uses a scoped RTM_GET (RTF_IFSCOPE + rtm_index) rather than a plain
- * destination lookup: an unscoped route-get answers with whatever
- * interface the kernel's default route table would pick, not whether
- * *this* interface can reach the server — the same "path socket bound to
- * an interface with no real route to the destination" blackhole that
- * route_check.c documents for Linux SO_BINDTODEVICE lookups.
- *
- * Returns 1 = route exists, 0 = definitely no route via this iface, -1 =
- * query mechanism failed (socket error, iface gone, ...). Callers must
- * treat -1 as PASS (fail open): an environment where the probe cannot run
- * must keep today's behavior rather than permanently blocking path
- * recovery. */
-/* One scoped RTM_GET probe: is there a route to `dst` scoped to `ifindex`?
- * Returns 1 = route exists, 0 = definitely no route via this iface, -1 =
- * query mechanism failed (fail open). Factored out of
- * iface_has_route_to_server() so that function can issue a second
- * (default-route) probe — see the fallback rationale there.
- *
- * want_default: when non-zero, append an all-zero RTA_NETMASK so the kernel
- * does a NETWORK-route lookup (matching a /0 default route) instead of a HOST
- * lookup for `dst`. A HOST lookup of 0.0.0.0 matches no route ("not in
- * table") even when a scoped default route exists; `route -nv get -ifscope
- * <if> default` emits exactly this DST+NETMASK pair (sockaddrs <DST,NETMASK,
- * IFP>), whereas a host get emits DST only (<DST,IFP>, RTF_HOST). */
+ * want_default: add an all-zero RTA_NETMASK for a network lookup that
+ * matches the scoped default route; a host lookup of 0.0.0.0 matches
+ * nothing. Same message as `route -nv get -ifscope <if> default`. */
 static int
 darwin_scoped_route_probe(unsigned int ifindex, const struct sockaddr_storage *dst,
                           int want_default)
 {
-    /* Dedicated PF_ROUTE socket per probe — never the shared event socket
-     * (p->rt_fd), which would interleave this synchronous reply with the
-     * async RTM_* broadcasts on_route_event() consumes. */
+    /* Own socket: the reply must not mix with on_route_event's stream. */
     int fd = socket(PF_ROUTE, SOCK_RAW, 0);
     if (fd < 0) return -1;
     fcntl(fd, F_SETFD, FD_CLOEXEC);
 
-    /* xnu silently drops a routing-socket reply when appending it to the
-     * receive buffer fails (unlike Linux netlink, which signals ENOBUFS),
-     * so a blocking read could hang the event-loop thread forever —
-     * precisely during the carrier-flap storms this probe runs in. Bound
-     * the wait; a timeout maps to -1 (fail open) below. */
+    /* xnu can drop the reply silently: bound the wait (timeout = -1). */
     struct timeval rcv_to = {0, 200000};
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_to, sizeof(rcv_to));
 
@@ -651,9 +484,7 @@ darwin_scoped_route_probe(unsigned int ifindex, const struct sockaddr_storage *d
      * routing socket walks appended sockaddrs by sa_len, so set it. */
     ((struct sockaddr *)(void *)req.space)->sa_len = (uint8_t)salen;
 
-    /* Unsigned so wraparound is defined. Non-atomic: assumes the platform
-     * run loop is single-threaded per process (multiple client instances
-     * in one process would need atomics here). */
+    /* Non-atomic: the run loop is single-threaded. */
     static unsigned int seq_counter = 0;
     int seq = (int)++seq_counter;
     pid_t pid = getpid();
@@ -661,10 +492,7 @@ darwin_scoped_route_probe(unsigned int ifindex, const struct sockaddr_storage *d
     size_t msglen = sizeof(struct rt_msghdr) + ROUTE_SA_ROUNDUP((int)salen);
     int addrs = RTA_DST;
     if (want_default) {
-        /* Append an all-zero netmask sockaddr (mask 0.0.0.0 == default) right
-         * after the (rounded-up) DST, and set RTA_NETMASK so the kernel does a
-         * network-route lookup that resolves through the scoped default route.
-         * addr bytes are already zero from the memset above. */
+        /* All-zero netmask after DST (zeroed by the memset). */
         struct sockaddr *nm =
             (struct sockaddr *)(void *)(req.space + ROUTE_SA_ROUNDUP((int)salen));
         nm->sa_len = (uint8_t)salen;
@@ -686,8 +514,7 @@ darwin_scoped_route_probe(unsigned int ifindex, const struct sockaddr_storage *d
     if (wn < 0) {
         int err = errno;
         close(fd);
-        /* BSD scoped route-get typically reports "no route" via write()
-         * errno rather than a reply carrying rtm_errno. */
+        /* "No route" usually comes back as the write() errno. */
         if (err == ESRCH || err == ENETUNREACH || err == EHOSTUNREACH) return 0;
         LOG_DBG("routemon: RTM_GET write errno=%d — treating as unknown "
                 "(fail open)",
@@ -695,8 +522,7 @@ darwin_scoped_route_probe(unsigned int ifindex, const struct sockaddr_storage *d
         return -1;
     }
     if (wn != (ssize_t)req.rtm.rtm_msglen) {
-        /* Short positive write: errno is stale here — never interpret it
-         * as a definite "no route". Fail open. */
+        /* Short write: errno is stale, so fail open. */
         close(fd);
         return -1;
     }
@@ -706,11 +532,8 @@ darwin_scoped_route_probe(unsigned int ifindex, const struct sockaddr_storage *d
         struct rt_msghdr rtm;
         char raw[ROUTE_BUF_SIZE];
     } rbuf;
-    /* Bounded read loop: the kernel answers this synchronous RTM_GET on
-     * the same socket, but a route socket also observes other processes'
-     * RTM_GET replies — loop a bounded number of times to find the reply
-     * matching our type+pid+seq rather than trusting the first message
-     * read. A read timeout (SO_RCVTIMEO above) breaks out with ret == -1. */
+    /* The socket also sees other processes' messages: match type+pid+seq,
+     * a bounded number of times. A timeout leaves ret == -1. */
     for (int i = 0; i < 8; i++) {
         ssize_t len = read(fd, rbuf.raw, sizeof(rbuf.raw));
         if (len < (ssize_t)sizeof(struct rt_msghdr)) break;
@@ -733,11 +556,9 @@ darwin_scoped_route_probe(unsigned int ifindex, const struct sockaddr_storage *d
     return ret;
 }
 
-/* Public gate for the path re-add / reactivate paths (callers at the top of
- * netmon_try_reactivate_by_ifname / netmon_try_readd_removed_path,
- * netmon_common.c). Returns 1 = this iface
- * can reach the server, 0 = definitely not, -1 = probe failed (callers treat
- * -1 as PASS / fail open). */
+/* Route gate for netmon_common.c's re-add / reactivate. Returns 1 = this
+ * iface can reach the server, 0 = definitely not, -1 = probe failed
+ * (callers fail open, so recovery is never blocked by a broken probe). */
 int
 iface_has_route_to_server(const char *ifname, const struct sockaddr_storage *server)
 {
@@ -747,24 +568,10 @@ iface_has_route_to_server(const char *ifname, const struct sockaddr_storage *ser
     int r = darwin_scoped_route_probe(ifindex, server, 0);
     if (r != 0) return r; /* 1 = route to server exists; -1 = probe failed (fail open) */
 
-    /* No interface-scoped route to the SPECIFIC server. On real multi-
-     * default-route macOS (e.g. Wi-Fi en0 + USB tether en5, each with its
-     * own default gateway), mqvpn pins the server /32 to a SINGLE primary
-     * gateway for split-tunnelling, so a scoped RTM_GET for the server via
-     * any OTHER interface answers ESRCH ("not in table") even when that
-     * interface has perfectly good upstream. But a multipath path socket is
-     * IP_BOUND_IF-pinned to its interface: its egress follows THAT
-     * interface's own default gateway, not the global server-route pin. So
-     * fall back to asking whether this interface has its own upstream — a
-     * scoped DEFAULT route. If it does, the bound socket can reach a public
-     * server through it and the recovered path MUST be re-addable (the HARD
-     * failover-reactivate requirement); if the interface has an address but
-     * no default route of its own, both probes return 0 and the path stays
-     * deferred exactly as before, preserving the "usable address but no
-     * route to the server" behaviour. Hardware-verified on macOS 26 (Wi-Fi +
-     * USB tether): scoped server probe via the tether → ESRCH, scoped
-     * default via the tether → its own gateway, so the recovered path
-     * re-adds instead of being trapped closed. */
+    /* The server /32 is pinned to one gateway, so a scoped lookup of the
+     * server via any other interface says ESRCH. A path socket bound to
+     * this interface uses its own default route, so accept a scoped
+     * default instead (verified on macOS 26, Wi-Fi + USB tether). */
     struct sockaddr_storage any;
     memset(&any, 0, sizeof(any));
     any.ss_family = server->ss_family;

@@ -7,22 +7,15 @@
  * iface_has_route_to_server(): FIB-level "does this iface have a route to
  * the server" probe, used by the path re-add / reactivate gates.
  *
- * Why RTM_F_FIB_MATCH and not a plain output-route lookup: for
- * oif-bound lookups (our path sockets are SO_BINDTODEVICE) the kernel
- * falls back to "Apparently, routing tables are wrong. Assume, that
- * the destination is on link" (net/ipv4/route.c) when no FIB entry
- * matches — the lookup SUCCEEDS, sendto() succeeds, and the packet is
- * silently ARP-blackholed on the local LAN. RTM_F_FIB_MATCH asks for
- * the matching FIB entry itself; the fallback synthesizes a route
- * with res->fi == NULL, so the fibmatch query fails with
- * ENETUNREACH/EHOSTUNREACH exactly when no real route (gateway OR
- * genuine on-link) exists through this interface.
+ * RTM_F_FIB_MATCH, not a plain lookup: an oif-bound lookup (path sockets use
+ * SO_BINDTODEVICE) with no FIB match falls back to "assume on link"
+ * (net/ipv4/route.c), so it succeeds and the packet is ARP-blackholed. The
+ * fibmatch query fails (ENETUNREACH/EHOSTUNREACH) exactly when no real route
+ * exists through the interface.
  *
- * Returns 1 = route exists, 0 = definitely no route via this iface,
- * -1 = query mechanism failed (socket error, pre-4.13 kernel without
- * RTM_F_FIB_MATCH, ...). Callers must treat -1 as PASS (fail open):
- * an environment where the probe cannot run must keep today's
- * behavior rather than permanently blocking path recovery.
+ * Returns 1 = route exists, 0 = no route via this iface, -1 = the query
+ * failed (socket error, kernel < 4.13). Callers treat -1 as a pass, so a
+ * probe that cannot run never blocks path recovery.
  *
  * route_dst_is_local(): would a packet to dst be delivered to this host
  * (the route the kernel picks is of type local)? That covers every
@@ -32,9 +25,8 @@
  * (the server then refuses the destination).
  */
 
-/* Deliberately does NOT include platform_internal.h: that header pulls
- * <event2/event.h>, and the standalone unit test target has no libevent
- * include path. This file needs only ifname + sockaddr_storage. */
+/* Not platform_internal.h: it pulls <event2/event.h>, and the unit test target
+ * has no libevent include path. */
 #include "log.h"
 
 #include <errno.h>

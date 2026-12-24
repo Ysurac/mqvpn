@@ -171,7 +171,7 @@ class SettingsViewModelTest {
         assertTrue(viewModel.isEditable.value)
     }
 
-    // -- autosave draft (Task 7) -------------------------------------------
+    // -- autosave draft -----------------------------------------------------
 
     @Test
     fun `draft initializes from first emission and ignores later echoes`() = runTest(testDispatcher) {
@@ -243,6 +243,15 @@ class SettingsViewModelTest {
         coVerify(exactly = 1) {
             mockRepository.save(testSettings.copy(redundantEnabled = true, redundantPorts = "443", killSwitch = true))
         }
+    }
+
+    @Test
+    fun `invalid DNS servers show an error and are not saved`() = runTest(testDispatcher) {
+        advanceUntilIdle()
+        viewModel.update { it.copy(dnsServers = "9.9.9") }
+        advanceUntilIdle()
+        assertTrue(viewModel.fieldErrors.value.containsKey("dnsServers"))
+        coVerify(exactly = 0) { mockRepository.save(any()) }
     }
 
     @Test

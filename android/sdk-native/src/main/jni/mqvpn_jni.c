@@ -6,24 +6,17 @@
  *
  * Maps NativeBridge.kt external funs to libmqvpn C API.
  *
- * Thread model: every client and reactor method (clientConnect, clientTick,
- * reactorWait, reactorAddPath, reactorFree, ...) must be called from the
- * single engine thread the Kotlin MqvpnPoller runs, with three exceptions:
- * reactorNew runs before that thread exists (the service creates the reactor
- * on the main thread, in onCreate), and reactorWake and closeFd may come from
- * any thread. There is one engine thread per service instance, and two may
- * overlap while a service is replaced — hence the locked per-client context
- * table below. Callbacks from libmqvpn fire on the client's engine thread
- * (the library is sans-I/O), so GetEnv normally succeeds;
- * AttachCurrentThread is the fallback.
+ * Threads: every client and reactor method runs on the engine thread of the
+ * Kotlin MqvpnPoller, except reactorNew (main thread, before that thread
+ * exists) and reactorWake / closeFd (any thread). Two engine threads may
+ * overlap while a service is replaced, hence the locked per-client context
+ * table. libmqvpn callbacks fire on the engine thread, so GetEnv normally
+ * succeeds.
  *
- * Transport (ABI 3): the library owns no socket. Each path fd Kotlin creates
- * is wrapped in a bundled POSIX bind ctx (send: Linux GSO/sendmmsg with the
- * sticky fallback; receive: UDP_GRO) by the reactor in src/platform/mobile/,
- * which also poll()s the fds and drains them on the engine thread inside
- * reactorWait. The TUN fd Kotlin creates goes to the same reactor
- * (reactorSetTun), which reads it in reactorWait and writes it for
- * tun_output. No packet crosses JNI in either direction.
+ * Transport (ABI 3): Kotlin creates the path fds and the TUN fd; the reactor
+ * in src/platform/mobile/ wraps each path fd in a bundled POSIX bind ctx,
+ * polls and drains all of them inside reactorWait, and writes the TUN for
+ * tun_output. No packet crosses JNI.
  */
 
 #include <jni.h>
@@ -80,30 +73,22 @@ _Static_assert(MQVPN_RPROF_CELLULAR_BOND == 3 && MQVPN_RPROF_FIBER_LTE == 4,
 _Static_assert(MQVPN_NEG_OFF == 0 && MQVPN_NEG_ON == 1 && MQVPN_NEG_REFUSED == 2,
                "negotiation: Negotiated.kt, ProviderMessage.swift");
 
-/* Android transport policy. Pushed to BOTH the core (mqvpn_config_set_udp_gso
- * in clientNew) and the bind (reactorAddPath), the way the Linux platform
- * pushes its parsed UdpGso to both, so core batching and bind GSO can never
- * split. Android is a Linux kernel: GSO/GRO engage where supported and the
- * bind falls back by itself where not. No MqvpnConfig key (no new
- * user-facing configuration in ABI 3). */
+/* Android transport policy, pushed to both the core (clientNew) and the bind
+ * (reactorAddPath) so core batching and bind GSO always agree. The bind falls
+ * back by itself where the kernel lacks GSO/GRO. No MqvpnConfig key. */
 #define ANDROID_UDP_GSO 1
 #define ANDROID_UDP_GRO 1
 
-/* Level filter of the global sink below. The library's own global level is
- * set to DEBUG once, in JNI_OnLoad, before any thread can log, and never
- * written again (it is a plain variable); the filter that follows
- * MqvpnConfig.logLevel is this atomic, stored by configSetLogLevel. Two
- * sessions that overlap while a service is replaced share it: the later
+/* Level filter of the global sink, stored by configSetLogLevel. The library's
+ * own level is a plain variable, so it is set to DEBUG once in JNI_OnLoad and
+ * this atomic does the filtering. Overlapping sessions share it: the later
  * setting wins. */
 static _Atomic int g_global_log_threshold = MQVPN_LOG_INFO;
 
-/* Global library log sink. Every mqvpn_log() line (on Android: the bind's
- * udp-gso: / udp-gro: markers and WARNs, the reactor, the hybrid lwIP glue)
- * used to go to the app process's stderr, which reaches nobody. Lines about
- * one client (the path state machine's included) go through that client's
- * log callback (jni_log) instead. Installed once in JNI_OnLoad; the tag is
- * "mqvpn" (this file's own lines keep LOG_TAG). Runs on whichever thread
- * logged; __android_log_print is thread-safe. */
+/* Logcat sink (tag "mqvpn") for library lines that belong to no client: the
+ * bind, the reactor, the hybrid lwIP glue. Per-client lines go through
+ * jni_log. Runs on whichever thread logged; __android_log_print is
+ * thread-safe. */
 static void
 jni_global_log_sink(mqvpn_log_level_t level, const char *msg, void *ctx)
 {
@@ -150,13 +135,11 @@ static jmethodID g_platform_trust_verify = NULL;
 static jclass g_byte_array_cls = NULL;
 
 /*
- * JNI context per client, looked up by the client pointer. A VpnService runs
- * one client at a time, but a service being replaced while its predecessor's
- * finalizer is still running (a stop() whose join timed out) creates the next
- * client before the previous one is destroyed; a process-wide "active
- * context" would then be freed or updated for the wrong client. Small fixed
- * table under a mutex: registered in clientNew, removed in
- * reactorClientDestroy, read by reactorSetTun.
+ * JNI context per client, keyed by the client pointer. A replacement service
+ * can create its client before the previous one (whose stop() join timed out)
+ * is destroyed, so one global "active context" would hit the wrong client.
+ * Registered in clientNew, removed in reactorClientDestroy, read by
+ * reactorSetTun.
  */
 /* A client whose destroy never runs (engine thread died) keeps its slot for
  * the process's life; a VpnService process never needs more than two. */
@@ -206,14 +189,8 @@ ctx_lookup(mqvpn_client_t *client, int take)
 }
 
 /*
- * Helper: get JNIEnv for the current thread.
- * Since all libmqvpn callbacks fire on the executor thread (which is a JNI
- * thread), GetEnv should succeed without AttachCurrentThread.
- *
- * If fallback attachment is needed (non-JNI thread), *did_attach is set to 1.
- * Caller MUST call the matching detach_if_needed*() (detach_if_needed_vm()
- * for this function; detach_if_needed() for the ctx-based wrapper below)
- * after the JNI upcall to prevent leaks.
+ * JNIEnv for the current thread, attaching it if needed (*did_attach = 1).
+ * The caller must call the matching detach_if_needed*() after the upcall.
  */
 static JNIEnv *
 get_env_vm(JavaVM *vm, int *did_attach)
@@ -252,16 +229,10 @@ detach_if_needed(jni_ctx_t *ctx, int did_attach)
 /* ─── JNI_OnLoad ─── */
 
 /*
- * Common failure path for JNI_OnLoad below: clears whatever exception is
- * pending, deletes the local refs resolved so far, and logs. Returns
- * JNI_VERSION_1_6 so the library still loads; the failure is fail-closed at
- * verify time through the NULL globals, not at load time (a JNI_ERR would
- * make System.loadLibrary throw). cls/bac may each be NULL (nothing to
- * delete yet at that step).
- *
- * Apart from the Exception*, Delete*Ref and Release* family, a JNI call
- * under a pending exception is undefined behaviour (CheckJNI aborts), so
- * every step in JNI_OnLoad checks before the next call.
+ * Failure path of JNI_OnLoad: clears the pending exception, deletes the local
+ * refs (cls/bac may be NULL) and logs. Returns JNI_VERSION_1_6 so the library
+ * still loads (JNI_ERR would make System.loadLibrary throw); the NULL globals
+ * make the verifier reject every certificate instead.
  */
 static jint
 onload_fail(JNIEnv *env, jclass cls, jclass bac, const char *step)
@@ -275,14 +246,11 @@ onload_fail(JNIEnv *env, jclass cls, jclass bac, const char *step)
 }
 
 /*
- * Resolves PlatformTrust.verify once, up front, so the per-handshake
- * verifier never does class/method lookup. Fail closed: if anything here
- * does not resolve, the three globals stay NULL and jni_cert_verify()
- * rejects every certificate (see below) rather than silently trusting.
- * g_platform_trust_verify is assigned last, on purpose: any earlier failure
- * must leave all three globals NULL, and each step below is checked with
- * ExceptionCheck before the next JNI call — never call into JNI (or Java)
- * while an exception from the previous call may still be pending.
+ * Resolves PlatformTrust.verify once so the per-handshake verifier does no
+ * lookup. Fail closed: on any failure the three globals stay NULL and
+ * jni_cert_verify() rejects every certificate. Each step checks
+ * ExceptionCheck before the next JNI call (a call under a pending exception
+ * is undefined; CheckJNI aborts).
  */
 JNIEXPORT jint
 JNI_OnLoad(JavaVM *vm, void *reserved)
@@ -492,11 +460,8 @@ jni_reconnect_scheduled(int delay_sec, void *user_ctx)
 
 /* ─── CLOCK_BOOTTIME injection ─── */
 
-/*
- * CLOCK_BOOTTIME keeps ticking during Android Doze (deep sleep), unlike
- * CLOCK_MONOTONIC which freezes. This prevents QUIC idle timeout from
- * firing all at once after Doze exit.
- */
+/* CLOCK_BOOTTIME keeps counting during Doze, where CLOCK_MONOTONIC stops, so
+ * QUIC timers see the real time slept. */
 static uint64_t
 android_clock_us(void *ctx)
 {
@@ -510,11 +475,7 @@ android_clock_us(void *ctx)
 
 #define JNI_FN(name) Java_com_mqvpn_sdk_native_1_NativeBridge_##name
 
-/*
- * NativeBridge is in package "com.mqvpn.sdk.native_".
- * JNI name mangling: underscore in "native_" → "_1", then package separator "_".
- * Result: Java_com_mqvpn_sdk_native_1_NativeBridge_<method>
- */
+/* JNI mangles the "_" in package "native_" to "_1". */
 
 /* ─── Platform certificate verifier (mqvpn_config_set_cert_verifier) ───
  *
@@ -791,7 +752,7 @@ JNI_FN(configSetAndroidClock)(JNIEnv *env, jobject thiz, jlong cfg)
                                   NULL);
 }
 
-/* configSetPlatformCaps(cfg, caps) → int — Phase 4 reserved */
+/* configSetPlatformCaps(cfg, caps) → int — reserved */
 JNIEXPORT jint JNICALL
 JNI_FN(configSetPlatformCaps)(JNIEnv *env, jobject thiz, jlong cfg, jint caps)
 {
@@ -802,7 +763,7 @@ JNI_FN(configSetPlatformCaps)(JNIEnv *env, jobject thiz, jlong cfg, jint caps)
     return MQVPN_OK; /* reserved — no-op */
 }
 
-/* configSetExecutionProfile(cfg, profile) → int — Phase 4 reserved */
+/* configSetExecutionProfile(cfg, profile) → int — reserved */
 JNIEXPORT jint JNICALL
 JNI_FN(configSetExecutionProfile)(JNIEnv *env, jobject thiz, jlong cfg, jint profile)
 {
@@ -928,19 +889,16 @@ JNI_FN(configSetHybridTcpMode)(JNIEnv *env, jobject thiz, jlong cfg, jint mode)
 /*
  * clientNew(cfg, callbackObj) → long (client handle)
  *
- * Creates a GlobalRef for callbackObj and caches all jmethodIDs.
- * The GlobalRef prevents GC from collecting the callback object.
- * It is released in reactorClientDestroy.
+ * Holds a GlobalRef on callbackObj (released in reactorClientDestroy) and
+ * caches its jmethodIDs.
  */
 JNIEXPORT jlong JNICALL
 JNI_FN(clientNew)(JNIEnv *env, jobject thiz, jlong cfg, jobject callbackObj)
 {
     (void)thiz;
 
-    /* Always install the platform verifier, before any JNI-owned state is
-     * allocated so a failure has nothing to clean up. This must stay the
-     * first real statement in the function. cfg is the mutable handle
-     * configNew() created; the jlong→pointer conversion is just that. */
+    /* Install the platform verifier first: before mqvpn_client_new copies the
+     * config, and before any JNI state exists that a failure would leak. */
     int vrc = mqvpn_config_set_cert_verifier((mqvpn_config_t *)(intptr_t)cfg,
                                              jni_cert_verify, NULL);
     if (vrc != MQVPN_OK) {
@@ -966,10 +924,8 @@ JNI_FN(clientNew)(JNIEnv *env, jobject thiz, jlong cfg, jobject callbackObj)
         return 0;
     }
 
-    /* Cache jmethodIDs — these are stable for the lifetime of the class. A
-     * failed lookup leaves NoSuchMethodError pending, and a JNI call under a
-     * pending exception is undefined behaviour (CheckJNI aborts), so each
-     * GetMethodID is checked before the next. */
+    /* A failed lookup leaves NoSuchMethodError pending, so each GetMethodID
+     * is checked before the next JNI call. */
     jclass cls = (*env)->GetObjectClass(env, callbackObj);
     const struct {
         jmethodID *mid;
@@ -1033,14 +989,10 @@ JNI_FN(clientNew)(JNIEnv *env, jobject thiz, jlong cfg, jobject callbackObj)
 /*
  * reactorClientDestroy(reactor: Long, client: Long)
  *
- * Whole-client teardown through the reactor (the destroy contract of
- * libmqvpn.h: stop polling, harvest RX totals, mqvpn_client_destroy — which
- * finalises every attached bind ctx — then forget the table), then releases
- * the GlobalRef on the callback object. Kotlin closes the path fds AFTER this
- * returns; the client handle is invalid afterwards. The only destroy entry
- * point. Without a reactor (a caller bug: the executor always owns one) the
- * client is destroyed directly, as clientNew does on its full-table path —
- * the reactor composite over an empty table — and the error is logged.
+ * The only destroy entry point. Destroys the client through the reactor
+ * (libmqvpn.h destroy contract), then drops the callback GlobalRef. Kotlin
+ * closes the path fds after this returns. Without a reactor (a caller bug)
+ * the client is destroyed directly and the error is logged.
  */
 JNIEXPORT void JNICALL
 JNI_FN(reactorClientDestroy)(JNIEnv *env, jobject thiz, jlong reactor, jlong client)
@@ -1050,10 +1002,8 @@ JNI_FN(reactorClientDestroy)(JNIEnv *env, jobject thiz, jlong reactor, jlong cli
     mqvpn_client_t *c = (mqvpn_client_t *)(intptr_t)client;
     if (!c) return;
 
-    /* Take THIS client's context out of the table before the destroy
-     * invalidates the pointer; a client created meanwhile keeps its own
-     * entry untouched. No entry means c is not a live client of this bridge
-     * (clientNew either registers a client or destroys it): leave it alone. */
+    /* Take this client's context out before the destroy invalidates the
+     * pointer. No entry means c is not a live client of this bridge. */
     jni_ctx_t *ctx = ctx_lookup(c, 1);
     if (!ctx) {
         LOGE("reactorClientDestroy: client %p unknown (already destroyed?)", (void *)c);
@@ -1092,9 +1042,8 @@ JNI_FN(clientDisconnect)(JNIEnv *env, jobject thiz, jlong client)
 /*
  * clientSetServerAddr(client, host, port) → int
  *
- * Resolves host:port to a sockaddr and calls mqvpn_client_set_server_addr().
- * Must be called before clientConnect() — xquic needs the peer address
- * before the first path can send.
+ * Resolves host:port and calls mqvpn_client_set_server_addr(). Call before
+ * clientConnect(): the first path needs the peer address to send.
  */
 JNIEXPORT jint JNICALL
 JNI_FN(clientSetServerAddr)(JNIEnv *env, jobject thiz, jlong client, jstring host,
@@ -1314,12 +1263,9 @@ JNI_FN(getStats)(JNIEnv *env, jobject thiz, jlong client)
     return arr;
 }
 
-/* Stores v in arr[idx] and drops the local reference. v is the result of a
- * boxing CallStaticObjectMethod or of NewStringUTF; the call failed if v is NULL
- * or an exception is pending (OutOfMemoryError) — a Call*Method reports failure
- * only through the exception, and its return value is then undefined. Then v is
- * neither stored nor deleted, and -1 is returned so the caller stops before its
- * next JNI call. */
+/* Stores v (a boxing call or NewStringUTF result) in arr[idx] and drops the
+ * local ref. If v is NULL or an exception is pending (v is then undefined),
+ * touches nothing and returns -1 so the caller stops before its next JNI call. */
 static int
 jni_store_element(JNIEnv *env, jobjectArray arr, jsize idx, jobject v)
 {
@@ -1642,14 +1588,10 @@ JNI_TEST_FN(nativeVerifyThrowingForTest)(JNIEnv *env, jobject thiz, jobjectArray
     return seam_marshal_and_call(env, seam_throwing_verify, env, chain, host);
 }
 
-/* nativeConfigHasPlatformVerifier(cfg): weak deletion tripwire. clientNew
- * installs the verifier on the config handle (its first statement), so
- * after a successful clientNew the handle carries jni_cert_verify. It proves
- * the install still runs, not that it runs before mqvpn_client_new copies
- * the config — that ordering is pinned by review, because the client's own
- * copy is not reachable (struct mqvpn_client_s is private to
- * mqvpn_client.c; struct mqvpn_config_s is in mqvpn_internal.h, already
- * included above). */
+/* nativeConfigHasPlatformVerifier(cfg): true when the config handle carries
+ * jni_cert_verify after clientNew. Proves the install runs, not that it runs
+ * before mqvpn_client_new copies the config: the client's copy is private to
+ * mqvpn_client.c. */
 JNIEXPORT jboolean JNICALL
 JNI_TEST_FN(nativeConfigHasPlatformVerifier)(JNIEnv *env, jobject thiz, jlong cfg)
 {

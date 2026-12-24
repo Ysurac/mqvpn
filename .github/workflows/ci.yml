@@ -39,12 +39,10 @@ jobs:
           fi
 
   build:
-    # Cache key conventions for BoringSSL / xquic / libevent-msan in this
-    # workflow and in .github/actions/: keys carry a trailing `-vN`. Bump
-    # that suffix in *every* affected job whenever you change CMake flags,
-    # configure commands, or compiler versions for the cached artifact —
-    # otherwise stale build outputs from a different configuration will be
-    # silently restored.
+    # Cache keys for BoringSSL / xquic / libevent-msan (here and in
+    # .github/actions/) end in `-vN`. Bump it in every affected job when the
+    # cached build's flags, configure or compiler change, or a stale build is
+    # restored.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -56,11 +54,8 @@ jobs:
         # A stuck mirror otherwise eats the whole job timeout.
         timeout-minutes: 5
         run: |
-          # The Azure mirror is often throttled and stalls apt for 10+ minutes.
-          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
-          sudo apt-get update
           # The build dependencies are in packaging/build-deps.control.
-          sudo apt-get -y satisfy "$(sed -n 's/^Build-Depends: *//p' packaging/build-deps.control)" iptables
+          sudo scripts/ci_apt.sh -y satisfy "$(sed -n 's/^Build-Depends: *//p' packaging/build-deps.control)" iptables
 
       - name: BoringSSL (gcc Release)
         uses: ./.github/actions/boringssl-gcc-release
@@ -146,10 +141,7 @@ jobs:
         # A stuck mirror otherwise eats the whole job timeout.
         timeout-minutes: 5
         run: |
-          # The Azure mirror is often throttled and stalls apt for 10+ minutes.
-          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
-          sudo apt-get update
-          sudo apt-get install -y cmake gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf qemu-user qemu-user-binfmt
+          sudo scripts/ci_apt.sh install -y cmake gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf qemu-user qemu-user-binfmt
 
       - name: Compute xquic SHA
         id: xqsha
@@ -256,10 +248,7 @@ jobs:
         # A stuck mirror otherwise eats the whole job timeout.
         timeout-minutes: 5
         run: |
-          # The Azure mirror is often throttled and stalls apt for 10+ minutes.
-          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
-          sudo apt-get update
-          sudo apt-get install -y cmake libevent-dev iptables conntrack clang iperf3 jq netcat-openbsd iproute2 curl python3 tcpdump nftables ethtool
+          sudo scripts/ci_apt.sh install -y cmake libevent-dev iptables conntrack clang iperf3 jq netcat-openbsd iproute2 curl python3 tcpdump nftables ethtool
 
       - name: BoringSSL and xquic (clang Debug)
         uses: ./.github/actions/boringssl-xquic-clang-debug
@@ -317,7 +306,7 @@ jobs:
               "$RUNNER_TEMP/corpus-control_dispatch" ../fuzz/corpus/control_dispatch/
 
   # Tunnel e2e under the sanitizers: clients, NAT, kill switch, PMTUD, ICMP,
-  # reconnect and connect links.
+  # reconnect, dropped sends and connect links.
   sanitizer-e2e-tunnel:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -330,10 +319,7 @@ jobs:
         # A stuck mirror otherwise eats the whole job timeout.
         timeout-minutes: 5
         run: |
-          # The Azure mirror is often throttled and stalls apt for 10+ minutes.
-          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
-          sudo apt-get update
-          sudo apt-get install -y cmake libevent-dev iptables conntrack clang iperf3 jq netcat-openbsd iproute2 curl python3 tcpdump nftables ethtool
+          sudo scripts/ci_apt.sh install -y cmake libevent-dev iptables conntrack clang iperf3 jq netcat-openbsd iproute2 curl python3 tcpdump nftables ethtool
 
       - name: BoringSSL and xquic (clang Debug)
         uses: ./.github/actions/boringssl-xquic-clang-debug
@@ -431,6 +417,12 @@ jobs:
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: sudo -E scripts/ci_e2e/run_reconnect_test.sh
 
+      - name: E2E send drop test (netns)
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: sudo -E scripts/ci_e2e/run_send_drop_test.sh
+
       - name: E2E connect link and server key pin test (netns)
         env:
           ASAN_OPTIONS: detect_leaks=1
@@ -451,10 +443,7 @@ jobs:
         # A stuck mirror otherwise eats the whole job timeout.
         timeout-minutes: 5
         run: |
-          # The Azure mirror is often throttled and stalls apt for 10+ minutes.
-          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
-          sudo apt-get update
-          sudo apt-get install -y cmake libevent-dev iptables conntrack clang iperf3 jq netcat-openbsd iproute2 curl python3 tcpdump nftables ethtool
+          sudo scripts/ci_apt.sh install -y cmake libevent-dev iptables conntrack clang iperf3 jq netcat-openbsd iproute2 curl python3 tcpdump nftables ethtool
 
       - name: BoringSSL and xquic (clang Debug)
         uses: ./.github/actions/boringssl-xquic-clang-debug
@@ -522,17 +511,11 @@ jobs:
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: sudo -E scripts/ci_e2e/run_validation_blackhole_test.sh
 
-      # The route gate's NEGATIVE suite in this recovery family: every
-      # sibling above proves drop -> successful re-add; this one proves
-      # re-add is REFUSED while the iface has an address but no route to the
-      # server, and the recycled-slot suite below re-checks that refusal. A
-      # regression that weakens that gate passes every suite but these two
-      # (no other suite checks the refusal) while re-adding paths into the
-      # kernel's assume-on-link ARP blackhole on multi-homed routers. The two
-      # are also the only suites that deliberately cover timer-driven
-      # recovery from a change (route appearing) that emits no netlink event
-      # the client listens for, and the only ones that grep the deferral log
-      # marker.
+      # The negative case: re-add is refused while the iface has an address
+      # but no route to the server (else the path lands in an ARP blackhole on
+      # multi-homed routers). With the recycled-slot suite below, the only
+      # coverage of that refusal and of timer-driven recovery when the route
+      # appears without a netlink event.
       - name: E2E route-gate re-add deferral test (netns)
         env:
           ASAN_OPTIONS: detect_leaks=1
@@ -549,6 +532,9 @@ jobs:
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: sudo -E scripts/ci_e2e/run_readd_recycled_slot_test.sh
 
+      # The only test of the reorder negotiation between client and server
+      # (advertise, echo, stamping), the INI/profile config and in-order
+      # delivery under netem; the unit tests cover the engine alone.
       - name: E2E reorder shim test (netns)
         env:
           ASAN_OPTIONS: detect_leaks=1
@@ -640,10 +626,7 @@ jobs:
         # A stuck mirror otherwise eats the whole job timeout.
         timeout-minutes: 5
         run: |
-          # The Azure mirror is often throttled and stalls apt for 10+ minutes.
-          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
-          sudo apt-get update
-          sudo apt-get install -y cmake libevent-dev iptables conntrack clang iperf3 jq netcat-openbsd iproute2 curl python3 tcpdump nftables ethtool
+          sudo scripts/ci_apt.sh install -y cmake libevent-dev iptables conntrack clang iperf3 jq netcat-openbsd iproute2 curl python3 tcpdump nftables ethtool
 
       - name: BoringSSL and xquic (clang Debug)
         uses: ./.github/actions/boringssl-xquic-clang-debug
@@ -656,14 +639,6 @@ jobs:
                 -DMQVPN_ENABLE_HYBRID_TCP_LANE=ON \
                 -DXQUIC_BUILD_DIR=../third_party/xquic/build ..
           make -j$(nproc)
-
-      # Reorder shim end to end (~30s): the unit tests cover the engine in
-      # isolation; only this suite exercises the client<->server negotiation
-      # wiring (advertise marker -> echo -> stamping) plus the INI/profile
-      # config path and in-order delivery under netem. A regression in that
-      # wiring ships a dead-on-arrival feature while every unit test stays
-      # green (that exact failure shape has happened before: an engine
-      # getter bypass masked an unwired stats field).
 
       - name: E2E control API test (netns) — control plane only
         env:
@@ -734,10 +709,7 @@ jobs:
         # A stuck mirror otherwise eats the whole job timeout.
         timeout-minutes: 5
         run: |
-          # The Azure mirror is often throttled and stalls apt for 10+ minutes.
-          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
-          sudo apt-get update
-          sudo apt-get install -y cmake iptables clang
+          sudo scripts/ci_apt.sh install -y cmake iptables clang
 
       - name: Compute xquic SHA
         id: xqsha
@@ -833,10 +805,7 @@ jobs:
         # A stuck mirror otherwise eats the whole job timeout.
         timeout-minutes: 5
         run: |
-          # The Azure mirror is often throttled and stalls apt for 10+ minutes.
-          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
-          sudo apt-get update
-          sudo apt-get install -y libevent-dev iptables iperf3 netcat-openbsd
+          sudo scripts/ci_apt.sh install -y libevent-dev iptables iperf3 netcat-openbsd
 
       - name: Download build artifacts
         uses: actions/download-artifact@v8
@@ -897,10 +866,7 @@ jobs:
         # A stuck mirror otherwise eats the whole job timeout.
         timeout-minutes: 5
         run: |
-          # The Azure mirror is often throttled and stalls apt for 10+ minutes.
-          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
-          sudo apt-get update
-          sudo apt-get install -y libevent-dev iptables
+          sudo scripts/ci_apt.sh install -y libevent-dev iptables
 
       - name: Download build artifacts
         uses: actions/download-artifact@v8
@@ -934,10 +900,7 @@ jobs:
         # A stuck mirror otherwise eats the whole job timeout.
         timeout-minutes: 5
         run: |
-          # The Azure mirror is often throttled and stalls apt for 10+ minutes.
-          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
-          sudo apt-get update
-          sudo apt-get install -y cmake libevent-dev iptables jq
+          sudo scripts/ci_apt.sh install -y cmake libevent-dev iptables jq
 
       - name: Download build artifacts
         uses: actions/download-artifact@v8
@@ -975,10 +938,7 @@ jobs:
         # A stuck mirror otherwise eats the whole job timeout.
         timeout-minutes: 5
         run: |
-          # The Azure mirror is often throttled and stalls apt for 10+ minutes.
-          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
-          sudo apt-get update
-          sudo apt-get install -y lintian
+          sudo scripts/ci_apt.sh install -y lintian
 
       - name: Download debs
         uses: actions/download-artifact@v8
@@ -995,9 +955,10 @@ jobs:
           curl -fsSL --retry 3 -o SHA256SUMS "$base/SHA256SUMS"
           grep -F '  mqvpn_0.19.2_amd64.deb' SHA256SUMS | sha256sum -c --strict
 
-      - name: lintian (advisory)
-        continue-on-error: true
-        run: lintian --no-tag-display-limit debs/*.deb
+      # packaging/lintian-overrides and packaging/server/lintian-overrides hold
+      # the tags that the debs keep on purpose.
+      - name: lintian
+        run: lintian --fail-on error,warning --tag-display-limit 0 debs/*.deb
 
       - name: Deb install, upgrade, remove and purge test
         run: sudo scripts/ci_e2e/run_deb_install_test.sh debs old-deb/mqvpn_0.19.2_amd64.deb
@@ -1021,13 +982,22 @@ jobs:
       - name: Docker image test
         run: scripts/ci_e2e/run_docker_image_test.sh mqvpn:ci
 
+  # Runs install.sh --uninstall on the runner itself, against mqvpn-client@
+  # instances that run a sleep, so keep it in its own job. It needs no build.
+  install-script-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: install.sh --uninstall with client instances
+        run: sudo scripts/ci_e2e/run_install_script_uninstall_test.sh
+
   darwin:
     name: darwin build (core libs + platform TUs + CLI, unit tests)
-    # Full Darwin build: mqvpn_lib, a real libmqvpn.dylib linked against
-    # xquic + BoringSSL, the mqvpn_darwin_platform OBJECT target for the
-    # Darwin platform TUs, the full mqvpn CLI (client mode; server mode +
-    # control_socket are intentionally not ported — see CMakeLists.txt),
-    # and the Darwin unit test binaries (run via ctest below).
+    # Full Darwin build: libmqvpn.dylib, the Darwin platform, the CLI (client
+    # only; server mode and control_socket are not ported, see CMakeLists.txt)
+    # and the Darwin unit tests.
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -1063,8 +1033,7 @@ jobs:
           cmake -DBUILD_SHARED_LIBS=0 -DCMAKE_BUILD_TYPE=Release ..
           make -j"$(sysctl -n hw.ncpu)" ssl crypto
 
-      # Deliberately not gated on the cache miss: a cache restored from before
-      # the CMAKE_BUILD_TYPE fix is exactly what this is meant to catch.
+      # Not gated on the cache miss: a restored cache is checked too.
       - name: Verify BoringSSL is an optimized build
         run: bash scripts/ci_check_bssl_optimized.sh third_party/xquic/third_party/boringssl/build
 
@@ -1085,19 +1054,16 @@ jobs:
         run: |
           cd third_party/xquic
           mkdir -p build && cd build
-          # -Wno-unknown-warning-option: xquic hardcodes -Werror plus the
-          # gcc-only -Wno-dangling-pointer for every non-MSVC compiler;
-          # AppleClang would otherwise error on the unknown warning flag
-          # (same workaround as the sanitizer job's clang xquic build).
+          # -Wno-unknown-warning-option: xquic passes the gcc-only
+          # -Wno-dangling-pointer with -Werror to every non-MSVC compiler.
           cmake -DCMAKE_BUILD_TYPE=Release \
                 $(cat "$GITHUB_WORKSPACE/scripts/xquic-cmake-flags") \
                 -DCMAKE_C_FLAGS="-Wno-unknown-warning-option" ..
           make -j"$(sysctl -n hw.ncpu)"
 
       - name: Build mqvpn (core libs + Darwin platform TUs + CLI + tests)
-        # Expect a new EGRESS "forcing OFF" WARNING here: MQVPN_ENABLE_HYBRID_TCP_EGRESS
-        # defaults ON but the EGRESS gate still blocks APPLE (server egress
-        # stays OFF on macOS by design) — cosmetic, do not "fix" it.
+        # The EGRESS "forcing OFF" WARNING is expected: server egress is off on
+        # macOS by design.
         run: |
           cmake -B build-darwin -DCMAKE_BUILD_TYPE=Debug \
             -DXQUIC_BUILD_DIR="$GITHUB_WORKSPACE/third_party/xquic/build" \
@@ -1134,14 +1100,11 @@ jobs:
       - name: Client management IPC integration test (root, permission boundary)
         run: sudo -E bash scripts/ci_e2e/run_client_mgmt_ipc_test.sh build-darwin
 
-      # The Darwin platform's transport wiring on a real runner: the client's
-      # first QUIC Initial must leave through the POSIX bind and reach a local
-      # listener, the listener's Version Negotiation reply must come back in
-      # through the bind's receive helper (the client abandons the attempt),
-      # and SIGTERM must run the whole teardown (the core prints its udp-tx
-      # line from client_destroy). No server and no utun — the handshake never
-      # completes. sudo: the client takes /var/run/mqvpn.lock and flushes its
-      # pf anchor at start.
+      # Darwin transport wiring: the client's first Initial leaves through the
+      # POSIX bind to a local listener, whose Version Negotiation reply comes
+      # back through the bind, and SIGTERM runs the full teardown (udp-tx line
+      # from client_destroy). No handshake, no utun. sudo: the client takes
+      # /var/run/mqvpn.lock and flushes its pf anchor.
       - name: Transport smoke (Initial out, Version Negotiation back in)
         run: python3 scripts/ci_transport_smoke.py --sudo --graceful build-darwin/mqvpn
 
@@ -1155,15 +1118,9 @@ jobs:
           path: build-darwin/mqvpn
           retention-days: 7
 
-      # iOS lwIP profile coverage: the only other consumer of
-      # MQVPN_LWIP_IOS_PROFILE is ios/build-ios.sh (not run in CI), so
-      # without this step every iOS-only #if branch, _Static_assert, and
-      # lwIP init.c compile-time bound is unexercised by automation — a
-      # default-profile-valid change that breaks an iOS constraint would
-      # merge green and only surface at the next local iOS build.
-      # CMAKE_EXPORT_COMPILE_COMMANDS feeds check_profile_propagation.py
-      # (an unpropagated TU takes the default branch and passes its own
-      # _Static_assert — only the compile database shows a split profile).
+      # Compiles the iOS lwIP profile (its #if branches and _Static_asserts) on
+      # the host. The compile database feeds check_profile_propagation.py: a TU
+      # that misses the profile still compiles, only the database shows it.
       - name: Build mqvpn (iOS lwIP profile) + propagation check
         run: |
           cmake -B build-darwin-ios -DCMAKE_BUILD_TYPE=Debug \
@@ -1177,26 +1134,19 @@ jobs:
             test_tcp_lane_rto -j "$(sysctl -n hw.ncpu)"
           python3 tests/check_profile_propagation.py build-darwin-ios
 
-      # Only the lane tests: check_lwip_profile_invariance preprocesses BOTH
-      # profiles from source itself (build-dir-independent), so the default
-      # tree's unfiltered ctest above already covers it — re-running it here
-      # would imply extra coverage this tree does not add.
+      # Only the lane tests: check_lwip_profile_invariance reads both profiles
+      # from source, so the default tree's ctest above already ran it.
       - name: Run iOS-profile TCP-lane tests
         run: |
           ctest --test-dir build-darwin-ios -R "test_tcp_lane" --no-tests=error --output-on-failure
 
-  # iOS: the real cross-build chain (BoringSSL -> xquic -> libmqvpn, all
-  # iphoneos/arm64 static, iOS lwIP profile) plus the Swift host tests and
-  # an UNSIGNED xcodebuild of the app + PacketTunnel extension against the
-  # staged archives. This is the only job that compiles the Swift sources and
-  # links the extension the way a device build does — the darwin job's
-  # iOS-profile step covers the C core only. Device/simulator execution
-  # stays a manual gate (needs signing + hardware).
+  # iOS: the iphoneos/arm64 cross-build (BoringSSL -> xquic -> libmqvpn), the
+  # Swift host tests and an unsigned xcodebuild of the app and PacketTunnel
+  # extension. The only job that compiles the Swift sources. Running on a
+  # device stays manual (needs signing).
   ios:
-    # macos-15, not macos-14: current xcodegen emits the Xcode 16+ project
-    # format (objectVersion 77) unconditionally — no spec option pins it
-    # back (verified against xcodegen 2.45.4) — and macos-14's default
-    # Xcode 15.4 refuses to open it ("future Xcode project file format").
+    # macos-15: xcodegen always emits the Xcode 16+ project format, which
+    # macos-14's Xcode 15.4 refuses to open.
     runs-on: macos-15
     timeout-minutes: 40
     steps:
@@ -1211,9 +1161,7 @@ jobs:
           sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | sort -V | tail -n1)"
           xcodebuild -version
 
-      # Pure-Foundation logic tests; swiftc on the macOS host, no SDK cross
-      # bits and no dependency on the caches below — run first so a Swift
-      # logic regression fails in seconds, not after the C-chain build.
+      # Host-only Swift logic tests, first so they fail before the C build.
       - name: Swift host tests
         run: bash ios/app/Tests/run-host-tests.sh
 
@@ -1225,12 +1173,9 @@ jobs:
         id: bssl-pin
         run: echo "sha=$(git -C third_party/xquic/third_party/boringssl rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
 
-      # The cached tree carries the provenance stamp that build-ios.sh's later
-      # phases verify (scripts/bssl_build_guard.sh), so a change to how that
-      # digest is computed invalidates every existing entry: on a hit the
-      # BoringSSL step below is skipped, nothing re-stamps, and the mqvpn phase
-      # fails. Bump the suffix whenever the digest definition changes — v5 is
-      # the exclusion of in-tree build dirs.
+      # The cached tree carries the provenance stamp that build-ios.sh checks
+      # (scripts/bssl_build_guard.sh). Bump the suffix when the digest
+      # definition changes, or a cache hit fails the mqvpn phase.
       - name: Cache BoringSSL (iOS arm64)
         id: bssl-ios-cache
         uses: actions/cache@v6
@@ -1262,16 +1207,15 @@ jobs:
         if: steps.xquic-ios-cache.outputs.cache-hit != 'true'
         run: ./ios/build-ios.sh xquic
 
-      # Always from scratch (the script rm -rf's its build dir for ABI
-      # consistency); also runs the iOS-profile propagation check against
-      # the REAL iphoneos build — the darwin iOS-profile step above checks the
-      # same property on a host build.
+      # Always from scratch (the script removes its build dir); also runs the
+      # iOS-profile propagation check on the real iphoneos build.
       - name: Build libmqvpn (iOS) + stage archives
         run: ./ios/build-ios.sh mqvpn
 
+      - uses: ./.github/actions/xcodegen
+
       - name: Generate Xcode project
         run: |
-          brew install xcodegen
           # CI has no signing identity: the example config's placeholder
           # DEVELOPMENT_TEAM is fine because the build below disables signing.
           cp ios/app/Config.example.xcconfig ios/app/Config.xcconfig
@@ -1321,8 +1265,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: third_party/xquic/third_party/boringssl
-          # v2: configure now passes CMAKE_BUILD_TYPE=Release (drops the
-          # dispatch-test instrumentation); the xquic key below moves with it
+          # v2: CMAKE_BUILD_TYPE=Release. The xquic key below moves with it
           # because xquic.dll links BoringSSL statically.
           key: bssl-${{ steps.bssl-pin.outputs.sha }}-windows-msvc-v2
 
@@ -1367,10 +1310,8 @@ jobs:
           cd third_party/xquic
           mkdir build
           cd build
-          # CMAKE_C_STANDARD=11: xquic's MSVC enum-truncation patch uses
-          # _Static_assert (C11), and xquic upstream targets gnu11. Without
-          # /std:c11 cl.exe falls back to its pre-C11 dialect and the
-          # _Static_assert lines fail to compile.
+          # CMAKE_C_STANDARD=11: xquic's MSVC patch uses _Static_assert, which
+          # cl.exe rejects without /std:c11.
           cmake -G "Visual Studio 17 2022" -A x64 `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_C_STANDARD=11 `
@@ -1379,11 +1320,8 @@ jobs:
           cmake --build . --config Release
 
       - name: Build mqvpn
-        # Expect a new EGRESS "forcing OFF" WARNING here: MQVPN_ENABLE_HYBRID_TCP_EGRESS
-        # defaults ON but the EGRESS gate still blocks WIN32 (server egress
-        # stays OFF on Windows by design) — cosmetic, do not "fix" it.
-        # -DMQVPN_ENABLE_HYBRID_TCP_LANE=ON is behavior-identical to omitting
-        # it (the option defaults ON) but kept explicit for self-documentation.
+        # The EGRESS "forcing OFF" WARNING is expected: server egress is off on
+        # Windows by design. LANE=ON is the default, spelled out.
         run: |
           mkdir build
           cd build
@@ -1445,15 +1383,11 @@ jobs:
       - name: Smoke-run mqvpnctl
         run: build/Release/mqvpnctl.exe --help
 
-      # The Windows platform's transport wiring on a real runner: the
-      # client's first QUIC Initial must leave through the Winsock bind and
-      # reach a local listener, and the listener's Version Negotiation reply
-      # must come back in through the bind's drain helper (the client
-      # abandons the attempt). Needs neither Wintun nor admin rights (the TUN
-      # only appears after a handshake, which never happens here). --path is
-      # mandatory on Windows: pin to the loopback interface. Stopped with
-      # TerminateProcess, so the teardown is covered by the on-machine checks
-      # instead.
+      # Windows transport wiring: the client's first Initial leaves through the
+      # Winsock bind to a local listener, whose Version Negotiation reply comes
+      # back through the bind. No handshake, so no Wintun or admin rights.
+      # --path is mandatory on Windows. TerminateProcess skips the teardown,
+      # which the on-machine checks cover.
       - name: Transport smoke (Initial out, Version Negotiation back in)
         shell: pwsh
         run: |
@@ -1525,10 +1459,8 @@ jobs:
           # An lwIP fork bump must not serve stale prebuilts.
           LWIP_SHA=$(git submodule status third_party/lwip | awk '{print $1}' | tr -d '+')
           BSSL_SHA=$(git -C third_party/xquic/third_party/boringssl rev-parse --short HEAD)
-          # Prebuilts must be compiled by the SAME NDK the JNI wrapper links
-          # with (gradle's ndkVersion pin, single source of truth) — and the
-          # cache key must carry it, or a runner-default NDK bump silently
-          # serves archives built by a different toolchain.
+          # The key carries gradle's ndkVersion pin: the prebuilts must come
+          # from the NDK the JNI wrapper links with.
           NDK_VERSION=$(sed -n 's/^[[:space:]]*ndkVersion = "\(.*\)"$/\1/p' android/sdk-native/build.gradle.kts)
           test -n "$NDK_VERSION" || { echo "ndkVersion pin not found"; exit 1; }
           echo "ndk-version=${NDK_VERSION}" >> "$GITHUB_OUTPUT"
@@ -1601,15 +1533,10 @@ jobs:
             android/sdk-native/build/reports/tests/
           retention-days: 7
 
-  # Instrumented (androidTest) run on an x86_64 emulator. This is the only
-  # place the JNI boundary is executed in CI: assembleDebug + JVM `test`
-  # never load libmqvpn_jni.so, so a Kotlin external fun <-> C JNI_FN drift
-  # or a missing native symbol ships undetected without this job
-  # (ReorderJniSmokeTest resolves the externals against the real .so;
-  # sdk-core's TunnelCallbacksJniTest runs the upcalls against the real
-  # TunnelCallbacks interface).
-  # Builds its own x86_64 prebuilts (the release ABI is arm64-v8a only);
-  # sdk-native reads -PmqvpnAbiFilters so release/F-Droid stay arm64-only.
+  # androidTest on an x86_64 emulator: the only CI job that loads
+  # libmqvpn_jni.so, so it catches Kotlin/JNI signature drift and missing
+  # native symbols. Builds its own x86_64 prebuilts; -PmqvpnAbiFilters keeps
+  # release and F-Droid arm64-only.
   android-emulator:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -1685,9 +1612,8 @@ jobs:
           sudo udevadm trigger --name-match=kvm
 
       - name: Instrumented tests (x86_64 emulator)
-        # Community action — pinned to a commit SHA (not the mutable v2 tag):
-        # it runs arbitrary code on the runner, and although this job holds
-        # no secrets, an upstream compromise could poison the prebuilt cache.
+        # Community action pinned to a SHA: a compromised tag could poison the
+        # prebuilt cache.
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           api-level: 30
@@ -1750,16 +1676,18 @@ jobs:
       - name: Run check_line_refs.sh
         run: bash scripts/lint/check_line_refs.sh
 
+  lint-fake-xquic-coverage:
+    name: Lint - fake xquic covers the MBT's xquic calls
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run check_fake_xquic_coverage.sh
+        run: bash scripts/lint/check_fake_xquic_coverage.sh
+
   hybrid-e2e:
-    # Hybrid TCP-lane end-to-end suites (H1, H2, backpressure, own-address
-    # ACL; H2 incl. iperf3 throughput ratios + a netem multipath-aggregation
-    # test). Runs in a
-    # dedicated NON-sanitized job on purpose: the throughput assertions are
-    # unreliable under ASan on shared runners (same reason the control-API
-    # e2e skips its data-plane phases in the sanitizer-e2e-control job). Reuses
-    # the same clang-Debug BoringSSL/xquic cache artifacts as the sanitizer jobs.
-    # Split in two shards of similar length that run in parallel; the H2
-    # script's HYBRID_H2_PHASES selects each shard's half of the suite.
+    # Hybrid TCP-lane e2e (H1, H2, backpressure, own-address ACL). Not
+    # sanitized: the H2 throughput checks are unreliable under ASan. Two
+    # parallel shards; HYBRID_H2_PHASES picks each shard's half.
     strategy:
       fail-fast: false
       matrix:
@@ -1783,10 +1711,7 @@ jobs:
         # A stuck mirror otherwise eats the whole job timeout.
         timeout-minutes: 5
         run: |
-          # The Azure mirror is often throttled and stalls apt for 10+ minutes.
-          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
-          sudo apt-get update
-          sudo apt-get install -y cmake libevent-dev iptables conntrack clang iperf3 jq netcat-openbsd curl python3
+          sudo scripts/ci_apt.sh install -y cmake libevent-dev iptables conntrack clang iperf3 jq netcat-openbsd curl python3
 
       - name: BoringSSL and xquic (clang Debug)
         uses: ./.github/actions/boringssl-xquic-clang-debug
@@ -1799,15 +1724,10 @@ jobs:
                 -DXQUIC_BUILD_DIR=../third_party/xquic/build ..
           make -j$(nproc)
 
-      # Release build for the throughput phase ONLY. The functional suite must
-      # stay Debug (Release defines NDEBUG and silently no-ops assert()), but
-      # Test 2 gates the RATIO of two code paths and that ratio is dominated by
-      # -O0 codegen: on one tree it reads 19.5-24.4 % under clang -O0 and
-      # 9.0-9.1 % under clang -O3 (gcc: 14.6-15.1 % vs -1.1-3.8 %). Gating the
-      # Debug build measured the compiler, and sat close enough to the 20 %
-      # threshold to flip on noise. Only mqvpn+lwIP are rebuilt here — xquic
-      # stays the cached Debug build, so these are ratio numbers, not shipping
-      # throughput.
+      # Release build for the throughput phase only (the functional suite stays
+      # Debug for assert()). Test 2 gates a ratio of two code paths that -O0
+      # skews by over 10 points, near the 20 % threshold. xquic stays the cached
+      # Debug build, so the numbers are ratios, not shipping throughput.
       - name: Build mqvpn (clang, Release — throughput phase)
         if: matrix.shard == 'singlepath'
         run: |
@@ -1841,12 +1761,8 @@ jobs:
         run: sudo -E tests/test_e2e_hybrid_backpressure.sh build/mqvpn
 
   hybrid-egress-off:
-    # Pins the LANE=ON / EGRESS=OFF build shape (client TCP lane compiled
-    # in, server-side TCP egress compiled out) — the shape the darwin job
-    # now builds, and the Windows/Android ports will build once they land —
-    # plus a plain LANE=OFF configure-compatibility check. Reuses the same
-    # clang-Debug BoringSSL/xquic cache artifacts as the hybrid-e2e and
-    # sanitizer jobs.
+    # Pins the LANE=ON / EGRESS=OFF build shape (client TCP lane in, server
+    # egress out, as on macOS and Windows) plus a LANE=OFF configure check.
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -1858,10 +1774,7 @@ jobs:
         # A stuck mirror otherwise eats the whole job timeout.
         timeout-minutes: 5
         run: |
-          # The Azure mirror is often throttled and stalls apt for 10+ minutes.
-          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
-          sudo apt-get update
-          sudo apt-get install -y cmake libevent-dev iptables conntrack clang iperf3 jq netcat-openbsd curl python3
+          sudo scripts/ci_apt.sh install -y cmake libevent-dev iptables conntrack clang iperf3 jq netcat-openbsd curl python3
 
       - name: BoringSSL and xquic (clang Debug)
         uses: ./.github/actions/boringssl-xquic-clang-debug
@@ -1872,9 +1785,8 @@ jobs:
           cmake -B build-laneoff -DMQVPN_ENABLE_HYBRID_TCP_LANE=OFF \
                 -DXQUIC_BUILD_DIR="$GITHUB_WORKSPACE/third_party/xquic/build" \
                 2>&1 | tee laneoff.log
-          # The "forcing OFF" CMake WARNING below is EXPECTED output —
-          # the spec asserts the downgrade; do not "fix" it away.
-          # non-quiet grep is intentional: echoes the gates line into the CI log as evidence
+          # The "forcing OFF" warning is expected. The first grep is not -q so
+          # the gates line shows in the log.
           grep "mqvpn hybrid gates: LANE_BUILD=OFF EGRESS_BUILD=OFF" laneoff.log
           grep -q "forcing OFF" laneoff.log
 
@@ -1888,8 +1800,7 @@ jobs:
       - name: ctest (egress-off shape)
         run: |
           ctest --test-dir build --output-on-failure
-          # rename guard: the absence check below goes vacuous if the
-          # target is ever renamed — keep the name pinned to the source.
+          # Fails if the target is renamed, which would make the check vacuous.
           grep -q test_tcp_egress CMakeLists.txt
           if ctest --test-dir build -N | grep -q test_tcp_egress; then
             echo "test_tcp_egress must not register in egress-off builds"; exit 1
@@ -1897,11 +1808,8 @@ jobs:
 
       - name: Structural assert — no egress module in the binary (pins the HTTP-501 fallback)
         run: |
-          # Vacuousness guard (a both-ON build would prove these symbols
-          # exist, but we avoid a second CI build; instead pin the patterns
-          # to the source): the grep patterns must keep matching real
-          # source — if tcp_egress is ever renamed, this fails and forces
-          # the patterns below to be updated with it.
+          # The patterns must still match the source, or the absence checks
+          # below pass vacuously after a rename.
           test -f src/hybrid/tcp_egress.c
           grep -q svr_tcp_egress src/hybrid/tcp_egress.c
           test -f build/libmqvpn.a

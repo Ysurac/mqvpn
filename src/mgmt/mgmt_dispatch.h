@@ -126,11 +126,10 @@ void mgmt_fmt_utc_ms(uint64_t ms, char *buf, size_t len);
 /* Handle one request line (no LF). 0 = *out holds one reply line (malloc'd,
  * LF-terminated); 1 = notification, no reply (*out untouched); -1 = even the
  * INTERNAL_ERROR line could not be allocated. *err_code = the reply's error code (0 for a
- * result). Never crashes. Runs core->control's flush first, whatever the line holds, so
- * a reply is queued on the caller's connection before the work its request scheduled
- * runs: on one connection it precedes every event the request causes, but it is not
- * guaranteed to arrive before the start. The _ex table, when not NULL, is used instead of
- * the core's. */
+ * result). First flushes work scheduled by earlier requests, so this reply is queued
+ * before its own work runs and precedes every event the request causes on this
+ * connection (it may still reach the peer after the start). The _ex table, when not
+ * NULL, replaces the core's. */
 int mgmt_dispatch_line(mgmt_core_t *core, mgmt_conn_state_t *conn, const char *line,
                        size_t len, mgmt_line_t *out, int *err_code);
 int mgmt_dispatch_line_ex(const mgmt_method_t *table, size_t n_methods, mgmt_core_t *core,

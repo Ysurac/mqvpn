@@ -13,10 +13,9 @@ PATH_B_CLIENT_IP=192.168.20.1
 PATH_B_SERVER_IP=192.168.20.2
 TUN_SERVER_IP=10.0.0.1
 
-# C3 burst-loss shaping — single source of truth for BOTH tiers (drift
-# between tier 1 and tier 2 would silently corrupt the C3 comparison).
+# C3 burst-loss shaping, shared by both tiers so their C3 stays comparable.
 # Default: p=2% good→bad, r=40% bad→good, 70% loss in bad state, 0.1% in
-# good → mean loss ≈ 3.3%, expected burst length 2.5 pkts (see spec).
+# good → mean loss ≈ 3.3%, expected burst length 2.5 pkts.
 # SRT_BENCH_GEMODEL overrides the four gemodel parameters for severity
 # sweeps, e.g. SRT_BENCH_GEMODEL="4% 30% 80% 0.5%" (mean ≈ 10%).
 GEMODEL="loss gemodel ${SRT_BENCH_GEMODEL:-2% 40% 70% 0.1%}"
@@ -104,11 +103,9 @@ generate_cert() {
 # VPN_SERVER_SCHED overrides the server's scheduler (default: <scheduler>).
 # SRT_BENCH_CLIENT_LOG sets the client's --log-level (default info; debug
 # exposes xquic's per-path state, e.g. path_bw, at a cost in log volume).
-# SRT_BENCH_REORDER=on enables the tunnel reorder shim on both sides.
-# Default OFF: under sustained real loss the shim head-of-line blocks on
-# gaps that will never fill (measured 87-93% stream loss vs ~1% without);
-# SRT-layer reordering tolerance (lossmaxttl) covers the multipath
-# reordering instead, inside SRT's existing latency buffer.
+# SRT_BENCH_REORDER=on enables the tunnel reorder shim on both sides. Off by
+# default: under real loss it blocks on gaps that never fill (87-93% stream
+# loss vs ~1%); SRT's lossmaxttl absorbs the reordering instead.
 run_vpn() {
     local scheduler="$1"; shift
     local path_args=()
@@ -123,8 +120,7 @@ run_vpn() {
         client_conf+=$'[Reorder]\nEnabled = true\n'
     fi
     # VPN_REINJ=<mode> sets [Multipath] Reinjection on the client only (no CLI
-    # flag exists): the client is the SRT sender, and a phone would enable it
-    # in its own config while the shared server keeps the default.
+    # flag): the client is the SRT sender, the shared server keeps the default.
     # VPN_REINJ=redundant sets Redundant = true instead (RedundantPorts from
     # SRT_BENCH_RED_PORTS when set).
     local reinj="${VPN_REINJ:-off}"
@@ -218,12 +214,10 @@ set_path_a() {
 }
 
 # flap_path_a <down-s> <period-s> <duration-s> <rate> <netem> — blackhole
-# path A for <down-s> out of every <period-s> (a carrier dropout / handover),
-# first outage <period-s minus down-s> in, for as many whole periods as fit
-# in <duration-s>. Returns with path A restored, so the caller waits for it
-# instead of killing it: a kill would orphan an in-flight tc that could
-# re-apply the outage after the caller's restore. Nonzero on any tc failure,
-# possibly mid-outage.
+# path A for <down-s> at the end of every <period-s>, for as many whole
+# periods as fit in <duration-s>. Returns with path A restored; wait for it,
+# do not kill it (an orphaned tc could re-apply the outage). Nonzero on any
+# tc failure, possibly mid-outage.
 flap_path_a() {
     local down="$1" period="$2" duration="$3" rate="$4" netem="$5" t
     for (( t = period; t <= duration; t += period )); do
@@ -255,11 +249,9 @@ kill_vpn() {
 }
 
 # ---- stats CSV helpers -------------------------------------------------
-# srt-xtransmit stats CSVs differ across versions: some expose cumulative
-# "<col>Total" columns, some only per-interval "<col>".  csv_metric prefers
-# the Total column's last value and falls back to summing the interval
-# column.  Reads to EOF (no grep -q / head early-exit: avoids SIGPIPE
-# false failures under pipefail).
+# srt-xtransmit versions differ: some have cumulative "<col>Total" columns,
+# some only per-interval "<col>". csv_metric takes the Total column's last
+# value or sums the interval column. Reads to EOF (no SIGPIPE under pipefail).
 # usage: csv_metric <file> <column>   e.g. csv_metric rcv.csv pktRcvDrop
 csv_metric() {
     local file="$1" col="$2"

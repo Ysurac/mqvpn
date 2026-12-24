@@ -7,15 +7,10 @@
  * (src/platform/darwin/dns.c), declared in posix/dns.h.
  *
  * Format: "<service>\t<server1> <server2> ...\n"; value "Empty" = unset.
- * Runs unprivileged: both functions are pure buffer-to-buffer formatters,
- * no networksetup(8) invocation, no filesystem I/O.
+ * Both functions are pure buffer formatters, so this runs unprivileged.
  *
- * parse_line's trailing-newline contract (verified against the darwin/
- * dns.c implementation): it strips trailing '\n'/'\r' if present but does
- * NOT require one — a line without a trailing newline parses identically
- * to one with it. This matters because the last line of a backup file
- * written without a final newline (or a line handed in already
- * newline-stripped by a caller) must still round-trip.
+ * parse_line strips a trailing '\n'/'\r' but does not require one, so the
+ * last line of a file without a final newline still round-trips.
  */
 #include "dns.h"
 #include <stdio.h>
@@ -140,15 +135,10 @@ main(void)
         ASSERT_EQ_INT(rc, -1, "format-buffer-too-small");
     }
 
-    /* parse: empty servers field ("Wi-Fi\t\n") -> ACCEPTED with
-     * servers="". This pins the CURRENT implementation behavior: the tab
-     * is present and the service is non-empty, so the (newline-stripped)
-     * empty value passes the length checks. Note the writer side never
-     * produces this line — a service with no DNS is recorded as the
-     * literal "Empty" — so an empty field only appears in a hand-edited
-     * or corrupted backup. If it ever reaches restore, it would become an
-     * empty networksetup argument (hardware-verify item: what
-     * `networksetup -setdnsservers <svc> ""` actually does). */
+    /* parse: empty servers field ("Wi-Fi\t\n") is accepted with servers="".
+     * The writer records no DNS as "Empty", so this only comes from a
+     * hand-edited file; restore would pass networksetup an empty argument
+     * (its effect is untested on hardware). */
     {
         char svc[64], srv[64];
         int rc =
@@ -158,11 +148,8 @@ main(void)
         ASSERT_EQ_STR(srv, "", "parse-empty-servers-value");
     }
 
-    /* parse: only the FIRST tab is the field separator — embedded tabs
-     * beyond it stay verbatim in the servers value (parse_line uses
-     * strchr, not a full split; the format side never emits such a line
-     * since servers are space-joined, so this only pins how a foreign
-     * line is read back). */
+    /* parse: only the first tab separates fields; later tabs stay in the
+     * servers value. The writer never emits one (servers are space-joined). */
     {
         char svc[64], srv[64];
         int rc = mqvpn_dns_backup_parse_line("Wi-Fi\t1.1.1.1\t8.8.8.8\n", svc,

@@ -22,11 +22,10 @@ import kotlinx.coroutines.launch
 import java.net.InetAddress
 
 /**
- * One connect's worth of components: the native client, the network
- * monitor and its paths, the TUN, and the state machine.
- * Made by [MqvpnVpnService.startTunnel], dropped whole by its teardown, so
- * nothing of one session leaks into the next. Executor thread only, except
- * where a method says otherwise.
+ * One connect's worth of components: the native client, the network monitor
+ * and its paths, the TUN, and the state machine. Made by
+ * [MqvpnVpnService.startTunnel] and dropped whole, so nothing leaks into the
+ * next session. Executor thread only unless a method says otherwise.
  */
 internal class Session(
     private val service: MqvpnVpnService,
@@ -55,10 +54,9 @@ internal class Session(
     val clientHandle: Long get() = tunnel?.clientHandle ?: 0L
 
     /**
-     * Builds the session; connect() is deferred until the first network path
-     * is available. False = it failed, reported an Error and released what
-     * it had built (the executor only logs a throw, so a half-built session
-     * would otherwise refuse every later start).
+     * Builds the session; connect() waits for the first network path. False =
+     * it failed, reported an Error and released what it built (a half-built
+     * session would refuse every later start).
      */
     fun open(reactorHandle: Long): Boolean {
         machine.started()
@@ -137,9 +135,8 @@ internal class Session(
 
     /**
      * Tears the session down; called once. The destroy and the fd closes run
-     * whatever the orderly half throws: this may be the executor's finalizer,
-     * and the reactor it hands back to the poller must hold no live path
-     * when the poller frees it.
+     * even if the orderly half throws: as the executor's finalizer, this must
+     * leave the reactor holding no path before the poller frees it.
      */
     fun close() {
         machine.tearingDown()

@@ -2,176 +2,56 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 mp0rta and mqvpn contributors
 #
-# test_e2e_hybrid_h2.sh — Netns end-to-end test for hybrid mode H2 (real
-# TCP-lane transport: client-side lwIP termination <-> server-side egress
-# relay). This is the FIRST point where the independently-built client
-# (lwIP + tcp_lane request builder) and server (auth/ACL/connect/relay)
-# sides actually talk to each other over a live tunnel.
+# test_e2e_hybrid_h2.sh — netns e2e test for the hybrid TCP lane: client-side
+# lwIP termination <-> server-side egress relay over a live tunnel.
 #
-# What this verifies:
-#   Test 1 (curl body correctness), Tcp=stream:
-#     - a real HTTP server, reachable only through the tunnel's hybrid TCP
-#       relay (NOT the CONNECT-IP subnet, NOT the VPN transport address),
-#       serves a known file; curl fetches it FROM the client netns and the
-#       body is compared byte-for-byte against the source file. Exit-code
-#       success alone is not accepted as a PASS (session-1 lesson): the
-#       comparison IS the server-side-bytes verification this test hinges
-#       on.
-#     - the client [STATUS] line additionally confirms the TCP lane was
-#       actually exercised (nonzero tcp counter), not merely that curl
-#       happened to work over some other path.
-#     - the session rx counter grew with the paths' rx counters: the 2 MiB
-#       download arrives on the TCP lane, which a delivery-side counter
-#       never sees.
-#   Test 7 (byte-identical regression), two phases:
-#     Phase A [Hybrid] Enabled=false:
-#       - inner ping + TCP transfer through the CONNECT-IP tunnel (as H1),
-#         but strengthened to a full byte-for-byte compare of a random
-#         payload (not just nc's exit code).
-#     Phase B [Hybrid] Enabled=true / Tcp=raw:
-#       - same byte-identical transfer (still travels the CONNECT-IP path,
-#         since Tcp=raw makes the classifier route TCP as RAW — see
-#         classifier.c). PLUS: the client's tcp lane counter must stay at
-#         0 for the whole run (classifier never yields LANE_TCP under
-#         Tcp=raw, so nothing ever reaches lwIP — see the note by
-#         LANE_TCP_ASSERTION below), and the server's tcp_flows_active must
-#         read 0 via the control API — a real wiring check now that
-#         mqvpn_server_get_stats populates the field from the live
-#         tcp_egress_global_fd_count (Test 1b is the companion off-zero
-#         proof for the same field).
-#   Test 2 (single-path throughput), two phases, single path, unshaped:
-#     Phase A [Hybrid] Enabled=true / Tcp=raw: iperf3 through the plain
-#       CONNECT-IP tunnel (RAW_MBPS baseline).
-#     Phase B [Hybrid] Enabled=true / Tcp=stream + EgressAllow: iperf3
-#       through the hybrid TCP-lane relay to the same egress-allowed target
-#       Test 1 uses (STREAM_MBPS). Asserts the stream lane costs <=20% of
-#       RAW — the mqproxy reference impl's TCP-over-stream overhead at
-#       single path (docs/report/2026-06-23).
-#   Test 3 (multipath aggregation): same stream-lane config as Test 2 Phase
-#     B, under an asymmetric two-path netem profile (bench_env_setup.sh's
-#     BENCH_ENV_NETEM table). Compares a single-path baseline (Path A's leg
-#     of the profile only) against both paths active, and asserts the
-#     2-path number is >=1.5x the single-path number — proof the WLB
-#     scheduler's aggregation survives the stream lane (mqproxy reference:
-#     1.81x single-flow 2-path aggregation; 1.5x leaves margin for variance
-#     while still ruling out non-aggregating ~1.0x).
-#   Test 4 (TCP half-close, asymmetric-close row): a client half-closes its
-#     write side (shutdown(SHUT_WR)) but keeps reading; a server-side
-#     responder deliberately waits for the peer's FIN before replying, then
-#     closes. The reply only arrives if the half-close survived end-to-end
-#     through the client's lwIP termination and the server's egress relay
-#     (src/hybrid/tcp_egress.c's shutdown(fd, SHUT_WR) forwarding) — a real
-#     kernel TCP semantic no fake-double unit test can exercise.
-#   Test 5 (RST propagation, abortive-close row): an egress-side target sets
-#     SO_LINGER{1,0} and closes on SIGTERM, forcing the kernel to emit a real
-#     RST (not an incidental FIN) while the connection is live and flowing.
-#     Asserts the client-side reader (a) saw real data before the abort
-#     (proves "flowing", ruling out a same-shaped false pass from never
-#     connecting) and (b) tears down promptly (<5s, far under the 300s
-#     tcp_idle_timeout_sec default) — proof the RST propagates through the
-#     server's RESET_STREAM error-mapping rather than the client hanging
-#     toward the idle-eviction sweep.
-#   Test 6 (tcp=auto sticky per-flow lane decision across a live path
-#     bring-up): the one test that exercises the whole sticky-lane invariant
-#     end-to-end — active_paths_count(c) >= 2 (src/mqvpn_client.c) is
-#     snapshotted ONCE per flow at SYN time (hybrid_tcp_syn_policy) and
-#     latched into the flow table; it must never be re-consulted for that
-#     flow again, no matter how the path count changes later.
-#       Topology: both path slots' veth pairs exist from the start (both
-#       --path args are given at client startup, satisfying the ifname-
-#       resolves check in platform_linux.c — see that file's iface-pin
-#       failure path), but path 1's CLIENT-side interface starts
-#       administratively down. This guarantees active_paths_count()==1
-#       structurally (a down link cannot complete PATH_CHALLENGE) with no
-#       polling/race needed, until the test explicitly `ip link set up`s it.
-#       flow_a opens (continuous sender, target 10.222.0.1 — outside the
-#       tunnel subnet, so the classifier's tunnel-subnet-forces-RAW carve-out
-#       cannot mask this measurement) while only 1 path is up: tcp=auto must
-#       route it sticky-RAW. Path 1 is then brought up live and its
-#       activation is confirmed via the "path[1] activated" log line (the
-#       client runs no control API, so this is the only external signal of
-#       active_paths_count() crossing 2 — see the investigation note below).
-#       flow_b then opens (same target, same continuous-sender contract)
-#       with 2 paths active: tcp=auto must route it onto the real TCP lane.
-#       Observability: this test predates a fix to the client's [STATUS]
-#       `lanes tcp/dgram/raw=T/D/R` counter — c->pkts_lane_tcp used to be
-#       bumped by mqvpn_hybrid_classify() the moment a packet was classified
-#       as TCP-protocol/non-excluded, BEFORE the per-flow sticky verdict was
-#       consulted, so it incremented identically for a sticky-RAW flow and a
-#       real TCP-lane flow under tcp=auto. pkts_lane_tcp is now bumped only
-#       once the verdict resolves to "feed lwIP" (src/mqvpn_client.c's
-#       tun_decide_lane), so it WOULD distinguish the two cases today — but
-#       this test still uses the peer-address method below as its primary
-#       proof (more direct: it observes which endpoint the connection
-#       actually reached, not just a packet-classification side effect):
-#       a sticky-RAW flow
-#       is an unmodified, kernel-ip_forward'd packet (no NAT anywhere in this
-#       topology) and so arrives with the CLIENT's own tunnel-assigned
-#       address as its peer; a real TCP-lane flow is relayed via the
-#       SERVER's own brand-new connect() (src/hybrid/tcp_egress.c's
-#       svr_tcp_egress_start_connect) and can never carry the client's
-#       tunnel address as ITS peer. Each flow also has its cumulative
-#       received-byte count polled across the path bring-up + the other
-#       flow's creation — the direct proof a sticky decision was never
-#       silently re-evaluated mid-life (a reclassification bug would starve
-#       an established flow's byte count instead of raising a clean error,
-#       since lwIP has no pcb for a non-SYN packet on a 5-tuple it never saw
-#       the SYN for).
-#   Test 8 (IPv6 TCP lane, aggregation + failover): same Tcp=stream policy as
-#     Test 2 Phase B / Test 3, but driving INNER IPv6 TCP instead of IPv4 —
-#     the first end-to-end exercise of the family-aware SYN/ISN parser, the
-#     client's v6 literal connect-tcp request builder, and the server's v6
-#     egress ACL (DEFAULT_DENY_V6 + IPV6_V6ONLY) against a live two-path
-#     multipath tunnel, not just unit/host coverage. A short iperf3 -6 burst
-#     is measured against the same load-share check shape Test 3 uses
-#     (both paths must carry real load, lighter path >=20% of the heavier —
-#     the direct proof against a scheduler that pinned traffic on one path;
-#     the absolute byte floor differs from Test 3's, see the check below).
-#     Like Test 3 this phase runs under netem, and for a reason that is a
-#     property of the scheduler rather than a convenience: TCP-lane traffic
-#     rides QUIC STREAM packets, which carry po_flow_hash == 0, so the WLB
-#     scheduler routes them through its MinRTT fallback rather than the
-#     WRR/flow-pinning path used for datagrams. That fallback only ever
-#     reaches for a second path when the lowest-SRTT one is cwnd-blocked, so
-#     on an UNSHAPED pair — where one veth absorbs the whole offered load —
-#     a 100%-on-one-path result is correct behaviour, not a regression. See
-#     the netem call in the Test 8 body for the measurements that settled it.
-#     A separate long-lived v6 TCP-lane flow then proves failover: path 0's
-#     client-side link is dropped mid-flow and the flow must keep making
-#     progress on the surviving path, the same technique
-#     scripts/ci_e2e/run_ipv6_multipath_test.sh's Test 4 uses for a plain v6
-#     ping, applied here to a real TCP-lane flow. This phase runs ONLY v6
-#     traffic (no concurrent v4 flow), which is what makes the EXISTING
-#     family-blind counters — the client's "lanes tcp/dgram/raw=" /
-#     "flows act/tot/rej=" [STATUS] markers and the server's control-API
-#     tcp_flows_active/tcp_flows_total — unambiguous proof of v6 TCP-lane
-#     use without adding a single new counter field (mqvpn_stats_t has no
-#     v4/v6 split, and adding one would force a SOVERSION bump).
+#   Test 1   Tcp=stream: curl a file through the TCP lane and compare it byte for
+#            byte; [STATUS] must show a nonzero tcp lane and tcp_flows_total, and
+#            session rx must follow the paths' rx.
+#   Test 1b  TcpMaxFlows=1: the client rejects the second concurrent flow
+#            (client tcp_flows_rejected); the server sees exactly 1 flow.
+#   Test 1c  TcpMaxGlobalFlows=1: the server rejects the second flow with a
+#            cap-503 (server tcp_flows_rejected).
+#   Test 7   Byte-identical inner TCP with Enabled=false (A) and Enabled=true,
+#            Tcp=raw (B). B also requires the tcp lane to stay 0 and the
+#            server's tcp_flows_active to read 0 (see LANE_TCP_ASSERTION).
+#   Test 2   Single path, unshaped: stream lane throughput within 20% of RAW
+#            (hard gate only in the perf phase; see HYBRID_H2_PHASES).
+#   Test 3   Two paths under asymmetric netem: both live paths must carry load,
+#            the lighter >=20% of the heavier (hard gate); multipath >=1.5x the
+#            best single leg is advisory.
+#   Test 4   Half-close: shutdown(SHUT_WR) must survive lwIP and the egress
+#            relay; the target replies only after it sees the FIN.
+#   Test 5   RST: a SO_LINGER{1,0} target aborts a flowing connection; the
+#            client must see data first and tear down in <5s (idle timeout is
+#            300s), proving the RST maps through RESET_STREAM.
+#   Test 6   Tcp=auto: the lane is chosen once per flow at SYN time
+#            (hybrid_tcp_syn_policy) and never re-evaluated. flow_a opens with
+#            one path up and must stay sticky-RAW after path 1 comes up live;
+#            flow_b opens with two paths and must take the TCP lane.
+#   Test 8   Inner IPv6 over the TCP lane on two netem-shaped paths: load share
+#            as in Test 3, then a long-lived flow must survive path 0 going down.
+#            v6-only traffic, so the family-blind lane/flow counters prove v6 use.
 #
-# HTTP target addressing (Test 1): the client runs a full-tunnel default
-# route (0.0.0.0/1 + 128.0.0.0/1 via TUN, src/platform/linux/routing.c) with
-# ONE exception — a /32 host route pinning the VPN server's OWN transport
-# address via the original interface (so the QUIC packets themselves don't
-# recurse into the tunnel). Any address inside the veth path subnets
-# (10.<oct>.0.0/24) is ALSO on-link on the client and bypasses the tunnel
-# via the more-specific connected route. So the HTTP target must be an
-# address that is: (a) not the pinned VPN transport address, (b) not inside
-# any client-side on-link subnet, (c) not inside the CONNECT-IP tunnel
-# subnet (rejected outright by the ACL's tunnel-subnet check), yet (d)
-# reachable from the SERVER's own netns egress connect(). A /32 loopback
-# alias in the server netns (10.222.0.1, disjoint from every subnet above)
-# satisfies all four; EgressAllow punches it through the mandatory
-# default-on RFC1918 deny (src/hybrid/tcp_egress.c DEFAULT_DENY_V4).
+# Test 6 tells the lanes apart by the peer address the target sees: a sticky-RAW
+# flow is forwarded unmodified (no NAT here) and carries the client's tunnel
+# address; a TCP-lane flow comes from the server's own connect()
+# (svr_tcp_egress_start_connect). A flow wrongly re-evaluated mid-life stalls
+# (lwIP drops non-SYN packets for a 5-tuple it never saw), so each flow's byte
+# count must keep growing.
 #
-# IPv6 egress target addressing (Test 8): the same shape as the v4 note
-# above, translated to v6. The tunnel subnet's own family-aware ACL check
-# denies any v6 egress target inside it unconditionally (before EgressAllow
-# is even consulted), so the target must be outside Subnet6's range; a ULA
-# (fc00::/7) address is entirely inside DEFAULT_DENY_V6's default-deny set
-# (src/hybrid/tcp_egress.c), so — again mirroring the v4 RFC1918 case — it
-# needs an explicit EgressAllow to punch through. A /128 loopback alias in
-# the server netns (fd00:c9::1, disjoint from Subnet6's fd00:a6::/112)
-# satisfies both.
+# Test 3 and Test 8 shape the paths because TCP-lane packets carry
+# po_flow_hash == 0 and so take WLB's MinRTT fallback, which uses a second path
+# only while the fastest one is cwnd-blocked; on an unshaped veth pair one path
+# carrying everything is correct behaviour.
+#
+# HTTP target addressing: the client routes everything into the TUN except a /32
+# to the VPN server and the on-link veth subnets, and the ACL rejects targets
+# inside the tunnel subnet. So the target is a /32 loopback alias in the server
+# netns (10.222.0.1), and EgressAllow opens it through DEFAULT_DENY_V4's RFC1918
+# deny (src/hybrid/tcp_egress.c). Test 8 does the same in v6: fd00:c9::1 is
+# outside Subnet6 and inside the ULA deny of DEFAULT_DENY_V6, so it needs its
+# own EgressAllow.
 #
 # Requires: root, netns support, netcat-openbsd, curl, python3, jq.
 # Usage:    sudo ./test_e2e_hybrid_h2.sh [mqvpn-binary]
@@ -179,9 +59,7 @@
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-# Pin the build dir explicitly (same rationale as test_e2e_hybrid_h1.sh):
-# this branch builds into build-debug, and the harness default
-# (../build/mqvpn) can silently pick up a stale binary from another tree.
+# Default to build-debug; the harness default (../build/mqvpn) may be stale.
 MQVPN="${MQVPN:-${SCRIPT_DIR}/../build-debug/mqvpn}"
 # shellcheck source=../benchmarks/bench_env_setup.sh
 source "${SCRIPT_DIR}/../benchmarks/bench_env_setup.sh"
@@ -190,8 +68,7 @@ MQVPN="${1:-${MQVPN}}"
 N_PATHS=1
 CTRL_PORT=9096   # distinct from h1's 9095 — same CI job may run both
 
-# HTTP target for Test 1 — see the addressing note above. Lives only as a
-# /32 loopback alias inside NS_SERVER, added/removed by this script.
+# HTTP target: a /32 loopback alias in NS_SERVER (see the addressing note above).
 HTTP_TARGET_IP="10.222.0.1"
 HTTP_TARGET_PORT=8070
 HTTP_DOCROOT="$(mktemp -d)"
@@ -200,24 +77,16 @@ HTTP_PID=""
 
 INNER_TCP_PORT=5402   # distinct from h1's 5401 — same CI job may run both
 
-# Ports for Test 4 (half-close) / Test 5 (RST propagation) — both bind on
-# the same HTTP_TARGET_IP loopback alias in NS_SERVER, distinct from every
-# other port already claimed above.
+# Test 4 / Test 5 targets, on HTTP_TARGET_IP.
 HALFCLOSE_PORT=8071
 RST_PORT=8072
 
-# Ports for Test 6 (tcp=auto sticky lane) — flow_a and flow_b each get their
-# own port on HTTP_TARGET_IP so the two connections are never ambiguous by
-# arrival order alone.
+# Test 6: one port per flow so the two connections cannot be confused.
 LANE_PORT_A=8073
 LANE_PORT_B=8074
 
-# Test 8 (IPv6 TCP lane): tunnel subnet the server assigns v6 addresses
-# from (client gets ::2, server's own tunnel address is ::1 — same /112
-# convention scripts/ci_e2e/run_ipv6_multipath_test.sh pins), the v6 egress
-# target (a /128 loopback alias in NS_SERVER, disjoint from the tunnel
-# subnet — see the addressing note above), and the long-lived flow's port
-# (distinct from every v4 port already claimed above).
+# Test 8: v6 tunnel subnet (server ::1, client ::2) and the v6 egress target,
+# a /128 loopback alias in NS_SERVER outside that subnet.
 V6_SUBNET6="fd00:a6::/112"
 V6_TUNNEL_SERVER_IP="fd00:a6::1"
 V6_EGRESS_NET="fd00:c9::/64"
@@ -279,9 +148,7 @@ cleanup_http_server() {
     ip netns exec "$NS_SERVER" ip addr del "${HTTP_TARGET_IP}/32" dev lo 2>/dev/null || true
 }
 
-# Background helper PIDs for Test 4's half-close responder and Test 5's RST
-# target + client-side reader — populated as each test starts them, so a
-# mid-run abort (trap on EXIT) can still reap whichever ones are live.
+# Background helper PIDs, reaped by the EXIT trap if a test aborts mid-run.
 HALFCLOSE_RESPONDER_PID=""
 RST_TARGET_PID=""
 RST_CLIENT_PID=""
@@ -325,31 +192,21 @@ trap 'cleanup_bg_procs; cleanup_http_server; bench_cleanup; rm -rf "$HTTP_DOCROO
 fail=0
 
 # ─── Phase filter ─────────────────────────────────────────────────────────
-# "all" (default) runs everything; "perf" runs ONLY Test 2's throughput
-# comparison. CI runs "part1" and "part2" (below) on a DEBUG build for the
-# functional phases (asserts must stay live — see the NDEBUG note in
-# AGENTS.md) and "perf" on a RELEASE build for the throughput gate.
+# "all" (default) runs everything. CI runs "part1" (Tests 1-1c, 7, and 2) and
+# "part2" (Tests 3-6, 8) in parallel on a Debug build so asserts stay live, and
+# "perf" (Test 2 only) on a Release build.
 #
-# The split is not cosmetic. Test 2 gates the RATIO of two code paths, and RAW
-# barely touches this project's own code (classifier + datagram, then the
-# already-optimised vendored xquic) while the stream lane runs lwIP's TCP state
-# machine per segment. At -O0 the ratio is therefore dominated by whatever the
-# compiler emits for OUR sources. Measured on one tree, one host, single path,
-# ~1 Gbit/s RAW:
+# Test 2's 20 % ratio gates only in "perf". RAW runs mostly in vendored xquic,
+# while the stream lane runs lwIP per segment, so at -O0 the ratio measures the
+# compiler. Measured, single path, ~1 Gbit/s RAW:
 #
 #   Debug   clang  19.5 / 19.9 / 22.0 / 22.0 / 24.4 %   <- straddles the gate
 #   Debug   gcc    14.6 / 15.1 %
 #   Release clang   9.0 /  9.1 %
 #   Release gcc    -1.1 /  3.8 %
 #
-# A Debug-built gate thus measures the compiler more than the code, and sits
-# close enough to the 20 % threshold to flip on run-to-run noise. The number is
-# still printed in "all" mode (it is useful diagnostics), but only the perf
-# phase treats it as a hard failure.
-#
-# "part1" (Tests 1-1c, 7) and "part2" (Tests 3-6, 8) split the functional
-# phases so CI can run them in parallel jobs; part1 also runs Test 2 (its
-# sample-floor and lane checks are hard gates on the Debug build too).
+# Other phases print the ratio as advisory; Test 2's sample floor and lane
+# checks gate everywhere.
 HYBRID_H2_PHASES="${HYBRID_H2_PHASES:-all}"
 case "$HYBRID_H2_PHASES" in
     all | perf | part1 | part2) ;;
@@ -363,8 +220,7 @@ echo "[hybrid-h2] phases=${HYBRID_H2_PHASES}"
 echo "[hybrid-h2] N=$N_PATHS binary=$MQVPN inner-tcp-port=$INNER_TCP_PORT http-target=${HTTP_TARGET_IP}:${HTTP_TARGET_PORT}"
 bench_check_test_deps nc curl python3 jq iperf3 ss
 
-# ── Phase INIs. Keys cross-checked against src/config.c cfg_keys[] and the
-#    hand-coded [Hybrid] EgressAllow parser (handle_kv() in src/config.c):
+# ── Phase INIs ──
 cat >"$INI_T1" <<EOF
 [Hybrid]
 Enabled = true
@@ -383,17 +239,14 @@ Enabled = true
 Tcp = raw
 EOF
 
-# INI_T2A: identical policy to INI_T7B (Tcp=raw) — kept as a separate file
-# since Test 2 reads it under a different name for clarity at the call site.
+# INI_T2A: same policy as INI_T7B, kept separate for Test 2.
 cat >"$INI_T2A" <<EOF
 [Hybrid]
 Enabled = true
 Tcp = raw
 EOF
 
-# INI_STREAM: Tcp=stream + EgressAllow, reused by both Test 2 Phase B and
-# Test 3 (both exercise the same stream-lane policy; only the topology and
-# netem shaping differ between them).
+# INI_STREAM: shared by Test 2 Phase B and Tests 3-5.
 cat >"$INI_STREAM" <<EOF
 [Hybrid]
 Enabled = true
@@ -401,9 +254,7 @@ Tcp = stream
 EgressAllow = 10.222.0.0/24
 EOF
 
-# INI_T6: Tcp=auto — the only phase in this file that exercises the AUTO
-# threshold (active_paths_count(c) >= 2, src/mqvpn_client.c) rather than a
-# fixed stream/raw policy.
+# INI_T6: Tcp=auto, the only phase that exercises the auto threshold.
 cat >"$INI_T6" <<EOF
 [Hybrid]
 Enabled = true
@@ -411,11 +262,8 @@ Tcp = auto
 EgressAllow = 10.222.0.0/24
 EOF
 
-# INI_T8: [Interface] Subnet6 (so the client is assigned a v6 address) +
-# the same Tcp=stream policy as INI_STREAM, with a v6 EgressAllow punching
-# through DEFAULT_DENY_V6's ULA row for the v6 egress target (see the
-# addressing note above). No v4 EgressAllow here on purpose — this phase
-# runs v6-only traffic (see the Test 8 doc comment for why that matters).
+# INI_T8: Subnet6 so the client gets a v6 address, and only a v6 EgressAllow
+# because Test 8 runs v6-only traffic.
 cat >"$INI_T8" <<EOF
 [Interface]
 Subnet6 = ${V6_SUBNET6}
@@ -426,26 +274,22 @@ Tcp = stream
 EgressAllow = ${V6_EGRESS_NET}
 EOF
 
-# ── Topology: single path, no netem — H2 tests transport correctness, not
-#    scheduling. ──
+# ── Topology: single path, no netem (Tests 1, 7, 2 check transport, not
+#    scheduling). ──
 bench_setup_netns_n "$N_PATHS"
 bench_add_server_host_routes "$N_PATHS"
 
-# Give NS_SERVER the HTTP target's loopback alias (disjoint from every
-# client-side on-link subnet — see the addressing note above).
 ip netns exec "$NS_SERVER" ip addr add "${HTTP_TARGET_IP}/32" dev lo
 
 # Known-content docroot file (non-trivial content so a truncated or zeroed
 # relay would be caught; 2 MiB so the TCP lane dominates Test 1's rx bytes).
 head -c $((2 * 1024 * 1024)) /dev/urandom >"${HTTP_DOCROOT}/${HTTP_TESTFILE}"
 
-# Start the HTTP server bound to the target alias, inside NS_SERVER (same
-# netns the mqvpn server's egress connect() runs in — trivially reachable).
+# Runs in NS_SERVER, where the server's egress connect() runs.
 ip netns exec "$NS_SERVER" python3 -m http.server "$HTTP_TARGET_PORT" \
     --bind "$HTTP_TARGET_IP" --directory "$HTTP_DOCROOT" >/dev/null 2>&1 &
 HTTP_PID=$!
 
-# Poll for readiness instead of a fixed sleep.
 http_ready=0
 for _ in $(seq 1 20); do
     if ip netns exec "$NS_SERVER" curl -s --max-time 1 -o /dev/null \
@@ -461,8 +305,7 @@ if [ "$http_ready" -ne 1 ]; then
 fi
 echo "OK: HTTP test server ready at ${HTTP_TARGET_IP}:${HTTP_TARGET_PORT}"
 
-# Parameterized wait_for_log (same as test_e2e_hybrid_h1.sh). $1 = log file,
-# $2 = grep -E pattern, $3 = timeout seconds (default 40).
+# $1 = log file, $2 = grep -E pattern, $3 = timeout seconds (default 40).
 wait_for_log() {
     local logfile="$1"
     local pattern="$2"
@@ -478,9 +321,8 @@ wait_for_log() {
     return 1
 }
 
-# Run one full server+client lifecycle with a given INI + log files (same
-# shape as test_e2e_hybrid_h1.sh's hybrid_run — file-local copy since
-# neither script is a sourceable library).
+# Start server and client with one INI and wait for the tunnel (copy of
+# test_e2e_hybrid_h1.sh's hybrid_run).
 hybrid_run() {
     local ini="$1" slog="$2" clog="$3"
     bench_start_vpn_server "--control-port ${CTRL_PORT} --config ${ini}" "$slog"
@@ -495,7 +337,7 @@ hybrid_run() {
     bench_wait_tunnel 25
 }
 
-# Parse the LAST client "lanes tcp/dgram/raw=<t>/<d>/<r>" (same as h1).
+# Parse the LAST client "lanes tcp/dgram/raw=<t>/<d>/<r>".
 LANE_TCP=0; LANE_DGRAM=0; LANE_RAW=0
 parse_lanes() {
     local clog="$1"
@@ -509,8 +351,8 @@ parse_lanes() {
     return 0
 }
 
-# Parse the LAST client "flows act/tot/rej=<a>/<t>/<r>" — the now-real
-# tcp_flows_active/total/rejected counters (previously stubbed at 0).
+# Parse the LAST client "flows act/tot/rej=<a>/<t>/<r>"
+# (tcp_flows_active/total/rejected).
 FLOWS_ACT=0; FLOWS_TOT=0; FLOWS_REJ=0
 parse_flows() {
     local clog="$1"
@@ -562,10 +404,8 @@ parse_raw_markers() {
     return 0
 }
 
-# Byte-identical inner TCP transfer through the CONNECT-IP tunnel (Test 7).
-# $1 = sent file, $2 = recv file. Writes/compares full content, not just
-# exit codes or byte counts (strengthens h1 Phase 3's "traffic works" into
-# an actual byte-identical proof).
+# Inner TCP transfer through the CONNECT-IP tunnel (Test 7), compared byte
+# for byte. $1 = sent file, $2 = recv file.
 run_byte_identical_transfer() {
     local sent="$1" recv="$2"
     head -c 65536 /dev/urandom >"$sent"
@@ -590,26 +430,15 @@ run_byte_identical_transfer() {
     return 0
 }
 
-# A measured sample below this floor (Mbps) is treated as a failed
-# measurement, not a real datapoint: averaging a 0.0 into a denominator
-# series (RAW, BEST_SINGLE) would silently make the ratio gates EASIER, and
-# a 0 numerator is just a broken run. Samples under the floor are retried
-# once; a persistent sub-floor sample fails the owning test.
+# A sample below this floor (Mbps) is a broken measurement: a 0.0 in a
+# denominator series would make the ratio gates easier. Retried once, then
+# fails the owning test.
 IPERF_MIN_MBPS=1.0
 
-# Single iperf3 TCP measurement (one flow) against $1 for $2 seconds.
-# Mirrors the existing netns iperf3-through-tunnel pattern in
-# benchmarks/bench_aggregate.sh: a one-shot server (`-1`) in NS_SERVER bound
-# to the target address, a JSON client run in NS_CLIENT, Mbps read from
-# end.sum_received.bits_per_second. Echoes "0.0" on any failure (missing
-# sum_received key, iperf3 error, etc) rather than aborting the script.
-#
-# Hang-safety: `iperf3 -s -1` blocks forever waiting for its first
-# connection, so a broken tunnel (client can't connect) would leave the
-# server alive and `wait` would block the whole suite indefinitely. The
-# client therefore runs under `timeout` (duration + slack), and the server
-# pid is killed BEFORE the guarded wait — a failed connect then yields an
-# empty JSON → "0.0" → sub-floor → FAIL, never a hang.
+# One iperf3 TCP flow to $1 for $2 seconds; echoes Mbps, or "0.0" on any
+# failure. `iperf3 -s -1` waits forever for a connection, so the client runs
+# under `timeout` and the server is killed before the wait: a broken tunnel
+# gives "0.0" and a FAIL, not a hang.
 run_iperf3_through_tunnel() {
     local target="$1"
     local duration="${2:-6}"
@@ -644,10 +473,7 @@ except Exception:
     echo "$mbps"
 }
 
-# IPv6 counterpart of run_iperf3_through_tunnel above — identical shape,
-# with -6 added on both ends so the v6 literal target is resolved/bound
-# explicitly. Kept as its own function (not a flag on the v4 one) so Test 8
-# cannot perturb the v4 measurement path Test 2/3 already rely on.
+# run_iperf3_through_tunnel with -6 on both ends (Test 8).
 run_iperf3_v6_through_tunnel() {
     local target="$1"
     local duration="${2:-6}"
@@ -682,13 +508,9 @@ except Exception:
     echo "$mbps"
 }
 
-# Repeat run_iperf3_through_tunnel $3 times against $1 (duration $2),
-# logging each sample to stderr (labeled $4) and printing all samples
-# space-separated on stdout for the caller to average / report variance on.
-# A sub-floor sample (see IPERF_MIN_MBPS) is retried once; if it is still
-# sub-floor the (bad) value is still emitted so the caller's post-hoc
-# series-floor check (assert_series_floor) fails the test rather than a 0.0
-# quietly diluting the average.
+# Run run_iperf3_through_tunnel $3 times against $1 (duration $2, label $4)
+# and print the samples space-separated. A sample still below IPERF_MIN_MBPS
+# after one retry is kept so assert_series_floor fails the test.
 run_iperf3_repeated() {
     local target="$1" duration="$2" repeats="$3" label="$4"
     local i mbps
@@ -714,10 +536,7 @@ print(f'{sum(vals) / len(vals):.2f}' if vals else '0.0')
 " "$@"
 }
 
-# Fail the owning test (sets fail=1) if ANY sample in the series ($2..) is
-# below IPERF_MIN_MBPS — a persistent sub-floor sample survived the
-# in-repeat retry, so the measurement is broken and its average must not be
-# trusted as a gate input. $1 is a label for the diagnostic.
+# Set fail=1 if any sample ($2..) is below IPERF_MIN_MBPS. $1 = label.
 assert_series_floor() {
     local label="$1"; shift
     local bad
@@ -735,11 +554,8 @@ print(' '.join(str(v) for v in vals if v < f))
     return 0
 }
 
-# Prove the stream lane was actually exercised in a throughput phase (guards
-# against a silent raw regression that ip_forward would otherwise mask — the
-# bytes would still flow, just never through lwIP). Waits for a [STATUS]
-# line with a nonzero tcp lane; must be called while the client is still
-# alive (before bench_stop_vpn) so new status lines can still land.
+# Require a [STATUS] line with a nonzero tcp lane: without it, traffic that
+# fell back to RAW would still flow and pass. Call before bench_stop_vpn.
 assert_stream_lane_used() {
     local clog="$1" phase="$2"
     if wait_for_log "$clog" 'lanes tcp/dgram/raw=[1-9][0-9]*/' 40; then
@@ -754,12 +570,8 @@ assert_stream_lane_used() {
     fi
 }
 
-# Apply netem to a single path slot's veth pair only (client+server ends),
-# leaving any other path slot's qdisc untouched. Mirrors
-# benchmarks/sweep_single_path.sh's apply_single_netem, generalized to an
-# arbitrary path index — needed because bench_apply_netem hardcodes both
-# Path A and Path B and errors on Path B when only Path A's veth pair
-# exists (N_PATHS=1 topologies).
+# Apply netem to one path slot's veth pair. bench_apply_netem needs both
+# Path A and Path B, so it fails on N_PATHS=1 topologies.
 apply_path_netem() {
     local idx="$1" netem="$2"
     local vc vs
@@ -771,11 +583,8 @@ apply_path_netem() {
     ip netns exec "$NS_SERVER" tc qdisc add dev "$vs" root netem ${netem}
 }
 
-# Poll (via ss, not a probe connect — Test 6's responders do exactly one
-# accept() each, same rationale as the Test 4/5 readiness checks) until a
-# TCP listener is up on $2 inside netns $1, or $3 seconds elapse (default
-# 20s). Shared by Test 6's two lane responders instead of duplicating the
-# inline loop twice.
+# Wait until a TCP listener is up on $2 in netns $1 ($3 s, default 20). Uses
+# ss, not a probe connect: the responders accept() exactly once.
 wait_for_listening_port() {
     local ns="$1" port="$2" timeout="${3:-20}"
     local i
@@ -788,9 +597,7 @@ wait_for_listening_port() {
     return 1
 }
 
-# Poll until $1 exists and is non-empty, or $2 seconds elapse (default 20s).
-# Used by Test 6 to detect "the responder's accept() returned and recorded
-# the peer address" without a fixed sleep.
+# Wait until $1 is non-empty ($2 s, default 20).
 wait_for_nonempty_file() {
     local f="$1" timeout="${2:-20}"
     local i
@@ -803,12 +610,9 @@ wait_for_nonempty_file() {
     return 1
 }
 
-# Open one TCP connection from NS_CLIENT to $1:$2 and hold it open for $3s
-# (default 50), then echo the holder PID. A single python process — NOT
-# `sleep N | nc` (which orphans the sleep when only nc's PID is killed).
-# `ip netns exec` execs into python, so the echoed PID *is* the python
-# process; killing it tears the whole thing down with no leaked upstream
-# proc. Used by Test 1b to pin concurrent TCP-lane flows against the cap.
+# Hold one TCP connection from NS_CLIENT to $1:$2 open for $3 s (default 50)
+# and echo its PID. One python process, so killing the PID leaks nothing
+# (`sleep N | nc` would orphan the sleep).
 start_held_conn() {
     local host="$1" port="$2" hold="${3:-50}"
     ip netns exec "$NS_CLIENT" python3 -c "
@@ -820,10 +624,8 @@ time.sleep(${hold})
 }
 
 # ─── Functional phases, part 1 of 2 (Tests 1-1c, 7A, 7B) ──────────────────
-# Runs under "all" and "part1". The guarded body is deliberately NOT
-# re-indented: it contains python/awk heredocs whose bodies are
-# indentation-sensitive, so re-indenting ~800 lines would risk changing what
-# those scripts do while burying the actual change. The closing `fi` is marked.
+# Runs under "all" and "part1". The body is not indented because it holds
+# indentation-sensitive inline python; the closing `fi` is marked.
 if [ "$HYBRID_H2_PHASES" = all ] || [ "$HYBRID_H2_PHASES" = part1 ]; then
 
 # ─── Test 1: curl body correctness, Enabled=true / Tcp=stream ─────────────
@@ -845,9 +647,8 @@ else
     fail=1
 fi
 
-# Confirm the TCP lane was actually exercised, not e.g. a stray direct
-# route. Same race pin as h1 Phase 1: [STATUS] fires every 30s and may
-# legitimately read 0 before the curl above ran.
+# The TCP lane, not some other route, must have carried the curl. Wait:
+# [STATUS] fires every 30s and may predate the curl.
 if wait_for_log "$CLIENT_LOG_T1" 'lanes tcp/dgram/raw=[1-9][0-9]*/' 40; then
     parse_lanes "$CLIENT_LOG_T1" || true
     echo "PASS: [STATUS] reports nonzero tcp lane (tcp=$LANE_TCP dgram=$LANE_DGRAM raw=$LANE_RAW)"
@@ -859,11 +660,8 @@ else
     fail=1
 fi
 
-# tcp_flows_total is cumulative (never decrements once a flow has opened),
-# so it stays meaningful even though the curl request above has already
-# completed and its flow may already have closed — unlike tcp_flows_active,
-# which this test does NOT assert (see Test 6 for that, where the sender is
-# long-lived).
+# tcp_flows_total, not tcp_flows_active: the curl flow has likely closed by
+# the next [STATUS] line (Test 6 checks active on a long-lived flow).
 if wait_for_log "$CLIENT_LOG_T1" 'flows act/tot/rej=[0-9]+/[1-9][0-9]*/' 40; then
     parse_flows "$CLIENT_LOG_T1" || true
     echo "PASS: [STATUS] reports nonzero tcp_flows_total (act=$FLOWS_ACT tot=$FLOWS_TOT rej=$FLOWS_REJ)"
@@ -894,13 +692,9 @@ fi
 bench_stop_vpn
 
 # ─── Test 1b: CLIENT-side tcp_flows_rejected wiring (TcpMaxFlows=1) ────────
-# TcpMaxFlows is a shared key: the CLIENT flow table caps concurrent
-# TCP-lane flows at 1, so the second concurrent connection's SYN is
-# rejected pre-lwIP (c->tcp_flows_rejected) and falls back to RAW — the
-# server never sees it as a lane flow. This phase therefore exercises the
-# CLIENT reject counter and confirms the server sees exactly the 1 admitted
-# flow. (The SERVER reject counter needs the client to admit 2 flows while
-# the server caps — that is Test 1c below, using a server-only cap.)
+# The client caps TCP-lane flows at 1, so the second SYN is rejected before
+# lwIP (c->tcp_flows_rejected) and falls back to RAW; the server sees only
+# the admitted flow. Test 1c covers the server-side counter.
 echo ""
 echo "=== Test 1b: CLIENT tcp_flows_rejected wiring (TcpMaxFlows=1, 2 concurrent flows) ==="
 cat >"$INI_T1B" <<EOF
@@ -912,8 +706,6 @@ EgressAllow = 10.222.0.0/24
 EOF
 hybrid_run "$INI_T1B" "$SERVER_LOG_T1B" "$CLIENT_LOG_T1B"
 
-# Hold two concurrent TCP connections open to the target (single-process
-# holders — see start_held_conn; no orphaned upstream proc to leak).
 LANE_CAP_PID1="$(start_held_conn "$HTTP_TARGET_IP" "$HTTP_TARGET_PORT")"
 sleep 1
 LANE_CAP_PID2="$(start_held_conn "$HTTP_TARGET_IP" "$HTTP_TARGET_PORT")"
@@ -929,10 +721,7 @@ else
     fail=1
 fi
 
-# Cross-check from the server side, over the control API, while the one
-# admitted connection is still held open: the server's whole-server
-# tcp_flows_active must read exactly 1 (the cap-rejected second connection
-# never reached the server as a lane flow at all).
+# While both are held, the server must count exactly the 1 admitted flow.
 stats_json_t1b="$(bench_query_control "$CTRL_PORT" get_stats)"
 srv_flows_active_t1b="$(echo "$stats_json_t1b" | jq -r '.tcp_flows_active // -1' 2>/dev/null || echo -1)"
 if [ "$srv_flows_active_t1b" = "1" ]; then
@@ -949,12 +738,8 @@ LANE_CAP_PID1=""; LANE_CAP_PID2=""
 bench_stop_vpn
 
 # ─── Test 1c: SERVER-side tcp_flows_rejected wiring (TcpMaxGlobalFlows=1) ──
-# TcpMaxGlobalFlows is server-only; the client keeps its default TcpMaxFlows
-# (256) so it admits BOTH concurrent flows to the lane. The server's
-# whole-server fd-budget cap (=1) then admits the first egress flow and
-# rejects the second with a cap-503 — incrementing the server's
-# tcp_flows_rejected. This is the mirror of Test 1b: client-shielding is
-# removed so the server cap is the binding one.
+# TcpMaxGlobalFlows is server-only: the client admits both flows, and the
+# server's cap of 1 rejects the second with a 503 (server tcp_flows_rejected).
 echo ""
 echo "=== Test 1c: SERVER tcp_flows_rejected wiring (TcpMaxGlobalFlows=1, 2 concurrent flows) ==="
 cat >"$INI_T1C" <<EOF
@@ -1016,17 +801,9 @@ else
     fail=1
 fi
 
-# LANE_TCP_ASSERTION: classifier.c's MQVPN_LANE_TCP branch is unreachable
-# under Tcp=raw (`pol->tcp_mode == MQVPN_HYBRID_TCP_RAW` forces LANE_RAW
-# unconditionally — see mqvpn_hybrid_classify). c->pkts_lane_tcp is
-# therefore structurally pinned at 0 for the whole run; h1 Phase 2 already
-# established and documented this exact behavior ("tcp is 0 by construction
-# and deliberately NOT asserted"). The task sketch for this phase asks to
-# assert "pkts_lane_tcp > 0 ... while tcp_flows_active == 0" — that is
-# unreachable given the current classifier and would contradict h1's own
-# finding, so this test asserts the direction that is actually true and
-# actually meaningful: tcp lane stays at 0 (nothing was ever handed to
-# lwIP) and raw lane is nonzero (TCP traffic still counted, just as RAW).
+# LANE_TCP_ASSERTION: under Tcp=raw mqvpn_hybrid_classify never returns
+# LANE_TCP, so the tcp lane must stay 0 (nothing reached lwIP) while the raw
+# lane counts the TCP traffic.
 if wait_for_log "$CLIENT_LOG_T7B" \
         'lanes tcp/dgram/raw=[0-9]+/[0-9]+/[1-9][0-9]*' 40; then
     parse_lanes "$CLIENT_LOG_T7B" || true
@@ -1044,9 +821,7 @@ else
     fail=1
 fi
 
-# Any lanes line observed during the whole run must never show a nonzero
-# tcp field (not just the last one) — cumulative counters only grow, so
-# checking every observed line is equivalent to a running max check.
+# Every lanes line in the run, not only the last, must show tcp == 0.
 nonzero_tcp="$(grep -oE 'lanes tcp/dgram/raw=[0-9]+/' "$CLIENT_LOG_T7B" \
     | grep -vE 'lanes tcp/dgram/raw=0/' || true)"
 if [ -z "$nonzero_tcp" ]; then
@@ -1057,11 +832,8 @@ else
     fail=1
 fi
 
-# Server-side tcp_flows_active via the control API — now a real wiring
-# check (mqvpn_server_get_stats reads the live tcp_egress_global_fd_count):
-# under Tcp=raw nothing ever reaches the egress connect() path, so this
-# must genuinely read 0, not just structurally read 0 because the field was
-# unwired. Test 1b is the companion off-zero proof for this same field.
+# Under Tcp=raw nothing reaches the server's egress connect(), so
+# tcp_flows_active must read 0 (Test 1b checks the nonzero case).
 stats_json="$(bench_query_control "$CTRL_PORT" get_stats)"
 tcp_flows_active="$(echo "$stats_json" | jq -r '.tcp_flows_active // -1' 2>/dev/null || echo -1)"
 if [ "$tcp_flows_active" = "0" ]; then
@@ -1077,9 +849,8 @@ bench_stop_vpn
 fi # ← end of functional phases, part 1 (opened before Test 1)
 
 # ─── Test 2: single-path throughput, stream lane within 20% of RAW ───────
-# Runs under "all" and "part1" (Debug: the 20 % ratio is advisory, the sample
-# floor and lane checks still gate) and under "perf" (Release: the ratio gates
-# too). See the HYBRID_H2_PHASES block near the top.
+# Runs in every phase but "part2"; the ratio gates only in "perf" (see
+# HYBRID_H2_PHASES).
 if [ "$HYBRID_H2_PHASES" != part2 ]; then
 echo ""
 echo "=== Test 2: single-path throughput (stream lane vs RAW) ==="
@@ -1097,8 +868,6 @@ echo "  RAW_MBPS: avg=${RAW_MBPS} samples=(${RAW_RESULTS[*]})"
 echo "-- Phase B: stream lane (Enabled=true / Tcp=stream + EgressAllow, unshaped) --"
 hybrid_run "$INI_STREAM" "$SERVER_LOG_T2B" "$CLIENT_LOG_T2B"
 STREAM_RESULTS=($(run_iperf3_repeated "$HTTP_TARGET_IP" "$IPERF_DURATION_T2" "$IPERF_REPEATS_T2" STREAM))
-# Prove the stream lane carried this traffic (not a silent raw fallthrough)
-# while the client is still alive.
 assert_stream_lane_used "$CLIENT_LOG_T2B" "Test2B stream"
 bench_stop_vpn
 assert_series_floor STREAM "${STREAM_RESULTS[@]}"
@@ -1114,9 +883,7 @@ if awk -v r="$RAW_MBPS" 'BEGIN{exit !(r>0)}'; then
         echo "FAIL: stream lane degraded ${DEGRADATION_PCT}% vs RAW (threshold 20.0%)"
         fail=1
     else
-        # Advisory in the Debug phase — the ratio there tracks -O0 codegen, not
-        # shipped performance (see the HYBRID_H2_PHASES block). The perf phase
-        # is where this becomes a gate.
+        # Advisory on Debug builds (see HYBRID_H2_PHASES).
         echo "ADVISORY: stream lane degraded ${DEGRADATION_PCT}% vs RAW on this"
         echo "          DEBUG build — not gated here; the RELEASE perf phase gates it"
     fi
@@ -1128,7 +895,7 @@ fi
 fi # ← end of Test 2
 
 # ─── Functional phases, part 2 of 2 (Tests 3-6, 8) ────────────────────────
-# Runs under "all" and "part2"; same non-re-indentation rationale as part 1.
+# Runs under "all" and "part2"; not indented, as in part 1.
 if [ "$HYBRID_H2_PHASES" = all ] || [ "$HYBRID_H2_PHASES" = part2 ]; then
 
 # ─── Test 3: multipath aggregation, stream lane >= 1.5x best single path ──
@@ -1142,23 +909,16 @@ echo "  profile=${NETEM_PROFILE} pathA='${NETEM_A}' pathB='${NETEM_B}'"
 IPERF_DURATION_T3=8
 IPERF_REPEATS_T3=3
 
-# Rebuild to a 2-path topology (Tests 1/7/2 only needed one path). This
-# fully deletes+recreates NS_SERVER, so the HTTP test server + its /32
-# alias from Test 1 don't survive; the HTTP server isn't needed past Test 1
-# — tear it down and re-add just the alias (iperf3's egress target).
+# Rebuild with 2 paths. This recreates NS_SERVER, so stop the HTTP server
+# (not needed past Test 1) and re-add only the alias, iperf3's target.
 cleanup_http_server
 bench_setup_netns_n 2
 bench_add_server_host_routes 2
 ip netns exec "$NS_SERVER" ip addr add "${HTTP_TARGET_IP}/32" dev lo
 
-# Baseline = the "best single path" = MAX of BOTH legs measured separately
-# under their OWN netem. A ratio against Path A's 40mbit leg alone is
-# fakeable: a scheduler that dumped everything onto Path B (100mbit, zero
-# aggregation) would still clear 1.5x vs the 40mbit leg. Measuring both legs
-# and gating against the fatter one means the multipath number must beat the
-# best single path — real aggregation, not path selection. Both legs run on
-# the lone path slot 0 (only veth-a exists at N_PATHS=1), same as
-# sweep_single_path.sh's per-leg approach.
+# Baseline = the faster of the two legs, each measured alone on path slot 0
+# under its own netem. Against Path A alone, a scheduler that put everything
+# on Path B would clear 1.5x without aggregating.
 N_PATHS=1
 
 echo "-- Baseline leg A: single path under Path A netem --"
@@ -1188,9 +948,7 @@ N_PATHS=2
 bench_apply_netem "$NETEM_A" "$NETEM_B"
 hybrid_run "$INI_STREAM" "$SERVER_LOG_T3B" "$CLIENT_LOG_T3B"
 
-# Verify the tunnel actually validated 2 paths via the control API before
-# trusting the number below as a multipath measurement — bench_wait_tunnel
-# inside hybrid_run only confirms path 0 + a single ping.
+# bench_wait_tunnel only confirms path 0; require 2 validated paths.
 observed_paths=$(bench_wait_for_n_paths 2 20 "$CTRL_PORT") && pc_rc=0 || pc_rc=$?
 if [ "$pc_rc" -eq 0 ]; then
     echo "PASS: server control API confirms n_paths=${observed_paths}"
@@ -1202,15 +960,9 @@ fi
 MULTI_RESULTS=($(run_iperf3_repeated "$HTTP_TARGET_IP" "$IPERF_DURATION_T3" "$IPERF_REPEATS_T3" MULTI))
 assert_stream_lane_used "$CLIENT_LOG_T3B" "Test3 multipath stream"
 
-# Per-path utilization assertion — the DIRECT proof of aggregation. Query
-# the server's get_status per-path byte counters (bytes_tx+bytes_rx, so the
-# check is robust to which direction the bulk flows — iperf uploads
-# client->server, landing on server-side per-path bytes_rx) BEFORE stopping
-# the tunnel, and assert BOTH paths carried real load with the lighter path
-# holding >=20% of the heavier one. A non-aggregating scheduler that pinned
-# all traffic to one path fails here even if its throughput number happened
-# to clear the ratio gate. FLOOR (100 KB) is well above handshake/probe
-# noise so an idle path can't sneak through on control frames alone.
+# Hard aggregation gate: from the server's per-path bytes (tx+rx, so the
+# direction does not matter), both live paths must carry more than FLOOR
+# (100 KB, above handshake/probe noise) and the lighter >=20% of the heavier.
 stats_mp="$(bench_query_control "$CTRL_PORT" get_status)"
 agg_check="$(echo "$stats_mp" | python3 -c "
 import sys, json
@@ -1249,17 +1001,9 @@ assert_series_floor MULTI "${MULTI_RESULTS[@]}"
 MULTI_MBPS="$(avg_of "${MULTI_RESULTS[@]}")"
 echo "  MULTI_MBPS: avg=${MULTI_MBPS} samples=(${MULTI_RESULTS[*]})"
 
-# Throughput ratio is ADVISORY, not a hard gate. It is CPU-contention-flaky
-# in the container: identical known-good builds have produced anywhere from
-# 1.11x to 1.72x purely on scheduling jitter, so a >=1.5x HARD gate here has
-# an unacceptable false-positive rate. The structural aggregation proof is
-# the per-path minshare assertion above (both paths carry >FLOOR AND the
-# lighter path holds >=20% of the heavier — that is what actually rules out a
-# non-aggregating "pin everything on one path" scheduler, and it stays the
-# SOLE hard gate for Test 3). We deliberately do NOT lower the 1.5x threshold
-# (that would gut its meaning); we only demote it to a printed WARNING.
-# Re-promote it to a hard gate once a real-HW / less-contended-CI baseline
-# exists. See docs/report/2026-07-04-hybrid-h2b-throughput.md.
+# The 1.5x ratio is advisory: in the container the same good build measured
+# 1.11x-1.72x from CPU contention alone. The minshare check above is the hard
+# gate. Make it a gate again once a less contended baseline exists.
 if awk -v b="$BEST_SINGLE_MBPS" 'BEGIN{exit !(b>0)}'; then
     AGG_RATIO="$(awk -v m="$MULTI_MBPS" -v b="$BEST_SINGLE_MBPS" 'BEGIN{printf "%.2f", m/b}')"
     echo "  ratio (multi/best_single): ${AGG_RATIO}x (advisory target >=1.5x, baseline=max-of-legs)"
@@ -1269,17 +1013,14 @@ if awk -v b="$BEST_SINGLE_MBPS" 'BEGIN{exit !(b>0)}'; then
         echo "WARNING: multipath aggregation ${AGG_RATIO}x < 1.5x advisory target (container CPU-contention flake; minshare gate above is the hard proof — not failing the suite)"
     fi
 else
-    # A zero baseline means the iperf3 measurement machinery itself broke, not
-    # a scheduling flake — that is still a real (hard) failure.
+    # A zero baseline is a broken measurement, not a flake.
     echo "FAIL: BEST_SINGLE_MBPS=0 — baseline iperf3 measurement failed, cannot compute ratio"
     fail=1
 fi
 
 # ─── Test 4/5 setup: rebuild single-path topology ─────────────────────────
-# Tests 4 and 5 prove close-mapping correctness, not scheduling — same
-# rationale as Tests 1/7/2. Test 3 left a 2-path topology behind; rebuild to
-# N=1 (re-adding the HTTP_TARGET_IP alias Test 3's rebuild also carried
-# forward, since bench_setup_netns_n fully deletes+recreates NS_SERVER).
+# Tests 4 and 5 check close mapping, not scheduling: back to one path
+# (bench_setup_netns_n recreates NS_SERVER, so re-add the alias).
 cleanup_http_server
 bench_setup_netns_n 1
 bench_add_server_host_routes 1
@@ -1291,11 +1032,8 @@ echo ""
 echo "=== Test 4: TCP half-close survives end-to-end (shutdown(SHUT_WR)) ==="
 hybrid_run "$INI_STREAM" "$SERVER_LOG_T4" "$CLIENT_LOG_T4"
 
-# Server-side responder: reads until it observes the peer's FIN (recv()
-# returns empty after "hello\n"), THEN replies, THEN closes. This ordering
-# is exactly what proves half-close survived end-to-end — if the impl
-# collapsed half-close into full-close anywhere along the client-lwIP /
-# server-egress relay, the reply never arrives.
+# The responder replies only after it sees the peer's FIN, so the reply
+# arrives only if the half-close was not turned into a full close.
 ip netns exec "$NS_SERVER" python3 -c "
 import socket
 s = socket.socket()
@@ -1324,9 +1062,7 @@ conn.close()
 " &
 HALFCLOSE_RESPONDER_PID=$!
 
-# Poll for readiness via ss (NOT a probe connect — the responder's listen
-# backlog is 1 and it does exactly one accept(), so an actual connect here
-# would consume the slot meant for the real client below).
+# Poll with ss, not a probe connect: the responder accepts exactly once.
 halfclose_ready=0
 for _ in $(seq 1 20); do
     if ip netns exec "$NS_SERVER" ss -ltn 2>/dev/null | grep -q ":${HALFCLOSE_PORT} "; then
@@ -1357,8 +1093,7 @@ else
     fi
 fi
 
-# Confirm the traffic actually took the TCP lane (not a raw fallback that
-# would mask a half-close bug).
+# A RAW fallback would hide a half-close bug.
 assert_stream_lane_used "$CLIENT_LOG_T4" "Test4 half-close stream"
 
 bench_stop_vpn
@@ -1388,25 +1123,17 @@ if [ "$rst_target_ready" -ne 1 ]; then
     wait "$RST_TARGET_PID" 2>/dev/null || true
     RST_TARGET_PID=""
 else
-    # Client-side reader, through the tunnel's TCP lane. Guarded with
-    # `timeout 10` so a genuine hang (client never sees the RST) FAILs at
-    # 10s instead of stalling the suite forever. `</dev/null` keeps the read
-    # deterministic across nc variants (some treat an open stdin as a
-    # half-duplex write channel and linger on it).
+    # `timeout 10` turns a missed RST into a FAIL, not a hang. `</dev/null`:
+    # some nc variants linger on an open stdin.
     ip netns exec "$NS_CLIENT" timeout 10 nc "$HTTP_TARGET_IP" "$RST_PORT" \
         </dev/null >"$RST_CLIENT_OUT" 2>/dev/null &
     RST_CLIENT_PID=$!
 
-    # Let real data flow before the abort — proves "flowing -> RST -> prompt
-    # teardown", not "never connected -> instant exit" (an instant exit for
-    # the wrong reason would also read as <5s and be a false pass).
+    # Let data flow first: a reader that never connected would also exit in <5s.
     sleep 1
 
-    # Reader-liveness guard: if a spurious teardown already killed the reader
-    # during the 1s warm-up (e.g. the target exited via BrokenPipeError -> a
-    # graceful close, no RST), the kill -TERM below would no-op and elapsed
-    # would read ~0 < 5s -> false pass. Flag it here and skip the elapsed
-    # assertion so the result isn't a confusing double-report.
+    # A reader already dead (e.g. a graceful close, no RST) would read as a
+    # fast teardown; fail here and skip the elapsed check.
     reader_alive=1
     if ! kill -0 "$RST_CLIENT_PID" 2>/dev/null; then
         echo "FAIL: Test 5 reader died before RST (spurious teardown during warm-up?)"
@@ -1448,7 +1175,6 @@ else
     fi
 fi
 
-# Confirm the traffic actually took the TCP lane.
 assert_stream_lane_used "$CLIENT_LOG_T5" "Test5 RST stream"
 
 bench_stop_vpn
@@ -1458,14 +1184,9 @@ bench_stop_vpn
 echo ""
 echo "=== Test 6: tcp=auto sticky per-flow lane decision across a live path bring-up ==="
 
-# Rebuild to a 2-path topology, same rationale as Test 3. Both veth pairs
-# are created (and fully addressed on both ends) up front — the client is
-# given BOTH --path args at startup, satisfying platform_linux.c's
-# ifname-resolves check (down/unaddressed is fine; only a nonexistent
-# interface is fatal there) — but path 1's CLIENT-side link is then taken
-# administratively down so it cannot complete PATH_CHALLENGE. This pins
-# active_paths_count()==1 structurally (no polling/race) until this test
-# explicitly brings it back up below.
+# Two paths, but path 1's client link starts down: the client accepts a
+# --path whose interface exists but is down, and a down link cannot complete
+# PATH_CHALLENGE, so active_paths_count() stays 1 until the test brings it up.
 cleanup_http_server
 bench_setup_netns_n 2
 bench_add_server_host_routes 2
@@ -1477,11 +1198,8 @@ ip netns exec "$NS_CLIENT" ip link set "$LANE_PATH1_CLIENT_VETH" down
 N_PATHS=2
 hybrid_run "$INI_T6" "$SERVER_LOG_T6" "$CLIENT_LOG_T6"
 
-# The client's own tunnel-assigned address (default TUN name "mqvpn0" — see
-# platform_linux.c's tun_name_cfg default). A sticky-RAW flow's packets are
-# kernel-ip_forward'd unmodified (no NAT anywhere in this topology, same
-# mechanism Test 7 relies on), so they reach the target still carrying THIS
-# address as their source/peer — the load-bearing signal below.
+# The client's tunnel address (default TUN mqvpn0): the peer a sticky-RAW
+# flow shows at the target.
 CLIENT_TUN_IP="$(ip netns exec "$NS_CLIENT" ip -4 addr show dev mqvpn0 \
     | grep -oP 'inet \K[0-9.]+' | head -1)"
 if [ -z "$CLIENT_TUN_IP" ]; then
@@ -1519,8 +1237,7 @@ else
     fi
 fi
 
-# flow_a's sticky-RAW verdict must have left a marker in the client's
-# TCP-lane flow table (raw_markers_active) — the wiring this test targets.
+# flow_a's sticky-RAW verdict leaves a marker in the client's flow table.
 if wait_for_log "$CLIENT_LOG_T6" 'raw_markers=[1-9][0-9]*' 40; then
     parse_raw_markers "$CLIENT_LOG_T6" || true
     echo "PASS: [STATUS] reports nonzero raw_markers_active (raw_markers=$RAW_MARKERS) after flow_a's sticky-RAW verdict"
@@ -1532,8 +1249,7 @@ else
     fail=1
 fi
 
-# Snapshot flow_a's progress before the path bring-up (also the byte-count
-# baseline the post-bring-up check below diffs against).
+# flow_a's byte count before path 1 comes up.
 sleep 1
 LANE_BYTES_A_BEFORE="$(cat "$LANE_BYTES_A_FILE" 2>/dev/null || echo 0)"
 [ -n "$LANE_BYTES_A_BEFORE" ] || LANE_BYTES_A_BEFORE=0
@@ -1541,12 +1257,9 @@ echo "  flow_a bytes received at target before path bring-up: ${LANE_BYTES_A_BEF
 
 # ── Bring path 1 up live ──
 ip netns exec "$NS_CLIENT" ip link set "$LANE_PATH1_CLIENT_VETH" up
-# Re-add ONLY path 1's client-side host route to the server: taking veth-b0
-# down flushed the /32 route bound to it, and without it path 1's PATH_CHALLENGE has
-# no route to the VPN listen address. `ip route replace` + `|| true` is
-# idempotent whether or not the kernel kept it — deliberately NOT
-# bench_add_server_host_routes (its server-side `ip addr add .../32 dev lo`
-# is non-idempotent and would abort under set -e on the already-present addr).
+# Taking the link down flushed path 1's /32 route to the server; restore it.
+# Not bench_add_server_host_routes: its `ip addr add` fails under set -e when
+# the address already exists.
 ip netns exec "$NS_CLIENT" ip route replace "${IP_A_SERVER_ADDR}/32" \
     via "$(bench_path_server_ip 1)" dev "$LANE_PATH1_CLIENT_VETH" \
     metric 101 2>/dev/null || true
@@ -1558,12 +1271,8 @@ else
     fail=1
 fi
 
-# ── flow_a-only window post-bring-up: prove the sticky decision was NOT
-#    re-evaluated now that active_paths_count() may have crossed 2, while
-#    flow_b does not exist yet to confound the byte-count signal. A
-#    reclassification bug would starve this counter (a non-SYN packet fed to
-#    lwIP on a 5-tuple it never saw the SYN for is simply dropped), not
-#    raise a clean error — so "still growing" is the only sound proof. ──
+# ── With path 1 up and before flow_b exists, flow_a must keep growing:
+#    re-evaluating it would stall it (see the header). ──
 sleep 2
 LANE_BYTES_A_MID="$(cat "$LANE_BYTES_A_FILE" 2>/dev/null || echo 0)"
 [ -n "$LANE_BYTES_A_MID" ] || LANE_BYTES_A_MID=0
@@ -1575,8 +1284,7 @@ else
     fail=1
 fi
 
-# ── flow_b: opened only now, with 2 paths active — tcp=auto must route it
-#    onto the real TCP lane ──
+# ── flow_b: opened with 2 paths active — tcp=auto must use the TCP lane ──
 ip netns exec "$NS_SERVER" python3 "${SCRIPT_DIR}/hybrid_h2_lane_responder.py" \
     "$LANE_PORT_B" "$LANE_PEER_B_FILE" "$LANE_BYTES_B_FILE" &
 LANE_RESPONDER_B_PID=$!
@@ -1613,12 +1321,7 @@ else
         fail=1
     fi
 
-    # flow_b is a long-lived real TCP-lane flow (still open, per the
-    # continuity check below) — tcp_flows_active must read nonzero while it
-    # is up. This is the stable window this counter's off-zero proof needs
-    # (Test 1's curl transfer is too short-lived: its flow is typically
-    # already closed by the time a [STATUS] line lands, which is why Test 1
-    # asserts tcp_flows_total instead).
+    # flow_b is long-lived, so tcp_flows_active must be nonzero now.
     if wait_for_log "$CLIENT_LOG_T6" 'flows act/tot/rej=[1-9][0-9]*/' 40; then
         parse_flows "$CLIENT_LOG_T6" || true
         echo "PASS: [STATUS] reports nonzero tcp_flows_active (act=$FLOWS_ACT tot=$FLOWS_TOT rej=$FLOWS_REJ) while flow_b is open"
@@ -1631,11 +1334,7 @@ else
     fi
 fi
 
-# ── Final continuity check: flow_a (still running) must still be sticky-RAW
-#    and still progressing now that flow_b is also live on the TCP lane —
-#    the two flows coexisting is what makes this the actual sticky-vs-
-#    reclassified proof, not just "a flow opened before path 2 happened to
-#    look RAW". ──
+# ── flow_a must still be sticky-RAW and growing alongside flow_b. ──
 sleep 2
 LANE_BYTES_A_AFTER="$(cat "$LANE_BYTES_A_FILE" 2>/dev/null || echo 0)"
 [ -n "$LANE_BYTES_A_AFTER" ] || LANE_BYTES_A_AFTER=0
@@ -1648,15 +1347,9 @@ else
     fail=1
 fi
 
-# ── Partition proof: flow_a's sticky-RAW TCP packets must land in
-#    pkts_lane_raw. flow_a is a continuous ~5 pkt/s sticky-RAW sender that
-#    ran for the whole test, so by now the client's raw lane counter is well
-#    into the dozens — far above the handful of ambient tunnel-setup ping
-#    packets. A raw count >= 10 therefore proves the TCP-candidate-to-RAW
-#    fallback is counted (before the counting-point fix, sticky-RAW TCP
-#    packets incremented NO lane counter and raw would sit at the ambient
-#    ~2-6, failing this). `raw=[1-9][0-9]+` matches only two-or-more-digit
-#    values, i.e. >= 10. ──
+# ── flow_a's sticky-RAW packets must count in the raw lane. It sends
+#    ~5 pkt/s for the whole test, so raw >= 10 (`[1-9][0-9]+`) is well above
+#    the few tunnel-setup pings. ──
 if wait_for_log "$CLIENT_LOG_T6" 'lanes tcp/dgram/raw=[0-9]+/[0-9]+/[1-9][0-9]+' 40; then
     parse_lanes "$CLIENT_LOG_T6" || true
     echo "PASS: [STATUS] raw lane counts flow_a's sticky-RAW TCP packets (tcp=$LANE_TCP dgram=$LANE_DGRAM raw=$LANE_RAW) — tcp+dgram+raw partition holds"
@@ -1668,8 +1361,6 @@ else
     fail=1
 fi
 
-# Tear down Test 6's standalone sender/responder processes explicitly
-# (independent of the VPN client/server lifecycle) before bench_stop_vpn.
 for pid in "$LANE_SENDER_A_PID" "$LANE_SENDER_B_PID" \
     "$LANE_RESPONDER_A_PID" "$LANE_RESPONDER_B_PID"; do
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
@@ -1686,39 +1377,21 @@ bench_stop_vpn
 echo ""
 echo "=== Test 8: IPv6 TCP lane (aggregation across 2 paths + failover) ==="
 
-# Rebuild a fresh 2-path topology (same rationale as Test 3/6's rebuilds).
 cleanup_http_server
 bench_setup_netns_n 2
 bench_add_server_host_routes 2
 
-# Some container base images ship IPv6 disabled at the sysctl level; this is
-# the same defensive re-enable scripts/ci_e2e/run_ipv6_multipath_test.sh
-# does for its own separate topology.
+# Some container images disable IPv6 by sysctl.
 ip netns exec "$NS_SERVER" sysctl -w net.ipv6.conf.all.disable_ipv6=0 >/dev/null 2>&1 || true
 ip netns exec "$NS_CLIENT" sysctl -w net.ipv6.conf.all.disable_ipv6=0 >/dev/null 2>&1 || true
 
-# v6 egress target — a /128 loopback alias in NS_SERVER (see the IPv6
-# addressing note above).
 ip netns exec "$NS_SERVER" ip -6 addr add "${V6_EGRESS_IP}/128" dev lo
 
-# Shape both legs before the tunnel comes up. WITHOUT this the load-share
-# assertion below is not a scheduler check but a coin flip: stream-lane
-# packets take WLB's MinRTT fallback (po_flow_hash == 0), which spills onto a
-# second path only while the lowest-SRTT one is cwnd-blocked, and an unshaped
-# veth pair is fast enough that one path never blocks. Measured on the same
-# binary, 2 runs each: unshaped gave minshare 0.00 / 0.00 (and 0.05 / 0.39 on
-# a build with a larger lwIP window — i.e. the outcome tracked an unrelated
-# buffer size, which is precisely what a load-share gate must NOT do), while
-# this shaped topology gave 0.72 / 0.78 / 0.81 / 0.86 across both builds —
-# a 3.6x margin over the >=0.2 threshold with no window sensitivity left.
-# Shaping also caps the burst at 40+100 mbit, so a slow CI runner measures
-# the same region a fast one does.
-#
-# Ordering: bench_setup_netns_n recreates the namespaces (and with them the
-# qdiscs), so netem MUST be applied after the topology, before the tunnel.
-# The profile is re-derived here rather than reusing Test 3's NETEM_A/NETEM_B
-# for the same reason this phase keeps its own copy of the load-share check:
-# Test 8 must not break silently if Test 3 is reordered or dropped.
+# Shape both legs, or the load-share check below is a coin flip (see the
+# header on the MinRTT fallback). Measured: unshaped minshare 0.00-0.39 and
+# sensitive to the lwIP window; shaped 0.72-0.86 against the 0.2 threshold.
+# Apply after bench_setup_netns_n (it recreates the qdiscs) and before the
+# tunnel. The profile is read again here so Test 8 does not depend on Test 3.
 NETEM_PROFILE_T8="lte_starlink"
 NETEM_SPEC_T8="${BENCH_ENV_NETEM[$NETEM_PROFILE_T8]}"
 echo "  profile=${NETEM_PROFILE_T8} pathA='${NETEM_SPEC_T8%%|*}' pathB='${NETEM_SPEC_T8#*|}'"
@@ -1727,9 +1400,7 @@ bench_apply_netem "${NETEM_SPEC_T8%%|*}" "${NETEM_SPEC_T8#*|}"
 N_PATHS=2
 hybrid_run "$INI_T8" "$SERVER_LOG_T8" "$CLIENT_LOG_T8"
 
-# Confirm both paths are QUIC-validated (not just L3-reachable) before
-# trusting anything below as a multipath measurement — same gate Test 3
-# uses ahead of its own aggregation measurement.
+# Require 2 QUIC-validated paths, as in Test 3.
 observed_paths_t8=$(bench_wait_for_n_paths 2 20 "$CTRL_PORT") && pc_rc_t8=0 || pc_rc_t8=$?
 if [ "$pc_rc_t8" -eq 0 ]; then
     echo "PASS: server control API confirms n_paths=${observed_paths_t8}"
@@ -1738,9 +1409,7 @@ else
     fail=1
 fi
 
-# Wait for the v6 CONNECT-IP address assignment to land and the inner v6
-# path to actually be reachable — ADDRESS_ASSIGN for v6 can trail the v4
-# tunnel-up check hybrid_run's bench_wait_tunnel already performed.
+# The v6 ADDRESS_ASSIGN can arrive after bench_wait_tunnel's v4 check.
 v6_ready=0
 for _ in $(seq 1 20); do
     if ip netns exec "$NS_CLIENT" ping -6 -c 1 -W 1 "$V6_TUNNEL_SERVER_IP" >/dev/null 2>&1; then
@@ -1756,14 +1425,8 @@ else
     echo "OK: IPv6 tunnel reachable (${V6_TUNNEL_SERVER_IP})"
 fi
 
-# ── Aggregation: a short iperf3 -6 burst through the v6 stream-lane target,
-#    then the same load-share check SHAPE Test 3 uses (both paths must
-#    carry real load, lighter path >=20% of the heavier) — the direct proof
-#    against a scheduler that pinned all traffic on one path. A fresh copy
-#    of the check (not a shared function with Test 3) so this phase cannot
-#    perturb Test 3's already-verified logic. The absolute byte floor is
-#    HALF of Test 3's (see the FLOOR clause below) — same shape, different
-#    threshold, deliberately not tracking Test 3's value. ──
+# ── Aggregation: one iperf3 -6 burst, then Test 3's load-share check with a
+#    floor of 50 KB (a single burst moves fewer bytes). ──
 IPERF_DURATION_T8=6
 V6_IPERF_MBPS="$(run_iperf3_v6_through_tunnel "$V6_EGRESS_IP" "$IPERF_DURATION_T8")"
 echo "  IPv6 iperf3 (both paths active): ${V6_IPERF_MBPS} Mbps"
@@ -1774,8 +1437,6 @@ else
     fail=1
 fi
 
-# Prove the stream lane carried this traffic (not a silent raw fallthrough)
-# while the client is still alive.
 assert_stream_lane_used "$CLIENT_LOG_T8" "Test8 v6 stream"
 
 stats_t8="$(bench_query_control "$CTRL_PORT" get_status)"
@@ -1819,11 +1480,8 @@ else
     fail=1
 fi
 
-# ── Failover: a long-lived v6 TCP-lane flow, then bring one path down and
-#    confirm it keeps flowing on the survivor — same technique
-#    scripts/ci_e2e/run_ipv6_multipath_test.sh's Test 4 uses (bring Path A
-#    down, confirm traffic continues on Path B), applied here to a real
-#    TCP-lane flow instead of ping. ──
+# ── Failover: a long-lived v6 TCP-lane flow must keep flowing after path 0's
+#    link goes down. ──
 ip netns exec "$NS_SERVER" python3 "${SCRIPT_DIR}/hybrid_h2_lane_responder.py" \
     "$V6_LANE_PORT" "" "$V6_BYTES_FILE" "$V6_EGRESS_IP" &
 V6_SINK_PID=$!
@@ -1840,9 +1498,7 @@ else
         echo "FAIL: Test 8 IPv6 flow never started exchanging data within 20s"
         fail=1
     else
-        # flows act/tot/rej must show a nonzero ACTIVE count while this
-        # long-lived flow is open — same rationale as Test 6's flow_b check
-        # (Test 1's curl is too short-lived for tcp_flows_active).
+        # Long-lived flow, so tcp_flows_active must be nonzero.
         if wait_for_log "$CLIENT_LOG_T8" 'flows act/tot/rej=[1-9][0-9]*/' 40; then
             parse_flows "$CLIENT_LOG_T8" || true
             echo "PASS: [STATUS] reports nonzero tcp_flows_active (act=$FLOWS_ACT tot=$FLOWS_TOT rej=$FLOWS_REJ) for the open IPv6 flow"
@@ -1869,10 +1525,7 @@ else
         [ -n "$V6_BYTES_BEFORE" ] || V6_BYTES_BEFORE=0
         echo "  IPv6 flow bytes received before failover: ${V6_BYTES_BEFORE}"
 
-        # Bring path 0's client-side link down; the surviving path (path 1)
-        # keeps the flow's underlying multipath QUIC connection alive — the
-        # same RTM_DELLINK-driven drop-path lifecycle production traffic
-        # goes through on a real link loss.
+        # Path 0's link down; path 1 must carry the connection on.
         ip netns exec "$NS_CLIENT" ip link set "$(bench_path_veth_client 0)" down
         sleep 3
 
@@ -1886,8 +1539,7 @@ else
             fail=1
         fi
 
-        # Restore path 0 so bench_cleanup's teardown doesn't have to
-        # special-case a downed link.
+        # Restore path 0 for bench_cleanup.
         ip netns exec "$NS_CLIENT" ip link set "$(bench_path_veth_client 0)" up
     fi
 fi

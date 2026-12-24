@@ -3,10 +3,12 @@
 # Copyright (c) 2026 mp0rta and mqvpn contributors
 """seqgen.py - numbered UDP packets for counting what a tunnel delivers.
 
-  seqgen.py send --dst IP --port P --count N --size S --pps R
+  seqgen.py send --dst IP --port P --count N --size S --pps R [--warmup SECS]
   seqgen.py recv --port P --count N [--bind IP] [--idle 3] [--timeout 120]
 
 Each payload starts with a 32-bit big-endian counter 0..N-1, padded to S bytes.
+With --warmup, send first sends SECS x R packets numbered from N up, at the same
+rate, which recv does not count.
 recv prints one line, "received=<n> missing=<n> duplicate=<n>": numbers seen at
 least once, numbers in [0, N) never seen, and numbers seen more than once.
 Works for IPv4 and IPv6 (a ':' in the address selects IPv6). Standard library only.
@@ -27,16 +29,19 @@ def send(a):
         sys.exit("size must be >= 4")
     s = socket.socket(fam(a.dst), socket.SOCK_DGRAM)
     pad = bytes(a.size - 4)
+    warm = int(a.warmup * a.pps)
+    total = warm + a.count
     start = time.monotonic()
-    for i in range(a.count):
+    for k in range(total):
+        i = a.count + k if k < warm else k - warm
         s.sendto(struct.pack(">I", i) + pad, (a.dst, a.port))
         # Pace in 1 ms batches: a sleep per packet would cap the rate at the timer's resolution.
-        if i % 16 == 15:
-            lag = start + (i + 1) / a.pps - time.monotonic()
+        if k % 16 == 15:
+            lag = start + (k + 1) / a.pps - time.monotonic()
             if lag > 0:
                 time.sleep(lag)
     took = time.monotonic() - start
-    print("sent=%d seconds=%.3f achieved_pps=%.0f" % (a.count, took, a.count / took))
+    print("sent=%d warmup=%d seconds=%.3f achieved_pps=%.0f" % (a.count, warm, took, total / took))
 
 
 def recv(a):
@@ -87,6 +92,7 @@ def main():
     ps.add_argument("--count", type=int, required=True)
     ps.add_argument("--size", type=int, default=100)
     ps.add_argument("--pps", type=float, required=True)
+    ps.add_argument("--warmup", type=float, default=0)
     pr = sub.add_parser("recv")
     pr.add_argument("--port", type=int, required=True)
     pr.add_argument("--count", type=int, required=True)

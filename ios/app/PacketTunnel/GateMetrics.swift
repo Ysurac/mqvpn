@@ -7,17 +7,11 @@ import os
 
 private let metricsLog = Logger(subsystem: "org.mqvpn.app", category: "metrics")
 
-/// Periodic (10s) memory + path snapshot dump for the on-device acceptance
-/// gate procedures.
-/// Every line starts with the grep-stable "GATE| " prefix the gate scripts
-/// key on — do not change it without updating those scripts.
+/// Memory + path snapshot logged every 10 s for on-device checks. Every line
+/// starts with the "GATE| " prefix those checks grep for; keep it stable.
 ///
-/// Collection runs on the tick thread: `MqvpnEngine.state()`/`paths()` are
-/// tick-thread-confined per its threading contract, and `PathBinder`'s
-/// `currentFds()` reads its tick-thread-confined `slots`. `start()` itself
-/// is only ever invoked on the tick thread (the provider's `resumeStart`
-/// action), so it registers the collector as a periodic of the engine's
-/// loop, which fires it on the tick thread until the loop exits.
+/// Runs as a periodic of the engine's loop, on the tick thread, because the
+/// engine and PathBinder accessors it reads are tick-thread confined.
 final class GateMetrics {
     private let engine: MqvpnEngine
     private let binder: PathBinder

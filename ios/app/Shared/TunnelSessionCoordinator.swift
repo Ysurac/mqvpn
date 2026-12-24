@@ -3,7 +3,7 @@
 
 import Foundation
 
-/// Why a tunnel start attempt failed (spec D6). Equatable compares
+/// Why a tunnel start attempt failed. Equatable compares
 /// `.settings` payloads as NSError (domain+code), which is what the host
 /// tests need.
 enum StartFailure: Equatable {
@@ -23,7 +23,7 @@ enum StartFailure: Equatable {
     }
 }
 
-/// Value-type state machine for the tunnel session lifecycle (spec D6).
+/// Value-type state machine for the tunnel session lifecycle.
 /// Foundation-only. `Info` is the tunnel-config payload
 /// (`mqvpn_tunnel_info_t` in the provider; anything Equatable in tests).
 /// The provider is an adapter: it feeds inputs under its lock and executes
@@ -53,7 +53,7 @@ struct TunnelSessionCoordinator<Info> {
     /// tunnel_closed reasons the session survives (the core reconnects):
     /// MQVPN_ERR_CLOSED (-10) and MQVPN_ERR_PROTOCOL (-6; a disconnect
     /// during a reconnect's CONNECT-IP surfaces as PROTOCOL). Hardcoded —
-    /// Shared/ compiles without the C module; T5 pins the values.
+    /// Shared/ compiles without the C module; the host tests pin the values.
     private static var transientReasons: Set<Int32> { [-10, -6] }
 
     /// False when the session does not reconnect (ProtectionSettings.reconnects):
@@ -163,9 +163,9 @@ struct TunnelSessionCoordinator<Info> {
                 phase = .reasserting
                 return entering ? [.enterReasserting] : []
             }
-            // TLS (-4), AUTH (-5), unknown: fail closed (spec D6 — network
-            // fetch is disallowed in SystemTrust, so a TLS failure during
-            // reasserting is a certificate problem, not a transient).
+            // TLS (-4), AUTH (-5), unknown: fail closed. SystemTrust never
+            // fetches, so a TLS failure while reasserting is a certificate
+            // problem, not a transient.
             if case .applying = apply {
                 apply = .applying(pending: nil, stale: true)
             }

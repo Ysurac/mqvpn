@@ -40,11 +40,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
-# The per-cycle "did the path actually come back" check greps an INFO-level
-# marker out of the client log, so this suite needs info level. Set before
-# sourcing so ci_stress_env.sh's own warn default does not win; an explicit
-# CI_STRESS_LOG_LEVEL from the environment still overrides it (and disables
-# that check, with a notice).
+# The path-return check greps an INFO marker, so default to info (set before
+# sourcing, or ci_stress_env.sh's warn wins). A lower CI_STRESS_LOG_LEVEL from
+# the environment disables that check.
 CI_STRESS_LOG_LEVEL="${CI_STRESS_LOG_LEVEL:-info}"
 
 source "${SCRIPT_DIR}/ci_stress_env.sh"
@@ -53,28 +51,17 @@ MQVPN="${1:-${MQVPN}}"
 
 NUM_CYCLES="${NUM_CYCLES:-100}"   # env override for short local runs
 SCHEDULER="wlb"
-# Which fault kinds this run exercises. `blackhole` is deliberately NOT in
-# the default set: it reproduces a live scheduling weakness rather than a
-# regression, so leaving it on would keep the weekly job permanently red.
-#
-# Measured 2026-09-09 (100 cycles, 2-path netns, iperf3 -P 4 saturating the
-# tunnel): blackholing Path B — the path carrying ~14% of the traffic — makes
-# every unpinned inner probe die, 20 of 20 echoes lost on 15 of 16 cycles,
-# while the tunnel itself keeps moving 170-250 Mbps on Path A. Blackholing
-# Path A instead never failed. WLB does guard against blackholed paths
-# (wlb_find_path_ctx drops a path once ctl_pto_count reaches
-# WLB_PTO_EVICT_THRESH), but that counter only advances when a path has
-# unacked data timing out, and QUIC rearms the PTO from the most recent
-# ack-eliciting packet — so a steady low-rate trickle onto a dead path can
-# keep the deadline in the future forever and the path never looks unhealthy.
-# Re-enable with CI_STRESS_FAULT_KINDS to reproduce.
+# `blackhole` is off by default: it hits a known WLB weakness, not a
+# regression. With Path B (the slower one) blackholed under load, unpinned
+# probes all die while Path A carries the tunnel. wlb_find_path_ctx evicts a
+# path at WLB_PTO_EVICT_THRESH PTOs, but a steady trickle onto the dead path
+# keeps rearming its PTO, so it never looks unhealthy. Enable it with
+# CI_STRESS_FAULT_KINDS to reproduce.
 read -r -a FAULT_KINDS <<< "${CI_STRESS_FAULT_KINDS:-admin_down carrier_loss}"
 RUN_STAMP="$(date +%Y%m%d_%H%M%S)"
 
-# Capture the VPN logs instead of letting them flood the console: the
-# per-cycle checks read the client log, and only the window around a failure
-# is printed (the whole file is archived when the run goes red) rather than
-# every line of a 30-minute run.
+# VPN logs go to files: the per-cycle checks read the client log, a failure
+# prints only its window, and a red run archives the whole file.
 VPN_SERVER_LOG="$(mktemp)"
 VPN_CLIENT_LOG="$(mktemp)"
 export CI_STRESS_SERVER_LOG="$VPN_SERVER_LOG"
@@ -200,10 +187,8 @@ for ((i = 1; i <= NUM_CYCLES; i++)); do
         ip netns exec "$NS_CLIENT" ip link set "$FAULT_VETH_C" down
         ;;
     carrier_loss)
-        # Only the PEER goes down, so the client keeps IFF_UP, its address
-        # and its routes, and loses IFF_RUNNING. Downing the local end would
-        # be seen as an admin down instead — the same reason
-        # scripts/ci_e2e/run_carrier_flap_test.sh faults the peer.
+        # Only the PEER goes down: the client keeps IFF_UP, address and routes
+        # and loses IFF_RUNNING (downing the local end would be admin_down).
         ip netns exec "$NS_SERVER" ip link set "$FAULT_VETH_S" down
         ;;
     blackhole)
@@ -216,19 +201,12 @@ for ((i = 1; i <= NUM_CYCLES; i++)); do
 
     # (c) Traffic on the surviving path only
     if [ "$FAULT_KIND" = "blackhole" ]; then
-        # Assert the failover here rather than after recovery: with no kernel
-        # event to observe, "the tunnel stayed up while one path silently ate
-        # every packet" is the only thing this kind proves, and it is
-        # unobservable once the path is healthy again.
+        # Assert the failover now: with no kernel event, "the tunnel stayed up
+        # while one path ate every packet" is all this kind proves.
         #
-        # The probe has to be a sample, not a single shot. ICMP is
-        # deliberately unpinned (src/flow_sched.c pins inner TCP, and UDP only
-        # under wlb_udp_pin), so WLB sprays these echoes across both paths per
-        # packet: while one path discards everything, an echo needs both its
-        # request and its reply to miss that path, which measured out at
-        # roughly a third of attempts. Five attempts lost that coin flip on 2
-        # of 16 cycles; twenty put a false red near 1e-4 per cycle while still
-        # fitting in the same ~5s window.
+        # ICMP is unpinned (src/flow_sched.c), so WLB spreads echoes over both
+        # paths and only about a third get through; twenty attempts keep a
+        # false red near 1e-4 per cycle within ~5s.
         if ! PING_OUT=$(ip netns exec "$NS_CLIENT" ping -c 20 -i 0.2 -W 1 "$TUNNEL_SERVER_IP" 2>&1); then
             echo "  [$TAG] FAIL: tunnel dead while the path was blackholed"
             echo "$PING_OUT" | tail -n 3 | sed 's/^/    /'
@@ -257,11 +235,9 @@ for ((i = 1; i <= NUM_CYCLES; i++)); do
     esac
 
     if [ "$FAULT_KIND" != "blackhole" ]; then
-        # Path B reaches the server only through the via-route, which an
-        # admin down flushes. The carrier-up event has already fired without
-        # it, so the client's re-add gate deferred; the library's 3s recovery
-        # timer re-checks the FIB and re-adds the path once the route is
-        # back, well inside the wait below.
+        # Path B needs the via-route, which admin down flushed. The carrier-up
+        # re-add was deferred without it; the 3s recovery timer re-adds the
+        # path once the route is back.
         if [ "$FAULT_LABEL" = "B" ] && ! ci_stress_add_path_b_route; then
             echo "  [$TAG] FAIL: could not restore Path B's route to the server"
             CYCLE_OK=false
@@ -273,11 +249,9 @@ for ((i = 1; i <= NUM_CYCLES; i++)); do
     # (e) Let traffic recover (10s: QUIC path revalidation takes ~10-15s)
     sleep 10
 
-    # (f) Verify the faulted path is back, not just that the surviving one
-    #     still answers — a permanently dead path otherwise only surfaces
-    #     indirectly, cycles later, which is how the 2026-07 route-gate
-    #     regression stayed hidden for two months. A blackhole never removes
-    #     the path, so there is nothing to re-add in that case.
+    # (f) Verify the faulted path itself is back; otherwise a dead path shows
+    #     only indirectly, cycles later. A blackhole never removes the path,
+    #     so there is nothing to re-add then.
     if [ "$FAULT_KIND" != "blackhole" ] && [ "$ASSERT_PATH_RETURN" -eq 1 ]; then
         if ! ci_stress_wait_log_after "$VPN_CLIENT_LOG" \
                 "path\[[0-9]+\] activated:.*iface=${FAULT_VETH_C}" "$LOG_MARK" 5; then
@@ -444,9 +418,7 @@ print(json.dumps(result, indent=2))
 
 # ── Archive the VPN logs on a red run ──
 #
-# The console only carries the window around each failing cycle, and the
-# workflow uploads this directory — so keep the full picture next to the JSON
-# when there is something to explain.
+# The workflow uploads this directory; the console has only failure windows.
 if [ "$STATUS" = "fail" ]; then
     tail -n 5000 "$VPN_CLIENT_LOG" > "${CI_STRESS_RESULTS}/failover_storm_client_${RUN_STAMP}.log"
     tail -n 5000 "$VPN_SERVER_LOG" > "${CI_STRESS_RESULTS}/failover_storm_server_${RUN_STAMP}.log"

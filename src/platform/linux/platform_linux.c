@@ -196,14 +196,9 @@ cb_tunnel_config_ready(const mqvpn_tunnel_info_t *info, void *user_ctx)
         event_add(p->ev_status, &tv);
     }
 
-    /* Start periodic dropped-path re-add timer. Carrier-up netlink events
-     * fire only once and `netmon_try_readd_removed_path()` can fail synchronously
-     * (e.g. re-adding is deferred while the interface has no route to the
-     * server yet). Without this timer the slot
-     * would sit in CLOSED_DROPPED indefinitely — no further netlink event
-     * arrives because IP and link state never change again. The library's
-     * tick_drive_retry_timer only services CREATE_WAIT/DEGRADED, not
-     * CLOSED_DROPPED, so a platform-side timer is needed. */
+    /* Periodic re-add of dropped paths: a carrier-up event fires once and the
+     * re-add can fail then (no route to the server yet), after which no event
+     * comes. The library's retry timer does not service CLOSED_DROPPED. */
     if (!p->ev_recover) p->ev_recover = evtimer_new(p->eb, recover_dropped_paths_cb, p);
     if (p->ev_recover) {
         struct timeval tv = {.tv_sec = RECOVER_INTERVAL_SEC};
@@ -219,13 +214,9 @@ fail:
     if (p->tun.fd >= 0) mqvpn_tun_destroy(&p->tun);
     p->tun.fd = -1;
     p->tun_up = 0;
-    /* Host state, not wire state — the TUN, its addressing, the routes, the
-     * kill switch — so an in-process retry every ReconnectInterval seconds
-     * would fail identically forever and tell nobody; Reconnect covers the
-     * connection dropping, not a host the client cannot configure. Mark fatal
-     * so the event loop exits non-zero once the disconnect below reaches
-     * CLOSED, and leave it to the supervisor. Same as the Windows twin
-     * (platform_windows.c cb_tunnel_config_ready, its rc in win_platform_run_client). */
+    /* A host the client cannot configure fails the same way on every retry,
+     * so exit non-zero once the disconnect reaches CLOSED and leave it to the
+     * supervisor (as on Windows). */
     p->fatal_error = PLATFORM_FATAL_TUNNEL_SETUP;
     p->shutting_down = 1;
     /* Record it now: the disconnect reaches CLOSED at once, but tunnel_closed
@@ -284,11 +275,8 @@ cb_state_changed(mqvpn_client_state_t old_state, mqvpn_client_state_t new_state,
      * that stale fd events don't fire ("tun read: Bad file descriptor").
      * The TUN will be recreated in cb_tunnel_config_ready on reconnect. */
     if (new_state == MQVPN_STATE_RECONNECTING || new_state == MQVPN_STATE_CLOSED) {
-        /* PR5: path lifecycle state is owned by libmqvpn — no state mirror
-         * to reset here. Library handles slot recycling across reconnects.
-         * Each slot's recover_failures IS reset — Level-2 reconnect creates
-         * a fresh xquic conn with fresh path_id namespace, so prior failures
-         * shouldn't count against the new connection's retry budget. */
+        /* A reconnect is a new connection: earlier failures do not count
+         * against its retry budget. */
         for (int i = 0; i < p->n_paths; i++)
             p->paths[i].recover_failures = 0;
         if (p->ev_status) event_del(p->ev_status); /* pause — reused on reconnect */
@@ -321,9 +309,6 @@ static void
 cb_path_event(mqvpn_path_handle_t path, mqvpn_path_status_t status, void *user_ctx)
 {
     platform_ctx_t *p = (platform_ctx_t *)user_ctx;
-    /* PR5: path lifecycle state is owned entirely by libmqvpn. Platform
-     * no longer mirrors recoverable / removed state — netmon_try_reactivate_by_ifname
-     * queries lib state directly via mqvpn_client_get_paths(). */
     const char *iface;
     PLATFORM_PATH_IFACE(iface, p, path);
     char line[PLATFORM_PATH_LINE_MAX];
@@ -572,12 +557,9 @@ on_tun_read(evutil_socket_t fd, short what, void *arg)
         }
     }
 
-    /* The sends above updated the engine's requested wake (pacing flush,
-     * PTO) — drive the engine and re-arm the tick from it, exactly as
-     * on_socket_read does. Without this, outbound-only traffic leaves the
-     * old timer armed: if the sent packet is lost, no ACK arrives to
-     * re-arm, and the PTO probe waits on the stale (possibly seconds-out)
-     * timer. */
+    /* The sends changed the engine's wake time (pacing, PTO): re-arm from it,
+     * or outbound-only traffic keeps the stale timer and a lost packet's PTO
+     * probe waits on it. */
     mqvpn_client_tick(p->client);
     schedule_next_tick(p);
 }
@@ -586,26 +568,20 @@ void
 on_socket_read(evutil_socket_t fd, short what, void *arg)
 {
     (void)what;
-    /* The event's arg is its slot (platform_path_arm), so no fd -> slot
-     * scan: nothing on the receive path mutates the table — the netlink
-     * re-add runs from its own libevent event, never reentrantly here. */
+    /* arg is the slot (platform_path_arm); nothing on the receive path
+     * changes the table, so it stays valid. */
     platform_path_t *s = (platform_path_t *)arg;
     platform_ctx_t *p = s->p;
 
     if (!s->bind_ctx) {
-        /* Unreachable by construction: a read event is armed only after
-         * add_path succeeded (startup loop, netmon re-add), and
-         * platform_path_close_socket frees it before the transport is
-         * released. Kept anyway: were an invariant ever broken, a
-         * level-triggered event on a socket nobody drains would spin at
-         * 100 % CPU — disarming it turns that into this one WARN. */
+        /* Unreachable: the event is armed only after add_path succeeded. If
+         * it ever happens, an undrained level-triggered event would spin the
+         * CPU, so disarm it. */
         LOG_WRN("path rx: no transport for fd=%d, disarming its event", (int)fd);
         platform_path_disarm(s);
         return;
     }
-    /* Budget, truncation, GRO split and counters all live in the bind now
-     * (shared with the server's read path). A hard error is ignored here,
-     * as before: netlink owns drop detection. */
+    /* A hard error is ignored: netlink owns drop detection. */
     (void)mqvpn_bind_posix_path_drain(s->bind_ctx, p->client, s->handle, BULK_READ_COUNT);
 
     /* Drive engine after receiving packets */
@@ -991,9 +967,8 @@ client_session_start(platform_ctx_t *ctx, const mqvpn_client_cfg_t *cfg)
             }
         }
 
-        /* Transport ctx borrows the fd. Buffers (7 MiB, as before) and GRO
-         * are its job; "udp-gro: " is logged HERE (site-specific wording the
-         * e2e config test asserts, Arm C requires absence when UdpGro=false). */
+        /* The transport ctx borrows the fd and sets buffers and GRO. The
+         * "udp-gro: " lines are e2e markers, absent when UdpGro=false. */
         mqvpn_bind_posix_opts_t bopts = {0};
         bopts.struct_size = sizeof(bopts);
         bopts.udp_gso = cfg->udp_gso;
@@ -1108,10 +1083,8 @@ client_session_stop(platform_ctx_t *ctx)
         ctx->rx_queue_drops += q;
     }
 
-    /* Library teardown FIRST, while every callback-owned platform object is
-     * still alive (see the pre-refactor comment history: the destroy-time
-     * flush drives the engine and can fire cb_state_changed). Path fds must
-     * outlive the destroy (the flush sends on them). */
+    /* Library first, while everything its callbacks touch is alive: the
+     * destroy-time flush can fire cb_state_changed. */
     if (ctx->client) mqvpn_client_destroy(ctx->client);
     ctx->client = NULL;
     for (int i = 0; i < ctx->n_paths; i++)
@@ -1152,21 +1125,13 @@ client_session_stop(platform_ctx_t *ctx)
         event_free(ctx->ev_recover);
     }
 
-    /* Receive-side offload summary (counters documented in platform_ctx_t).
-     * Emitted on every teardown path — including gro_config=0 — so the bench
-     * and e2e can parse one stable line per run regardless of configuration.
-     * (The failures before the client exists — host resolve, config alloc,
-     * client create — never get here and emit nothing; every later failure
-     * does and emits zeros. Either way the run carried no
-     * traffic, so a consumer must treat a missing line and a zero line the
-     * same.) Deliberately NOT prefixed "udp-gro: ": that prefix is an
-     * enablement marker whose absence is asserted when UdpGro=false. */
+    /* Logged on every teardown, gro_config=0 included, so bench and e2e can
+     * parse one line per run (failures before the client exists log none; a
+     * missing and a zero line both mean no traffic). Not prefixed "udp-gro: ",
+     * whose absence e2e asserts when UdpGro=false. */
     LOG_INF(UDP_RX_LINE_FMT, ctx->gro_receives, ctx->gro_datagrams, ctx->udp_gro);
 
-    /* Path fds (and their read events) close only here, after the library
-     * is gone (see the destroy comment above): the
-     * destroy-time flush sends on them, and the library never closes them
-     * itself. */
+    /* Path fds close only after the library is gone; it never closes them. */
     platform_paths_close_all(ctx);
 
     if (session_cleanup_failed(ctx)) return -1;
@@ -1300,12 +1265,8 @@ linux_platform_run_client(const mqvpn_client_cfg_t *cfg,
  *  Server platform layer
  * ================================================================ */
 
-/* Registry entry tracking readiness interest for one egress TCP fd that
- * the core (src/hybrid/tcp_egress.c) opened and manages itself — the
- * platform only maps the fd to the libevent event multiplexing it.
- * libevent events aren't individually mutable, so a want_read/want_write
- * change means tearing down and recreating the event (see
- * platform_egress_fd_register()). */
+/* One egress TCP fd that the core (src/hybrid/tcp_egress.c) owns; the
+ * platform only maps it to its libevent event. */
 typedef struct {
     int fd; /* -1 = empty slot */
     struct event *ev;
@@ -1341,19 +1302,13 @@ typedef struct server_platform_ctx_s {
     ctrl_socket_t *ctrl;
     char tun_name_cfg[IFNAMSIZ]; /* configured TUN name ("" = mqvpn0) */
 
-    /* Receive-side offload telemetry — same meaning as platform_ctx_t's pair.
-     * Accumulators only: the bind counts inside the transport ctx, so these
-     * hold what has already been harvested (at teardown) and svr_rx_stats
-     * adds the live ctx numbers on top when the control API asks. No udp_gro
-     * flag here: the listen socket is created exactly once, so teardown reads
-     * cfg->udp_gro. */
-    uint64_t gro_receives;  /* recvmsg calls whose data was delivered —
-                             * same exclusions as platform_ctx_t's pair */
+    /* RX offload counters harvested at teardown (as platform_ctx_t's pair);
+     * svr_rx_stats adds the live transport ctx numbers on top. */
+    uint64_t gro_receives;  /* recvmsg calls whose data was delivered */
     uint64_t gro_datagrams; /* datagrams delivered to the library */
 
-    /* Egress fd registry (hybrid TCP lane, D1). Sized once at server start
-     * from mqvpn_server_egress_fd_budget() so the platform's registry and
-     * the core's own fd cap can never drift apart. */
+    /* Egress fd registry (hybrid TCP lane), sized from
+     * mqvpn_server_egress_fd_budget() so it matches the core's fd cap. */
     egress_fd_slot_t *egress_fds;
     int n_egress_fds;
 } server_platform_ctx_t;
@@ -1555,21 +1510,18 @@ svr_on_socket_read(evutil_socket_t fd, short what, void *arg)
     (void)what;
     server_platform_ctx_t *sp = (server_platform_ctx_t *)arg;
 
-    /* Semantics (budget, truncation, GRO split, counters) live in the bind —
-     * shared with the client's on_socket_read. A hard error is ignored here,
-     * as before. */
+    /* A hard error is ignored, as on the client. */
     (void)mqvpn_bind_posix_server_drain(sp->bind_ctx, sp->server, BULK_READ_COUNT);
 
     mqvpn_server_tick(sp->server);
     svr_schedule_next_tick(sp);
 }
 
-/* ─── Egress fd registry (hybrid TCP lane, D1) ───
+/* ─── Egress fd registry (hybrid TCP lane) ───
  *
- * The core (src/hybrid/tcp_egress.c) owns every egress fd's socket()/
- * connect()/send()/recv()/close() syscalls directly; these callbacks only
- * (un)register the platform's interest in an already-open fd. Linear scan
- * is fine — register/unregister fire on state-change, not per-packet. */
+ * The core issues every syscall on egress fds; these callbacks only
+ * (un)register interest. Linear scan: they run on state changes, not per
+ * packet. */
 
 static egress_fd_slot_t *
 find_egress_slot(server_platform_ctx_t *sp, int fd)
@@ -1614,8 +1566,7 @@ platform_egress_fd_register(int fd, int want_read, int want_write, void *fd_ctx,
         return;
     }
 
-    /* Re-register: tear down the old event with stale want_read/want_write
-     * flags first — libevent events aren't individually mutable. */
+    /* libevent events cannot change their flags: replace the event. */
     if (slot->ev) {
         event_del(slot->ev);
         event_free(slot->ev);
@@ -1649,10 +1600,8 @@ platform_egress_fd_unregister(int fd, void *user_ctx)
     egress_fd_slot_t *slot = find_egress_slot(sp, fd);
     if (!slot) return;
 
-    /* Load-bearing libevent guarantee: event_del also removes a pending
-     * activation already queued in the current loop pass, so once this
-     * returns, on_egress_fd_event can never fire for this (possibly
-     * already-destroyed) flow again. */
+    /* event_del also cancels an activation already queued this loop pass, so
+     * on_egress_fd_event never fires for this (maybe freed) flow again. */
     if (slot->ev) {
         event_del(slot->ev);
         event_free(slot->ev);
@@ -1662,10 +1611,8 @@ platform_egress_fd_unregister(int fd, void *user_ctx)
     slot->fd_ctx = NULL;
 }
 
-/* mqvpn_server_callbacks_t.egress_dst_is_local: one RTM_GETROUTE
- * (route_check.c), answered inside the send() call, so the event loop never
- * waits on it. It runs once per connect-tcp request, which is about to
- * create a socket and connect() anyway. */
+/* egress_dst_is_local: one RTM_GETROUTE (route_check.c), answered within the
+ * send() call; once per connect-tcp request. */
 static int
 platform_egress_dst_is_local(const struct sockaddr *dst, socklen_t dst_len,
                              void *user_ctx)
@@ -1727,8 +1674,14 @@ svr_create_udp_socket(const char *addr, int port, struct sockaddr_storage *out_a
 
     memset(out_addr, 0, sizeof(*out_addr));
     if (af == AF_INET6) {
-        int v6only = 1;
-        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+        /* [::] also takes IPv4 clients, as IPv4-mapped addresses, so one
+         * server serves both families; a specific IPv6 address stays IPv6 only */
+        int v6only = !IN6_IS_ADDR_UNSPECIFIED(&addr6);
+        if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only)) < 0) {
+            LOG_ERR("IPV6_V6ONLY: %s", strerror(errno));
+            close(fd);
+            return -1;
+        }
         struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)out_addr;
         sin6->sin6_family = AF_INET6;
         sin6->sin6_port = htons((uint16_t)port);
@@ -1760,12 +1713,8 @@ svr_create_udp_socket(const char *addr, int port, struct sockaddr_storage *out_a
     return fd;
 }
 
-/* Control-API view of the receive-side offload counters (ctrl_rx_stats_fn).
- * The live numbers sit in the transport ctx while sp holds the totals of
- * whatever has already been harvested, so BOTH halves are added or the
- * control API under-reports. Nothing can be counted twice: the teardown
- * harvest runs after ctrl_socket_destroy, so no request survives to see a
- * ctx's numbers both live and accumulated. */
+/* ctrl_rx_stats_fn: harvested totals plus the live transport ctx numbers.
+ * No double count: the teardown harvest runs after ctrl_socket_destroy. */
 static void
 svr_rx_stats(void *arg, uint64_t *receives, uint64_t *datagrams, uint64_t *queue_drops)
 {
@@ -1774,8 +1723,7 @@ svr_rx_stats(void *arg, uint64_t *receives, uint64_t *datagrams, uint64_t *queue
     if (sp->bind_ctx) mqvpn_bind_posix_server_get_stats(sp->bind_ctx, &st);
     *receives = sp->gro_receives + st.rx_receives;
     *datagrams = sp->gro_datagrams + st.rx_datagrams;
-    /* A property of the one listen socket, which outlives every control
-     * request: nothing to accumulate across transport ctxs. */
+    /* The one listen socket's counter: nothing to accumulate. */
     *queue_drops = st.rx_queue_drops;
 }
 
@@ -1891,8 +1839,7 @@ linux_platform_run_server(const mqvpn_server_cfg_t *cfg)
         return 1;
     }
 
-    /* Egress fd registry (hybrid TCP lane, D1). Sized from the same budget
-     * tcp_egress.c will itself enforce, so the two caps cannot drift. */
+    /* Sized from the budget tcp_egress.c enforces. */
     sp.n_egress_fds = mqvpn_server_egress_fd_budget(sp.server);
     if (sp.n_egress_fds > 0) {
         sp.egress_fds = calloc((size_t)sp.n_egress_fds, sizeof(*sp.egress_fds));
@@ -1924,10 +1871,9 @@ linux_platform_run_server(const mqvpn_server_cfg_t *cfg)
     bopts.struct_size = sizeof(bopts);
     bopts.udp_gso = cfg->udp_gso;
     bopts.udp_gro = cfg->udp_gro;
-    /* The bind's default (7 MiB, forced past rmem_max/wmem_max when
-     * privileged), as on every client path: this one socket takes every
-     * client's traffic, and each overflow of its receive queue drops a whole
-     * GRO batch of datagrams that nothing retransmits. */
+    /* Bind default buffers (7 MiB, forced when privileged): this one socket
+     * takes every client's traffic, and each receive-queue overflow drops a
+     * whole GRO batch. */
     bopts.socket_buf_bytes = 0;
     snprintf(bopts.tag, sizeof(bopts.tag), "server");
     if (mqvpn_bind_posix_server_new(sp.udp_fd, &bopts, &sp.bind_ctx) != MQVPN_OK) {
@@ -2003,10 +1949,7 @@ linux_platform_run_server(const mqvpn_server_cfg_t *cfg)
     rc = sp.fatal_error ? 1 : 0;
 
 cleanup:
-    /* Teardown contract (same as the client): RX quiesced (dispatch returned),
-     * harvest the transport's RX counters BEFORE server_destroy finalises the
-     * ctx, then destroy (final flush still sends on the open fd), then close
-     * the fd and emit the udp-rx line. */
+    /* Teardown order as on the client (see client_session_stop). */
     LOG_INF("server shutting down");
     ctrl_socket_destroy(sp.ctrl);
     if (sp.bind_ctx) {
@@ -2016,14 +1959,9 @@ cleanup:
         sp.gro_datagrams += st.rx_datagrams;
     }
 
-    /* Library teardown FIRST, while the TUN, the UDP socket and the egress
-     * fd registry are all still alive: the destroy-time deferred flush
-     * drives the engine, and connection teardown can invoke tun_output
-     * (needs the TUN open) and egress_fd_unregister (scans the registry)
-     * in addition to sending on udp_fd. The old order destroyed the TUN
-     * first, so those late writes went to a closed — possibly recycled —
-     * fd. After destroy returns no callback can fire, and the platform
-     * frees everything at its leisure. */
+    /* Library first, while the TUN, the UDP socket and the egress registry
+     * are alive: the destroy-time flush can call tun_output and
+     * egress_fd_unregister and sends on udp_fd. No callback fires after it. */
     if (sp.server) mqvpn_server_destroy(sp.server);
     sp.server = NULL;
     sp.bind_ctx = NULL; /* finalised by destroy */
@@ -2036,10 +1974,7 @@ cleanup:
     }
     if (sp.udp_fd >= 0) close(sp.udp_fd);
 
-    /* Receive-side offload summary. Same harvest-before-destroy contract as
-     * the client's line, but emitted AFTER the fd close rather than before
-     * it: the numbers came off the ctx in the harvest above, so neither
-     * order can change them. */
+    /* The counters were harvested above, so logging after the close is fine. */
     LOG_INF(UDP_RX_LINE_FMT, sp.gro_receives, sp.gro_datagrams, cfg->udp_gro);
 
     svr_tun_teardown(&sp);
@@ -2048,9 +1983,8 @@ cleanup:
         event_free(sp.ev_tick);
     }
     mqvpn_stop_signals_free(&sp.stop_signals);
-    /* After server destroy: teardown may call egress_fd_unregister for any
-     * still-open egress fds, which scans this registry — free it only once
-     * the server is gone (but before the event base the events belong to). */
+    /* After server destroy (it may call egress_fd_unregister), before the
+     * event base. */
     if (sp.egress_fds) {
         for (int i = 0; i < sp.n_egress_fds; i++) {
             if (sp.egress_fds[i].ev) {

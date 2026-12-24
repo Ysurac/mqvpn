@@ -39,9 +39,8 @@ done
 if ! openssl x509 -in other-leaf.der -inform DER -out "$oleaf" 2>/dev/null; then say_fail "other-leaf.der does not load"; fi
 out=$(openssl verify -partial_chain -CAfile "$oint" -purpose sslserver "$oleaf" 2>&1) || true
 if [[ "$out" != *": OK" ]]; then say_fail "other-leaf.der does not chain to other-intermediate: $out"; fi
-# the negative case must be a genuine verification failure (exit 2 + "verification failed"),
-# not a command/setup error — an operational failure must not read as "rejected"
-# (an && … || … list so `set -e` does not abort on the expected non-zero exit)
+# the negative case must be a real verification failure (exit 2 + "verification
+# failed"), not a setup error; the && … || … list keeps set -e from aborting
 out=$(openssl verify -CAfile "$root" -untrusted "$oint" -purpose sslserver "$oleaf" 2>&1) && rc=0 || rc=$?
 if [[ $rc -ne 2 || "$out" != *"verification failed"* || "$out" != *"unable to get local issuer certificate"* ]]; then
     say_fail "other-leaf.der under chain-root: expected a clean trust rejection, got rc=$rc: $out"
@@ -50,8 +49,7 @@ fi
 # every leaf (patched ones included) must have been issued by the committed
 # intermediate: compare its AKI to the intermediate's SKI. gen_chain.sh emits
 # keyid-only AKIs, so the value is the single last line of `-ext` output.
-# `|| true`: a leaf that does not load must reach say_fail with an empty AKI,
-# not abort the script silently (pipefail + 2>/dev/null would print nothing).
+# `|| true`: a leaf that does not load must reach say_fail, not abort silently.
 ski=$(openssl x509 -in "$inter" -noout -ext subjectKeyIdentifier 2>/dev/null | tail -1 | tr -d ' ') || true
 if [[ -z "$ski" ]]; then say_fail "cannot read the intermediate's SKI"; fi
 for f in "${leaves[@]}" "${patched[@]}"; do

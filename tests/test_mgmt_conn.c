@@ -515,6 +515,15 @@ pump_wait_eof(cl_t *c)
     }
 }
 
+/* Run the loop until cond holds (2 s deadline). */
+#define PUMP_UNTIL(cond)                    \
+    do {                                    \
+        uint64_t end_ = now_ms() + 2000;    \
+        while (!(cond) && now_ms() <= end_) \
+            loop_once();                    \
+        CHECK(cond);                        \
+    } while (0)
+
 /* ---- JSON helpers ---- */
 #define L_HELLO(id)                    \
     "{\"jsonrpc\":\"2.0\",\"id\":" #id \
@@ -881,6 +890,100 @@ conn_connection_limit_busy(void)
     e = cl_new();
     do_hello(e, 1);
     cl_free(e);
+    fixture_stop();
+}
+
+/* mqvpnctl sends its hello right after connecting, so a rejected client's first
+ * request can arrive after the endpoint answered busy: the busy line must still reach
+ * it. Closing the connection at that point makes Windows reset it, and the reset
+ * discards the line on the client's side. */
+static void
+conn_busy_survives_late_request(void)
+{
+    mgmt_conn_limits_t lim;
+    cl_t *h, *d, *e;
+    char line[1024] = "";
+    puts("conn_busy_survives_late_request");
+    small_limits(&lim);
+    lim.max_connections = 1;
+    fixture_start(&lim);
+    h = cl_new();
+    PUMP_UNTIL(counters().open == 1);
+    d = cl_new();
+    PUMP_UNTIL(counters().rejected_limit == 1);
+    CHECK(pump_send(d, L_HELLO(1), strlen(L_HELLO(1))) == 0);
+    CHECK(pump_recv_line(d, line, sizeof(line)) == 1);
+    CHECK(resp_err(line) == CMP_E_BUSY && resp_id_is_null(line));
+    CHECK(pump_wait_eof(d) == 1);
+    CHECK(counters().rejected_open == 1); /* kept until the client closes */
+    cl_free(d);
+    PUMP_UNTIL(counters().rejected_open == 0);
+    CHECK(counters().open == 1 && counters().accepted == 1);
+    cl_free(h);
+    PUMP_UNTIL(counters().open == 0);
+    e = cl_new();
+    do_hello(e, 1);
+    cl_free(e);
+    fixture_stop();
+}
+
+/* A rejected client that never closes is closed at the drain deadline. */
+static void
+conn_busy_peer_never_closes(void)
+{
+    mgmt_conn_limits_t lim;
+    cl_t *h, *d;
+    char line[1024] = "";
+    puts("conn_busy_peer_never_closes");
+    small_limits(&lim);
+    lim.max_connections = 1;
+    lim.drain_deadline_ms = 100;
+    fixture_start(&lim);
+    h = cl_new();
+    PUMP_UNTIL(counters().open == 1);
+    d = cl_new();
+    CHECK(pump_recv_line(d, line, sizeof(line)) == 1);
+    CHECK(resp_err(line) == CMP_E_BUSY);
+    CHECK(pump_wait_eof(d) == 1);
+    PUMP_UNTIL(counters().rejected_open == 0);
+    CHECK(counters().handshake_timeouts == 0 && counters().open == 1);
+    cl_free(d);
+    cl_free(h);
+    fixture_stop();
+}
+
+/* Rejected connections waiting for their peer are capped at max_connections; one
+ * more is answered and closed at once. */
+static void
+conn_busy_rejected_open_is_capped(void)
+{
+    mgmt_conn_limits_t lim;
+    cl_t *h, *d[2], *f;
+    char line[1024] = "";
+    int i;
+    puts("conn_busy_rejected_open_is_capped");
+    small_limits(&lim);
+    lim.max_connections = 1;
+    fixture_start(&lim);
+    h = cl_new();
+    PUMP_UNTIL(counters().open == 1);
+    d[0] = cl_new();
+    PUMP_UNTIL(counters().rejected_open == 1);
+    d[1] = cl_new();
+    PUMP_UNTIL(counters().rejected_limit == 2);
+    CHECK(counters().rejected_open == 1);
+    for (i = 0; i < 2; i++) {
+        CHECK(pump_recv_line(d[i], line, sizeof(line)) == 1);
+        CHECK(resp_err(line) == CMP_E_BUSY && resp_id_is_null(line));
+        CHECK(pump_wait_eof(d[i]) == 1);
+    }
+    cl_free(d[0]);
+    PUMP_UNTIL(counters().rejected_open == 0);
+    f = cl_new(); /* the slot for a waiting rejection is free again */
+    PUMP_UNTIL(counters().rejected_open == 1);
+    cl_free(f);
+    cl_free(d[1]);
+    cl_free(h);
     fixture_stop();
 }
 
@@ -1742,6 +1845,9 @@ main(void)
     conn_oversized_with_lf_rejected();
     conn_handshake_deadline();
     conn_connection_limit_busy();
+    conn_busy_survives_late_request();
+    conn_busy_peer_never_closes();
+    conn_busy_rejected_open_is_capped();
     conn_budget_defers_and_resumes();
     conn_yields_after_scheduled_work();
     conn_sticky_pending_still_progresses();

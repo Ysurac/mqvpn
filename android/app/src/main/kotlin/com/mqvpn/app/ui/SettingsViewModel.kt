@@ -8,6 +8,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.mqvpn.app.data.ConnectGate
 import com.mqvpn.app.data.DemoSettings
+import com.mqvpn.app.data.DnsServersField
 import com.mqvpn.app.data.LinkParser
 import com.mqvpn.app.data.ServerAddressField
 import com.mqvpn.app.data.SettingsRepository
@@ -65,19 +66,18 @@ class SettingsViewModel @Inject constructor(
     private val _fieldErrors = MutableStateFlow<Map<String, String>>(emptyMap())
     val fieldErrors: StateFlow<Map<String, String>> = _fieldErrors.asStateFlow()
 
-    // G6: the only path to repository.save. Conflated, so the latest draft wins.
+    // The only path to repository.save. Conflated, so the latest draft wins.
     private val queue = Channel<Pair<Long, DemoSettings>>(Channel.CONFLATED)
     private var requestedGen = 0L
     private val landedGen = MutableStateFlow(0L)
     private var lastPersisted: DemoSettings? = null
 
     /**
-     * The address box's raw text once edited; null = mirror the draft. Setup and
-     * Settings share it, so an unparsable entry stays visible across screens while
-     * the draft keeps the last valid server (which must never be connected to then).
-     * Saved state, so an entry in progress survives process recreation too.
-     * Declared before init: a cached DataStore delivers the first settings inside
-     * the constructor (Main.immediate), and that replay reads this.
+     * The address box's raw text once edited; null = mirror the draft. Shared by
+     * Setup and Settings and kept in saved state, so an unparsable entry survives
+     * screens and process recreation while the draft keeps the last valid server
+     * (never connected to then). Declared before init: a cached DataStore
+     * delivers the first settings inside the constructor, and that reads this.
      */
     val addressText: StateFlow<String?> = savedState.getStateFlow(ADDRESS_TEXT_KEY, null)
 
@@ -118,11 +118,10 @@ class SettingsViewModel @Inject constructor(
     }
 
     /**
-     * Replays a restored in-progress address edit onto the freshly loaded settings:
-     * the box text survives process recreation (saved state) but a queued save may
-     * not have landed, and the box must never show one server while connect uses
-     * another. An unparsable restored text changes nothing (the draft keeps the
-     * stored server and [addressTextInvalid] blocks connect).
+     * Replays a restored address edit onto the loaded settings: its queued save
+     * may not have landed, and the box must never show one server while connect
+     * uses another. An unparsable text changes nothing ([addressTextInvalid]
+     * blocks connect).
      */
     private fun withRestoredAddress(loaded: DemoSettings): DemoSettings {
         val p = addressText.value?.let(ServerAddressField::parse) ?: return loaded
@@ -280,6 +279,7 @@ private fun DemoSettings.fieldErrors(): Map<String, String> = buildMap {
     if (!portValid()) put("serverPort", "Port must be 1-65535")
     if (!reorderPortsValid()) put("reorderPorts", "Enter at least one valid port")
     if (redundantEnabled && !redundantPortsValid()) put("redundantPorts", "Enter ports as a comma-separated list (1-65535)")
+    if (!dnsServersValid()) put("dnsServers", "Enter up to ${DnsServersField.MAX_SERVERS} IPv4 or IPv6 addresses, comma-separated")
     if (!pathPolicyValid()) put("paths", "Turn on at least one connection type")
 }
 

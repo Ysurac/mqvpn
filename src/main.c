@@ -924,10 +924,9 @@ resolve_names(const mqvpn_file_config_t *f, struct eff_settings *eff, char *err,
     else if (strcmp(eff->log_level_name, "error") == 0)
         eff->log_level = MQVPN_LOG_ERROR;
 
-    /* Parse scheduler. Name lookup is the shared table (mqvpn_sched_names.h);
-     * the backup_fec build-flag gate stays here — it's a CLI-surface-only
-     * policy, not a table fact (mqvpn_config.c's JSON path accepts
-     * "backup_fec" unconditionally; see that file's parse_scheduler_name). */
+    /* Names come from the shared table (mqvpn_sched_names.h). Refusing
+     * backup_fec without FEC is the CLI's own rule: the JSON config accepts it
+     * (parse_scheduler_name in mqvpn_config.c). */
     int sched_lookup = mqvpn_sched_from_name(eff->scheduler_name);
     if (sched_lookup < 0) {
         snprintf(err, errlen,
@@ -946,7 +945,7 @@ resolve_names(const mqvpn_file_config_t *f, struct eff_settings *eff, char *err,
 #endif
     }
 
-    /* Parse congestion control. Same shared-table + site-gate split. */
+    /* Congestion control: the same split. */
     int cc_lookup = mqvpn_cc_from_name(eff->cc_name);
     if (cc_lookup < 0) {
         snprintf(err, errlen,
@@ -963,12 +962,8 @@ resolve_names(const mqvpn_file_config_t *f, struct eff_settings *eff, char *err,
 #endif
     }
 
-    /* Parse reinjection mode. No CLI flag (config file/JSON only — YAGNI).
-     * Name lookup is the shared table (mqvpn_sched_names.h). Unlike the
-     * scheduler/cc CLI gates above, an unrecognized value here is a WARN +
-     * fallback to "off", not a fatal error: mqvpn_config.c's JSON surface is
-     * the hard-error surface for this key (see that file's parse_reinj_name
-     * call site). */
+    /* Reinjection has no CLI flag. An unknown name warns and falls back to
+     * "off"; the JSON config is where it is an error (parse_reinj_name). */
     int reinj_lookup = mqvpn_reinj_from_name(f->reinjection);
     eff->reinjection = MQVPN_REINJ_OFF;
     if (reinj_lookup < 0) {
@@ -1082,11 +1077,9 @@ build_client_cfg(const mqvpn_file_config_t *f, const struct eff_settings *eff,
         .redundant = f->redundant,
         .redundant_dedup = f->redundant_dedup,
         .n_redundant_ports = eff->n_redundant_ports,
-        /* INI [Reorder]/[ReorderRule]; always valid (mqvpn_config_defaults
-         * seeds mode OFF even with no [Reorder] section). No CLI flags in v1. */
+        /* [Reorder]/[ReorderRule] and [Hybrid]: always valid, as
+         * mqvpn_config_defaults seeds them; no CLI flags. */
         .reorder = f->reorder,
-        /* INI [Hybrid]; always valid (mqvpn_config_defaults seeds the
-         * disabled defaults even with no [Hybrid] section). */
         .hybrid = f->hybrid,
         /* [Advanced]; 0 = off. Client-only (server path never reads it). */
         .recv_rate_limit = f->recv_rate_limit,
@@ -1443,11 +1436,9 @@ build_server_cfg(const mqvpn_file_config_t *f, const struct eff_settings *eff,
         .reinj_hard_deadline_ms = f->reinjection_hard_deadline_ms,
         .reinj_deadline_lower_bound_ms = f->reinjection_deadline_lower_bound_ms,
         .redundant_dedup = f->redundant_dedup,
-        /* INI [Reorder]/[ReorderRule]; always valid (mqvpn_config_defaults
-         * seeds mode OFF even with no [Reorder] section). No CLI flags in v1. */
+        /* [Reorder]/[ReorderRule] and [Hybrid]: always valid, as
+         * mqvpn_config_defaults seeds them; no CLI flags. */
         .reorder = f->reorder,
-        /* INI [Hybrid]; always valid (mqvpn_config_defaults seeds the
-         * disabled defaults even with no [Hybrid] section). */
         .hybrid = f->hybrid,
         /* [Advanced] UdpGso; default 1. Applies to client and server. */
         .udp_gso = f->udp_gso,
@@ -1554,9 +1545,8 @@ run(int argc, char *argv[])
         return mqvpn_auth_genkey() < 0 ? 1 : 0;
     }
 
-    /* Load config file (if given), then apply CLI overrides.
-     * Hoisted above --status so [Control] Listen in the INI/JSON config
-     * can satisfy --status without requiring --control-port on the CLI. */
+    /* Load the config file before --status, so its [Control] Listen can serve
+     * --status without --control-port. */
     mqvpn_file_config_t file_cfg;
     mqvpn_config_defaults(&file_cfg);
 

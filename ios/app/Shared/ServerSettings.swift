@@ -17,7 +17,7 @@ struct ServerSettings: Equatable, ProviderConfigSection {
     /// damaged pin such as " " into "no pin"). "" = none.
     let pin: String
 
-    /// Trims host + serverName + authKey at construction (Android ConnectScreen parity).
+    /// Trims host + serverName + authKey at construction (as Android DemoSettings.toMqvpnConfig does).
     init(host: String, port: Int, serverName: String, authKey: String, insecure: Bool, pin: String = "") {
         self.host = host.trimmingCharacters(in: .whitespacesAndNewlines)
         self.port = port

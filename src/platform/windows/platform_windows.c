@@ -48,25 +48,14 @@
 static evutil_socket_t g_wake_fd = (evutil_socket_t)-1;
 
 /*
- * Pin a UDP socket's egress to a specific NIC by FriendlyName.
+ * Pin a UDP socket's egress to a NIC by FriendlyName (UTF-8) with
+ * IP_UNICAST_IF / IPV6_UNICAST_IF, Windows' SO_BINDTODEVICE. The source IP
+ * then comes from that NIC, giving each path its own 4-tuple.
  *
- * Windows lacks SO_BINDTODEVICE; the equivalent is IP_UNICAST_IF (v4) /
- * IPV6_UNICAST_IF (v6), which forces outbound packets through a given
- * interface index. The OS then auto-selects the source IP from that NIC,
- * and reply packets to that source land back on this socket via the same
- * NIC, giving QUIC a unique 4-tuple per path.
+ * IP_UNICAST_IF takes the index in network byte order, IPV6_UNICAST_IF in
+ * host byte order (MSDN).
  *
- * Returns 0 on success, -1 on any failure (caller logs and falls back to
- * default route-table behavior — same as pre-implementation behavior).
- *
- * Byte-order quirk (MSDN): IP_UNICAST_IF takes the index in NETWORK byte
- * order; IPV6_UNICAST_IF takes it in HOST byte order. This is asymmetric
- * by design, not a bug — be careful when refactoring.
- *
- * FriendlyName is UTF-8, as every name inside the engine (main.c converts
- * argv from the ANSI code page); it becomes UTF-16 only here.
- *
- * Internal log level is WRN; the caller decides whether failure is fatal.
+ * Returns -1 on failure (logged at WRN); the caller decides if it is fatal.
  */
 int
 win_pin_socket_to_iface(SOCKET sock, const char *friendly_name, ADDRESS_FAMILY af)
@@ -303,20 +292,9 @@ cb_tunnel_config_ready(const mqvpn_tunnel_info_t *info, void *user_ctx)
     LOG_INF("TUN %s configured: %s -> %s (mtu=%d)", p->tun.name, local_ip, peer_ip,
             info->mtu);
 
-    /* Set up routes, killswitch, DNS.
-     *
-     * manage_routes=false skips win_setup_routes() entirely. TUN
-     * (Wintun) is still created + addressed + UP and Windows auto-adds
-     * the connected route for the tunnel subnet.
-     *
-     * Skipped: server-pin route via the original adapter + catch-all
-     * 0.0.0.0/1 + 128.0.0.0/1 split-default into the TUN (via
-     * CreateIpForwardEntry2). Without these, traffic outside the
-     * tunnel subnet uses the existing default route — the integrator
-     * must add IP Helper / netsh routes externally (router/embedded
-     * use case). killswitch (WFP) and DNS overrides remain
-     * independently controllable.
-     */
+    /* Routes, kill switch, DNS. manage_routes=false skips win_setup_routes()
+     * (no server pin, no catch-all routes into the TUN): the integrator
+     * routes traffic itself. Kill switch and DNS are independent of it. */
     if (p->manage_routes) {
         if (win_setup_routes(p) < 0) {
             LOG_ERR("route setup failed, aborting tunnel");
@@ -349,9 +327,7 @@ cb_tunnel_config_ready(const mqvpn_tunnel_info_t *info, void *user_ctx)
     /* Tell library the TUN is active */
     mqvpn_client_set_tun_active(p->client, 1, -1);
 
-    /* Start periodic dropped-path recovery poll (Linux canon:
-     * platform_linux.c's ev_recover). Create-if-absent because
-     * cb_tunnel_config_ready re-fires on reconnect. */
+    /* Recovery poll; created once, as this runs again on reconnect. */
     if (!p->ev_recover) p->ev_recover = evtimer_new(p->eb, recover_dropped_paths_cb, p);
     if (p->ev_recover) {
         struct timeval tv = {.tv_sec = RECOVER_INTERVAL_SEC};
@@ -367,10 +343,8 @@ fail:
     win_cleanup_dns(p);
     if (p->tun.adapter) mqvpn_tun_win_destroy(&p->tun);
     p->tun_up = 0;
-    /* Tunnel-setup failures here (TUN create, addr/MTU, routes, killswitch,
-     * event registration) are local-side problems that
-     * reconnecting won't fix. Mark fatal so the event loop exits non-zero
-     * once the disconnect-induced state change reaches CLOSED. */
+    /* A local setup failure is not something reconnecting fixes: mark
+     * fatal so the loop exits non-zero once the disconnect reaches CLOSED. */
     p->fatal_error = PLATFORM_FATAL_TUNNEL_SETUP;
     p->shutting_down = 1;
     /* Record it now: the disconnect reaches CLOSED at once, but tunnel_closed
@@ -411,10 +385,8 @@ cb_state_changed(mqvpn_client_state_t old_state, mqvpn_client_state_t new_state,
             mqvpn_client_state_string(new_state));
 
     if (new_state == MQVPN_STATE_RECONNECTING || new_state == MQVPN_STATE_CLOSED) {
-        /* Pause the recovery poll and reset its failure budget — reused on
-         * reconnect. route_gate_blocked is intentionally left untouched;
-         * it self-resets in the reconciler (net_mon.c) when a route
-         * reappears, per the field comment in platform_internal_win.h. */
+        /* Pause the recovery poll and reset its failure budget for the
+         * reconnect (route_gate_blocked stays; see platform_path_t). */
         if (p->ev_recover) event_del(p->ev_recover);
         for (int i = 0; i < p->n_paths; i++)
             p->paths[i].recover_failures = 0;
@@ -435,12 +407,10 @@ cb_state_changed(mqvpn_client_state_t old_state, mqvpn_client_state_t new_state,
             p->tun_up = 0;
             mqvpn_client_set_tun_active(p->client, 0, -1);
         }
-        /* A kill switch we could not tear down keeps blocking everything,
-         * and only process exit clears it (BFE runs down the dynamic session
-         * with its owner). Head for the exit instead of reconnecting into
-         * it — win_setup_killswitch() would refuse the new session anyway.
-         * The exit request also sets shutting_down (op_request_close), so the
-         * CLOSED check below keeps this cause. */
+        /* A kill switch that would not come down blocks everything until
+         * process exit, and win_setup_killswitch() would refuse a new one:
+         * exit. The request sets shutting_down, so the check below keeps
+         * this cause. */
         if (p->wfp_close_failed && !p->shutting_down) {
             LOG_ERR("kill switch teardown failed, aborting");
             p->fatal_error = PLATFORM_FATAL_CLEANUP;
@@ -553,12 +523,8 @@ on_tun_read(evutil_socket_t fd, short what, void *arg)
     platform_win_ctx_t *p = (platform_win_ctx_t *)arg;
     mqvpn_tun_win_drain(&p->tun, p->client, BULK_READ_COUNT);
 
-    /* The sends above updated the engine's requested wake (pacing flush,
-     * PTO) — drive the engine and re-arm the tick from it, exactly as
-     * on_socket_read does. Without this, outbound-only traffic leaves the
-     * old timer armed: if the sent packet is lost, no ACK arrives to
-     * re-arm, and the PTO probe waits on the stale (possibly seconds-out)
-     * timer. */
+    /* The sends moved the engine's next wake (pacing, PTO): re-arm the tick,
+     * or a lost packet's PTO probe waits on the stale timer. */
     mqvpn_client_tick(p->client);
     schedule_next_tick(p);
 }
@@ -567,26 +533,21 @@ void
 on_socket_read(evutil_socket_t fd, short what, void *arg)
 {
     (void)what;
-    /* The event's arg is its slot (platform_path_arm), so no socket -> slot
-     * scan: nothing on the receive path mutates the table — the net_mon
-     * reconciler runs from its own timer event, never reentrantly here. */
+    /* The arg is the slot (platform_path_arm). Safe: net_mon changes the
+     * table only from its own timer, never from here. */
     platform_path_t *s = (platform_path_t *)arg;
     platform_win_ctx_t *p = s->p;
 
     if (!s->bind_ctx) {
-        /* Unreachable by construction: a read event is armed only after
-         * add_path succeeded (startup loop, net_mon re-add), and
-         * platform_path_close_socket frees it before the transport is
-         * released. Kept anyway: were an invariant ever broken, a
-         * level-triggered event on a socket nobody drains would spin —
-         * disarming it turns that into this one WARN. */
+        /* Unreachable (armed only after add_path succeeds). If it happens,
+         * disarm: an undrained level-triggered event would spin the CPU. */
         LOG_WRN("path rx: no transport for fd=%" PRIuPTR ", disarming its event",
                 (uintptr_t)fd);
         platform_path_disarm(s);
         return;
     }
-    /* Budget and delivery live in the bind. A failed receive ends the drain
-     * and is otherwise ignored, as before: net_mon owns drop detection. */
+    /* A failed receive ends the drain and is ignored: net_mon detects
+     * drops. */
     (void)mqvpn_bind_winsock_path_drain(s->bind_ctx, p->client, s->handle,
                                         BULK_READ_COUNT);
     mqvpn_client_tick(p->client);
@@ -628,14 +589,9 @@ static BOOL WINAPI
 console_ctrl_handler(DWORD ctrl_type)
 {
     if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT) {
-        /* This callback runs on an OS-spawned thread. Calling
-         * mqvpn_client_disconnect() from here (the old code) raced the tick
-         * thread inside xqc_engine_main_logic — every mqvpn_client_* call
-         * must stay on the loop thread (libmqvpn.h single-thread contract).
-         * Only poke the self-pipe: send() on a connected socket is safe
-         * from another thread, and on_shutdown_wake does the real work
-         * in-loop. All mutable shutdown state (the exit request, the log
-         * line) is written on the loop thread only. */
+        /* Runs on an OS thread, and every mqvpn_client_* call must stay on
+         * the loop thread (libmqvpn.h): only poke the socket pair, and
+         * on_shutdown_wake does the work. */
         evutil_socket_t fd = g_wake_fd;
         if (fd != (evutil_socket_t)-1) (void)send((SOCKET)fd, "q", 1, 0);
         return TRUE;
@@ -644,7 +600,7 @@ console_ctrl_handler(DWORD ctrl_type)
 }
 
 /* ================================================================
- *  DNS helper (from platform/linux/dns.c — portable subset)
+ *  Name resolution
  * ================================================================ */
 
 static int
@@ -763,8 +719,7 @@ client_session_start(platform_win_ctx_t *ctx, const mqvpn_client_cfg_t *cfg)
         return SESSION_START_E_SETUP;
     }
 
-    /* Shared CLI→library bridge (vpn_client.h) — the per-platform copy this
-     * replaces once dropped InitMaxPathId on Windows only. */
+    /* Shared CLI→library bridge (vpn_client.h). */
     if (mqvpn_platform_apply_client_config(lib_cfg, cfg) != MQVPN_OK) {
         /* the bridge has said which setting the library refused */
         mqvpn_config_free(lib_cfg);
@@ -878,9 +833,8 @@ client_session_start(platform_win_ctx_t *ctx, const mqvpn_client_cfg_t *cfg)
             }
         }
 
-        /* The transport ctx borrows the socket (closed at teardown, after the
-         * library is gone) and applies the 7 MiB buffers the library used to
-         * set. */
+        /* The transport borrows the socket (closed at teardown, after the
+         * library). socket_buf_bytes 0 = the 7 MiB default. */
         mqvpn_bind_winsock_opts_t bopts = {0};
         bopts.struct_size = sizeof(bopts);
         bopts.socket_buf_bytes = 0;
@@ -958,21 +912,12 @@ session_cleanup_failed(const platform_win_ctx_t *ctx)
 static int
 client_session_stop(platform_win_ctx_t *ctx)
 {
-    /* Library teardown FIRST, while every callback-owned platform object is
-     * still alive — mirror of the Linux cleanup (platform_linux.c): the
-     * destroy-time deferred flush drives the engine, which can fire the same
-     * callbacks as normal operation — cb_state_changed frees ev_tun and
-     * tears down the TUN, NULLing/clearing ctx fields as it goes, exactly
-     * as for an in-loop close. The old order (TUN + events + path fds freed
-     * BEFORE the destroy) handed those callbacks an already-freed ev_tun and
-     * a dead TUN whenever cleanup was entered with a still-live connection.
-     * After destroy returns no callback can fire, and the NULL/flag guards
-     * below skip whatever the callbacks already released. Path sockets must
-     * also outlive the destroy (the flush sends on them), so
-     * platform_paths_close_all stays below. destroy also finalises every
-     * still-attached transport ctx — never call on_platform_path_released
-     * after it; Windows keeps no receive telemetry, so there is nothing to
-     * harvest from those ctxs first. */
+    /* Destroy the library first: its final flush can fire callbacks
+     * (cb_state_changed frees ev_tun and the TUN), so everything they touch
+     * must still exist; the guards below skip what they released. Path
+     * sockets must outlive it too (the flush sends on them). destroy
+     * finalises every transport ctx: never call on_platform_path_released
+     * after it. */
     mqvpn_client_destroy(ctx->client);
     ctx->client = NULL;
     for (int i = 0; i < ctx->n_paths; i++)
@@ -1000,9 +945,7 @@ client_session_stop(platform_win_ctx_t *ctx)
         event_free(ctx->ev_recover);
     }
 
-    /* Path sockets (and their read events) close only here, after the
-     * library is gone (see the destroy comment above): the destroy-time
-     * flush sends on them, and the library never closes them itself. */
+    /* Path sockets close last (see the destroy comment above). */
     platform_paths_close_all(ctx);
 
     if (session_cleanup_failed(ctx)) return -1;

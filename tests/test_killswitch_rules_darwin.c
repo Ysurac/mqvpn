@@ -5,17 +5,13 @@
  * test_killswitch_rules_darwin.c — PATH-stub integration tests for the
  * Darwin pf kill switch (src/platform/darwin/killswitch.c).
  *
- * build_pf_rules() is static, so this TU #includes killswitch.c directly
- * (same idiom as tests/test_status.c including status.c) to reach it and
- * to drive setup_killswitch()/cleanup_killswitch() against a fake `pfctl`
- * on PATH (see tests/fake_cmd.h).
+ * build_pf_rules() is static, so this TU #includes killswitch.c and drives
+ * setup_killswitch()/cleanup_killswitch() against a fake `pfctl` on PATH
+ * (tests/fake_cmd.h).
  *
- * F_SETNOSIGPIPE (used unconditionally in run_pfctl_stdin's SIGPIPE guard)
- * has no Linux definition; the Linux CMake target compiles this file with
- * -DF_SETNOSIGPIPE=<value> — see the CMakeLists.txt comment at that target
- * for why the value matters (unlike dns.c's F_FULLFSYNC, this fcntl has no
- * EINVAL fallback: a value that fails on Linux would block every
- * setup_killswitch() call before pfctl is ever invoked).
+ * On Linux the target defines F_SETNOSIGPIPE, which run_pfctl_stdin uses
+ * with no fallback; the CMakeLists.txt comment at the target explains the
+ * value.
  */
 #include "../src/platform/darwin/killswitch.c"
 
@@ -58,12 +54,9 @@ static int g_pass = 0, g_fail = 0;
         }                                        \
     } while (0)
 
-/* build_pf_rules() only reads p->server_addr.ss_family (to pick is_v6) and
- * p->server_ip_str/p->server_port (already-formatted, used verbatim in the
- * rule text) — set the family directly rather than pulling in
- * mqvpn_resolve_host() (dns_common.c), which this test target does not
- * link (see the CMakeLists.txt comment: this TU #includes killswitch.c
- * directly and only needs log.c alongside it). */
+/* build_pf_rules() takes the server from server_addr.ss_family,
+ * server_ip_str and server_port, so the family is set directly: this target
+ * does not link mqvpn_resolve_host(). */
 static void
 init_ctx_v4(platform_ctx_t *p, int has_v6)
 {

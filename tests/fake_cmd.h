@@ -2,35 +2,22 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 /*
- * fake_cmd.h — PATH-injected fake command harness for the Darwin and Linux
- * platform integration tests (test_dns_state_darwin.c,
- * test_routing_seq_darwin.c, test_killswitch_rules_darwin.c,
- * test_routing_linux.c, test_killswitch_rules_linux.c).
+ * fake_cmd.h — PATH-injected fake commands for the Darwin and Linux platform
+ * tests. The platform code runs networksetup / route / pfctl / ip / iptables
+ * through fork+execvp, so a "#!/bin/sh" script of the same name in a temp dir
+ * prepended to PATH replaces the real command. Each script:
  *
- * The platform code under test (dns.c, routing.c, killswitch.c) drives
- * external commands (networksetup / route / pfctl / ip / iptables) via fork+execvp,
- * which resolves the command name through $PATH. This harness creates a
- * temp dir, writes an executable "#!/bin/sh" script there named after the
- * real command, and prepends the dir to PATH so execvp() finds the fake
- * instead. Each installed script:
+ *   - appends one '|'-joined line (name, then every argv element) to
+ *     $MQVPN_FAKE_LOG; '|' keeps an arg with a space ("Thunderbolt Bridge")
+ *     unambiguous;
+ *   - exits 1 before its body when $MQVPN_FAKE_FAIL_SUBSTR is a non-empty
+ *     substring of that line, or when $MQVPN_FAKE_FAIL_NTH equals the 1-based
+ *     invocation count in $MQVPN_FAKE_COUNT_FILE (one counter for every
+ *     script under one fake_cmd_env_t);
+ *   - otherwise runs the caller-supplied body and exits 0.
  *
- *   - appends one line per invocation to $MQVPN_FAKE_LOG: the command name
- *     followed by every argv element, '|'-joined. '|' (not a space) is the
- *     separator so an arg containing a space (e.g. "Thunderbolt Bridge")
- *     stays unambiguous when a test greps the log for an exact call;
- *   - exits 1 — before running its command-specific body — when
- *     $MQVPN_FAKE_FAIL_SUBSTR is non-empty and is a substring of the
- *     joined line, or when $MQVPN_FAKE_FAIL_NTH equals this invocation's
- *     1-based ordinal (ordinal tracked in $MQVPN_FAKE_COUNT_FILE, shared
- *     by every install under one fake_cmd_env_t — i.e. it counts THIS
- *     command's total invocations, not any one verb's);
- *   - otherwise runs the caller-supplied body (verb-dependent stdout /
- *     stdin capture) and exits 0.
- *
- * Env manipulation is via setenv()/unsetenv() before calling the function
- * under test: a fork()ed child inherits the parent's environment, so the
- * fake scripts see whatever fail-injection / content-file vars are set at
- * the moment of the call.
+ * Tests set these variables with setenv() before the call under test; the
+ * forked child inherits them.
  */
 #ifndef MQVPN_TEST_FAKE_CMD_H
 #define MQVPN_TEST_FAKE_CMD_H
@@ -50,10 +37,7 @@ typedef struct {
     char count_path[FAKE_CMD_PATH_MAX]; /* $MQVPN_FAKE_COUNT_FILE */
 } fake_cmd_env_t;
 
-/* fopen(path, "w") equivalent that creates the file with an explicit mode
- * instead of the umask-dependent 0666 default — every file this harness
- * creates lives in a mkdtemp'd 0700 dir, but restricting the files
- * themselves too costs nothing and keeps the permissions story local. */
+/* fopen(path, "w") with an explicit mode instead of the umask-dependent 0666. */
 __attribute__((unused)) static FILE *
 fake_fopen_w(const char *path, mode_t mode)
 {
@@ -64,9 +48,8 @@ fake_fopen_w(const char *path, mode_t mode)
     return fp;
 }
 
-/* PATH as it was before the first fake_cmd_env_init() call in this process
- * — saved once so repeated env_init() calls (one per test scenario) don't
- * grow PATH unboundedly by re-prepending onto an already-prepended value. */
+/* PATH before the first fake_cmd_env_init(), so repeated inits do not keep
+ * prepending to it. */
 static char fake_cmd_g_orig_path[8192];
 static int fake_cmd_g_orig_path_saved = 0;
 
@@ -119,9 +102,7 @@ fake_cmd_install(fake_cmd_env_t *e, const char *cmd, const char *body)
     char path[FAKE_CMD_PATH_MAX];
     snprintf(path, sizeof(path), "%s/%s", e->dir, cmd);
 
-    /* Created 0700 and promoted to 0755 via fchmod on the still-open fd
-     * (not a post-close chmod(path) — operating on the fd avoids the
-     * check-then-use gap on the path). */
+    /* Created 0700, then made 0755 with fchmod on the open fd (no path race). */
     FILE *fp = fake_fopen_w(path, 0700);
     if (!fp) return -1;
     fprintf(
@@ -199,11 +180,8 @@ fake_cmd_read_log(fake_cmd_env_t *e, char *buf, size_t bufsize)
     return (int)n;
 }
 
-/* Checks each of `needles[0..n)` appears in `log`, in that order (each
- * search resumes after the previous match) — pins call ORDER, not just
- * presence. Returns 0 when all match; on the first missing/out-of-order
- * needle prints it to stderr (tagged `tag`) and returns -1. Callers own
- * their pass/fail accounting. */
+/* Checks that `needles[0..n)` appear in `log` in that order. Returns 0, or
+ * prints the first missing needle (tagged `tag`) to stderr and returns -1. */
 __attribute__((unused)) static int
 fake_cmd_log_order(const char *log, const char *const *needles, int n, const char *tag)
 {
@@ -220,10 +198,8 @@ fake_cmd_log_order(const char *log, const char *const *needles, int n, const cha
     return 0;
 }
 
-/* Writes `content` to a fresh file under e->dir named `name` and returns
- * its full path in `out_path` — used for the query-verb content files
- * (networksetup -listallnetworkservices / -getdnsservers, pfctl -E token)
- * that the fake scripts `cat`. Returns 0 on success. */
+/* Writes `content` to e->dir/`name` (a file a fake script `cat`s) and returns
+ * its path in `out_path`. Returns 0 on success. */
 __attribute__((unused)) static int
 fake_cmd_write_content_file(fake_cmd_env_t *e, const char *name, const char *content,
                             char *out_path, size_t out_path_len)

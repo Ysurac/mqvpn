@@ -25,15 +25,17 @@ struct AppDraft: Equatable {
     var redundantPortsText = ""
     var protection = ProtectionSettings()
     var packetSize = PacketSizeSettings()
+    var dnsServersText = ""
     var paths = PathPolicy()
 
     /// Fields that can carry a validation error.
-    enum Field: Hashable { case address, reorderPorts, redundantPorts, paths }
+    enum Field: Hashable { case address, reorderPorts, redundantPorts, dnsServers, paths }
 
     static let errAddress = "Enter a server address"
     static let errPort = "Port must be 1-65535"
     static let errReorderPorts = "Enter at least one valid port"
     static let errRedundantPorts = "Enter ports as a comma-separated list (1-65535)"
+    static let errDnsServers = "Enter up to \(TunnelDNSSettings.maxServers) IPv4 or IPv6 addresses, comma-separated"
     static let errPaths = "Turn on at least one connection type"
 
     /// nil = not a valid host[:port].
@@ -81,6 +83,9 @@ struct AppDraft: Equatable {
         return s
     }
 
+    /// DNS servers to persist; only a valid draft is persisted.
+    var dns: TunnelDNSSettings { TunnelDNSSettings(servers: TunnelDNSSettings.parse(dnsServersText) ?? []) }
+
     func fieldErrors() -> [Field: String] {
         var e: [Field: String] = [:]
         if server == nil { e[.address] = Self.addressError(addressText) }
@@ -88,6 +93,7 @@ struct AppDraft: Equatable {
         if split.redundantEnabled && SplitSettings.parseRedundantPorts(redundantPortsText) == nil {
             e[.redundantPorts] = Self.errRedundantPorts
         }
+        if TunnelDNSSettings.parse(dnsServersText) == nil { e[.dnsServers] = Self.errDnsServers }
         if !paths.anyEnabled { e[.paths] = Self.errPaths }
         return e
     }
@@ -187,7 +193,7 @@ final class SettingsCore {
         let next = draft.withLink(link)
         let errors = next.fieldErrors()
         if !errors.isEmpty {
-            let listed = [AppDraft.Field.address, .reorderPorts, .redundantPorts, .paths].compactMap { errors[$0] }
+            let listed = [AppDraft.Field.address, .reorderPorts, .redundantPorts, .dnsServers, .paths].compactMap { errors[$0] }
             let text = listed.first ?? errors.values.sorted().first ?? ""
             return show(busy: false, error: "Fix this in Settings first: " + text)
         }

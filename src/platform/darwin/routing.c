@@ -4,8 +4,7 @@
 /*
  * routing.c — Split tunnel routing for Darwin
  *
- * Twin of linux/routing.c: manages route(8) commands for VPN split
- * tunneling:
+ * route(8) counterpart of linux/routing.c:
  *   - Pin server route via original gateway
  *   - Catch-all 0.0.0.0/1 + 128.0.0.0/1 via TUN
  *   - IPv6 catch-all ::/1 + 8000::/1 via TUN
@@ -55,9 +54,8 @@ run_route_cmd(const char *const argv[])
 
 /* `route -n get [-inet6] <dest>` output parsing.
  *
- * Verified on macOS 26.5 (arm64). Real `route -n get <off-link server>`
- * output is indented "key: value" lines plus a trailing colon-free metrics
- * table (skipped), e.g.:
+ * Verified on macOS 26.5 (arm64): indented "key: value" lines, then a
+ * metrics table without colons (skipped), e.g.:
  *
  *      route to: 160.251.143.149
  *   destination: default
@@ -68,25 +66,14 @@ run_route_cmd(const char *const argv[])
  *      recvpipe  sendpipe  ...
  *             0         0  ...
  *
- * For an on-link destination the gateway is rendered as "link#N" or an
- * lladdr MAC instead of an IP (no gateway hop — the caller must not pin a
- * route via it); those are handled by the IP-vs-non-IP filter below.
- * (The exact captured vector is tests/test_route_parse_darwin.c case (a).)
+ * (tests/test_route_parse_darwin.c case (a)).
  *
- * The gateway filter is non-IP-rejecting by design: `-n` forces numeric
- * output, so a usable gateway can only ever be an IPv4/IPv6 literal.
- * Any other rendering — "link#N", an lladdr MAC sockaddr (e.g.
- * "gateway: a4:83:e7:xx:xx:xx" from an LLINFO cloned route), or anything
- * else — is unusable as a `route add` gateway argument regardless of its
- * exact format, so any value that fails inet_pton for both families is
- * treated as on-link (gateway left empty). This holds independently of
- * the actual macOS output format. Hardware verify item: confirm real
- * on-link outputs are covered (link#N / lladdr) and that zoned v6
- * gateways round-trip.
+ * With `-n` a usable gateway is always an IP literal. Anything else
+ * ("link#N", an lladdr MAC) means on-link, and `gateway` is left empty.
+ * Not yet checked on hardware: real on-link outputs and zoned v6 gateways.
  *
- * Input beyond 1023 bytes is silently truncated by the internal buffer
- * (the production caller discover_route reads <= 1023 bytes, so this
- * only matters for unit tests).
+ * Input past 1023 bytes is truncated (route_get_and_parse never passes
+ * more).
  */
 int
 mqvpn_parse_route_get_output(const char *out, char *gateway, size_t gw_len, char *iface,
@@ -120,14 +107,8 @@ mqvpn_parse_route_get_output(const char *out, char *gateway, size_t gw_len, char
             value[--vlen] = '\0';
 
         if (strcmp(key, "gateway") == 0) {
-            /* Accept only IPv4/IPv6 literals as a gateway; any non-IP
-             * rendering (link#N, an lladdr MAC, ...) is on-link — see the
-             * -n rationale in the block comment above. Zone-scoped v6
-             * gateways ("fe80::1%en0") fail inet_pton because of the
-             * %zone suffix: test the address part with the zone stripped,
-             * but keep the FULL zoned value in `gateway` — route(8)
-             * accepts zoned gateway args. A '%' at position 0 leaves an
-             * empty address part → rejected as non-IP. */
+            /* Test "fe80::1%en0" without the zone (inet_pton rejects it),
+             * but keep the zoned value: route(8) accepts it. */
             const char *zone = strchr(value, '%');
             size_t ip_len = zone ? (size_t)(zone - value) : strlen(value);
             char ip_part[INET6_ADDRSTRLEN];
@@ -146,9 +127,7 @@ mqvpn_parse_route_get_output(const char *out, char *gateway, size_t gw_len, char
     return iface[0] ? 0 : -1;
 }
 
-/* Run a `route -n get ...` command and parse its stdout into gateway/iface.
- * Factored out of discover_route so discover_scoped_gateway can issue the
- * -ifscope variant through the identical fork/pipe/parse path. */
+/* Run a `route -n get ...` command and parse its stdout into gateway/iface. */
 static int
 route_get_and_parse(const char *const argv[], char *gateway, size_t gw_len, char *iface,
                     size_t if_len)
@@ -174,20 +153,14 @@ route_get_and_parse(const char *const argv[], char *gateway, size_t gw_len, char
 
     close(fds[1]);
 
-    /* Read until EOF — a single read() may return only a partial pipe
-     * buffer (dns.c's run_networksetup_capture documents the same
-     * hazard), and a truncated capture could drop the "gateway:" /
-     * "interface:" lines of an otherwise good route(8) reply, turning it
-     * into an intermittent connect/recovery failure. Retry EINTR; treat
-     * buffer-full-before-EOF as a failed capture rather than parsing
-     * silently truncated text. */
+    /* Read to EOF and fail on overflow: a truncated capture can lose the
+     * "gateway:" or "interface:" line. */
     char out[1024];
     size_t used = 0;
     int read_failed = 0, overflowed = 0;
     for (;;) {
         if (used >= sizeof(out) - 1) {
-            /* Buffer full — probe one more byte to distinguish "output
-             * exactly fits" from truncation. */
+            /* Buffer full: probe one byte to tell "exact fit" from overflow. */
             char probe;
             ssize_t r = read(fds[0], &probe, 1);
             if (r < 0) {
@@ -230,32 +203,18 @@ discover_route(const char *server_ip, sa_family_t af, char *gateway, size_t gw_l
                                if_len);
 }
 
-/* ── Per-interface scoped server pins (multipath, follow-up #F1) ──
+/* ── Per-interface scoped server pins (multipath) ──
  *
- * setup_routes()'s unscoped server pin goes via ONE gateway — whichever
- * interface owned the primary default route at connect time. When THAT
- * interface goes down, the kernel flushes the pin together with the
- * interface's routes, and nothing restores it. From then on the server IP
- * resolves through the utun catch-all (128.0.0.0/1), and xnu's scoped
- * route lookup (what an IP_BOUND_IF path socket does on every send)
- * rejects that more-specific route on ifp mismatch WITHOUT backtracking
- * to the interface's own default route: every sendto() on a recovered
- * path fails ENETUNREACH, the PATH_CHALLENGE never reaches the wire, and
- * the path parks in VALIDATING forever (watchdog shows the public
- * projection: "stuck in PENDING"). Hardware-verified on macOS 26.5
- * (arm64, Wi-Fi en0 + USB ethernet en6): after a churn flap the recovered
- * path retransmitted PATH_CHALLENGE for minutes with 14k+ socket errors,
- * and manually adding the scoped host route flipped it to ACTIVE within
- * 40 ms.
+ * The unscoped server pin goes via one interface's gateway, and the kernel
+ * flushes it when that interface goes down. The server then resolves
+ * through the utun catch-all, and xnu's scoped lookup for an IP_BOUND_IF
+ * socket rejects that route without falling back to the interface's own
+ * default: every send fails ENETUNREACH and the path never validates
+ * (seen on macOS 26.5).
  *
- * Invariant maintained here: every multipath interface carries its own
- * RTF_IFSCOPE host route to the server via its own gateway, so a path
- * socket's scoped lookup never depends on which interface currently owns
- * the unscoped primary default (configd reshuffles that on every
- * interface arrival/departure). The kernel flushes a scoped pin with its
- * interface on down; the netmon pre-readd / pre-reactivate adapters
- * (route_mon.c) re-install it before handing the recovered socket back
- * to xquic. */
+ * So every path interface gets its own RTF_IFSCOPE host route to the
+ * server. The kernel flushes it with the interface; route_mon.c's pre-readd
+ * and pre-reactivate adapters put it back. */
 
 /* Gateway of ifname's own (scoped) default route, via
  * `route -n get [-inet6] -ifscope <if> default`. Empty gateway = on-link
@@ -293,8 +252,7 @@ darwin_scoped_server_pin(platform_ctx_t *p, const char *ifname)
         return -1;
     }
 
-    /* add, then retry as change — same no-`replace`-verb idiom (and the
-     * same fires-on-any-failure caveat) as setup_routes' unscoped pin. */
+    /* add, then change: see setup_routes. */
     const char *argv[10];
     int n = 0;
     argv[n++] = "route";
@@ -307,8 +265,7 @@ darwin_scoped_server_pin(platform_ctx_t *p, const char *ifname)
     if (gw[0] != '\0') {
         argv[n++] = gw;
     } else {
-        /* On-link upstream: pin via the interface itself, mirroring
-         * setup_routes' on-link branch. */
+        /* On-link upstream: pin via the interface itself. */
         argv[n++] = "-interface";
         argv[n++] = ifname;
     }
@@ -328,8 +285,7 @@ darwin_scoped_server_pin(platform_ctx_t *p, const char *ifname)
     return 0;
 }
 
-/* Best-effort teardown twin of darwin_scoped_server_pin. Deleting a pin
- * the kernel already flushed with its interface fails silently — fine. */
+/* Best effort: a pin already flushed with its interface just fails. */
 static void
 scoped_server_pin_delete(platform_ctx_t *p, const char *ifname)
 {
@@ -449,10 +405,8 @@ setup_routes(platform_ctx_t *p)
                 p->routing6_configured = 1;
                 LOG_INF("IPv6 catch-all routes set via %s", p->tun.name);
             } else {
-                /* Partial install must not outlive the failure: with
-                 * routing6_configured still 0, cleanup_routes() skips the
-                 * IPv6 deletes, so a ::/1 left behind here would keep
-                 * routing half the v6 space into the TUN after disconnect. */
+                /* cleanup_routes() skips v6 while routing6_configured is
+                 * 0, so remove the ::/1 now. */
                 const char *v6u[] = {"route", "-n",         "delete",    "-inet6",
                                      "::/1",  "-interface", p->tun.name, NULL};
                 (void)run_route_cmd(v6u);
@@ -463,11 +417,8 @@ setup_routes(platform_ctx_t *p)
         }
     }
 
-    /* Multipath: give every path interface its own scoped pin so a path
-     * socket's reachability never depends on the single unscoped pin above
-     * (follow-up #F1; doc block at darwin_scoped_server_pin). Best-effort:
-     * an interface without upstream right now gets its pin from route_mon
-     * at re-add/reactivate time instead. */
+    /* Scoped pin per path interface (see darwin_scoped_server_pin). Best
+     * effort: one without upstream yet gets it at re-add/reactivate. */
     for (int i = 0; i < p->n_paths; i++) {
         if (p->paths[i].iface[0] == '\0') continue;
         (void)darwin_scoped_server_pin(p, p->paths[i].iface);

@@ -6,24 +6,17 @@
 # `nmcli dev disconnect` / DHCP-lease-loss case.
 #
 # Companion to run_admin_down_test.sh and run_carrier_flap_test.sh:
-#   - carrier_flap : peer down  -> RTM_NEWLINK, IFF_UP set, operstate DOWN
-#                    (is_carrier_loss() catches it)
-#   - admin_down   : ip link set <local> down + addr flush
-#                    -> RTM_NEWLINK IFF_UP=0 (+ RTM_DELADDR); sends fail with
-#                    write errors so the path degrades via the write-error path
-#   - addr_del     : THIS TEST. `ip addr del` only, link stays admin-UP.
-#                    The kernel emits ONLY RTM_DELADDR; IFF_UP and carrier stay
-#                    set. This mirrors `nmcli dev disconnect` and DHCP lease
-#                    expiry on a real box, which do NOT toggle the link.
+#   - carrier_flap : peer down -> RTM_NEWLINK, IFF_UP set, carrier lost
+#                    (is_carrier_loss())
+#   - admin_down   : local link down + addr flush -> RTM_NEWLINK with IFF_UP
+#                    cleared; the path is dropped as admin down
+#   - addr_del     : this test. `ip addr del` only: the kernel emits only
+#                    RTM_DELADDR, IFF_UP and carrier stay set, as with
+#                    `nmcli dev disconnect` or DHCP lease expiry.
 #
-# Reproduces the real-network finding (v0.8.1-beta1, 2026-07-06): with wlb and
-# an actively-used path, removing that path's source address caused the whole
-# tunnel to stall for the full outage because the path was never dropped —
-# RTM_DELADDR has no handler in platform_linux.c's netlink switch and the
-# carrier-loss gate requires IFF_UP to be *cleared*... which nmcli/DHCP do not do.
-#
-# Expected once fixed: within a couple of seconds of the address disappearing,
-# the path is dropped/degraded and traffic continues on the surviving path.
+# Without an RTM_DELADDR drop, the path is never dropped and a wlb tunnel
+# stalls for the whole outage. Expected: within a couple of seconds the path
+# is dropped and traffic continues on the surviving path.
 #
 # Topology (dual-path multipath):
 #   vpn-client-da                 vpn-server-da
@@ -195,9 +188,8 @@ echo "--- ${VETH_A0} state right after addr del (expect UP,LOWER_UP; no inet) --
 ip netns exec "$NS_CLIENT" ip -br addr show "$VETH_A0"
 
 # --- Functional assertion: tunnel keeps flowing on Path B (fast failover) ---
-# 20 pings over ~10s spanning the outage. With the fix, Path A is dropped
-# promptly and every ping rides Path B (≈0 loss). Without it, the path lingers
-# and traffic stalls until the address returns.
+# 20 pings over ~10s spanning the outage; Path A must be dropped promptly so
+# every ping rides Path B (≈0 loss).
 echo "--- tunnel ping continuity over ~10s (Path B must carry) ---"
 PING_OUT=$(ip netns exec "$NS_CLIENT" ping -c 20 -i 0.5 -W 2 "$TUNNEL_IP" 2>&1 || true)
 echo "$PING_OUT" | tail -3

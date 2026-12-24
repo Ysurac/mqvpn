@@ -1,0 +1,3 @@
+- New setting: DNS servers, under Settings → Advanced. Enter up to four addresses, or leave it empty to keep the default ones.
+- When a connection such as Wi-Fi had dropped and come back many times, it could stay unused until you reconnected. The app now recovers by itself.
+- Connecting could pause for several seconds when the first packet was lost. It now tries again right away.

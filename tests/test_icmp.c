@@ -5,17 +5,13 @@
  * test_icmp.c — mqvpn_icmp_send_v4 / _v6 packet-builder unit tests, and the
  * forwarding TTL decrement mqvpn_ip_dec_ttl (icmp.h).
  *
- * icmp.c is pure logic: it formats an ICMP(v6) error into a stack buffer and
- * hands it to a callback — no sockets, no I/O — so it is fully unit-testable.
- * These tests pin (1) the IP/ICMP header field layout, (2) the RFC-mandated
- * quote-length + min-MTU truncation, (3) the guard conditions that must drop
- * the packet, (4) checksum correctness (recomputed independently: a valid
- * checksum folds back to 0 over the covered bytes), (5) which offending
- * packets may draw an ICMP error at all, malformed ones included, and (6) that
- * only those take a token from the rate limiter.
+ * icmp.c formats an ICMP(v6) error into a buffer and hands it to a callback,
+ * with no I/O. These tests pin the header layout, the RFC quote length and
+ * min-MTU truncation, the drop conditions, the checksums (recomputed
+ * independently), which offending packets may draw an error at all, and that
+ * only those take a rate-limiter token.
  *
- * Uses an always-active CHECK (not assert()) so a Release / -DNDEBUG build
- * cannot silently no-op the assertions.
+ * Own CHECK, not assert(): a -DNDEBUG build must not drop the checks.
  */
 
 #include "icmp.h"

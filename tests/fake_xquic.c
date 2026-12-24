@@ -2,11 +2,12 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 /* tests/fake_xquic.c — a scripted, state-based stand-in for the xquic calls
- * that src/mqvpn_client.c makes (list: tests/fake_xquic_redirect.h). One
- * engine, at most one connection. Notifications reach the client only when
- * the driver fires them (fake_xquic.h) or, for a local close, at the next
- * xqc_engine_main_logic. Every fire reads the fake's state afresh after each
- * callback, since the client calls back into the fake from inside them. */
+ * that src/mqvpn_client.c and src/dgram_tx.c make (list:
+ * tests/fake_xquic_redirect.h). One engine, at most one connection.
+ * Notifications reach the client only when the driver fires them
+ * (fake_xquic.h) or, for a local close, at the next xqc_engine_main_logic.
+ * Every fire reads the fake's state afresh after each callback, since the
+ * client calls back into the fake from inside them. */
 #undef NDEBUG
 #include "fake_xquic_redirect.h"
 
@@ -42,7 +43,8 @@ struct xqc_h3_request_s {
 typedef struct {
     int in_use;
     uint64_t id;
-    int active;
+    int state;   /* MQVPN_XQC_PATH_STATE_*, the xqc_path_state_t values */
+    int standby; /* xquic's app path status: 1 STANDBY, 0 AVAILABLE */
 } fake_path_t;
 
 fake_xqc_cmds_t fake_xqc_cmds;
@@ -61,13 +63,16 @@ static struct {
     fake_path_t paths[FAKE_MAX_PATHS];
     struct xqc_h3_request_s reqs[FAKE_MAX_REQS];
     uint64_t next_path_id;
-    uint64_t decoy_id; /* ~0: none */
+    uint64_t decoy_id;  /* ~0: none */
+    int path_id_budget; /* < 0: unlimited */
+    int notify_armed;   /* xquic's XQC_CONN_FLAG_MP_WAIT_MP_READY */
 
     int script_connect; /* -1 unscripted, else ok */
     int script_create_set;
     int script_create_ret;
     uint64_t script_create_id;
-    int script_close_path; /* -1 unscripted, else ok */
+    int script_close_path;   /* -1 unscripted, else ok */
+    int script_mark_standby; /* -1 unscripted, else ok */
 } F;
 
 static struct xqc_engine_s fake_engine;
@@ -82,6 +87,8 @@ clear_state(int mp_negotiated)
     F.decoy_id = UINT64_MAX;
     F.script_connect = -1;
     F.script_close_path = -1;
+    F.script_mark_standby = -1;
+    F.path_id_budget = -1;
 }
 
 static fake_path_t *
@@ -97,7 +104,8 @@ add_path(uint64_t id)
 {
     for (int i = 0; i < FAKE_MAX_PATHS; i++) {
         if (F.paths[i].in_use) continue;
-        F.paths[i] = (fake_path_t){.in_use = 1, .id = id, .active = 0};
+        F.paths[i] = (fake_path_t){
+            .in_use = 1, .id = id, .state = MQVPN_XQC_PATH_STATE_VALIDATING};
         if (id >= F.next_path_id) F.next_path_id = id + 1;
         return &F.paths[i];
     }
@@ -114,6 +122,7 @@ deliver_conn_close(void)
     if (!F.conn_open) return;
     F.conn_open = 0;
     F.close_pending = 0;
+    F.notify_armed = 0;
     for (int i = 0; i < FAKE_MAX_REQS; i++) {
         struct xqc_h3_request_s *r = &F.reqs[i];
         if (!r->in_use) continue;
@@ -159,11 +168,54 @@ fake_xqc_script_close_path(int ok)
 }
 
 void
+fake_xqc_script_mark_standby(int ok)
+{
+    F.script_mark_standby = ok ? 1 : 0;
+}
+
+void
+fake_xqc_set_path_id_budget(int n)
+{
+    F.path_id_budget = n;
+}
+
+/* xqc_engine_process_conn: the notification goes out once the wait flag is
+ * set and a path ID is available, and the flag is cleared before the call,
+ * so a refusal inside the callback arms it again. */
+int
+fake_xqc_grant_path_ids(int n)
+{
+    assert(F.conn_open && n >= 0);
+    if (F.path_id_budget >= 0) F.path_id_budget += n;
+    if (!F.notify_armed || !F.mp_negotiated || F.path_id_budget == 0) return 0;
+    F.notify_armed = 0;
+    if (F.transport_cbs.ready_to_create_path_notify)
+        F.transport_cbs.ready_to_create_path_notify(&F.cid, F.conn_user_data);
+    return 1;
+}
+
+int
+fake_xqc_notify_armed(void)
+{
+    return F.notify_armed;
+}
+
+int
+fake_xqc_path_standby(uint64_t id)
+{
+    fake_path_t *fake = find_path(id);
+    assert(fake);
+    return fake->standby;
+}
+
+void
 fake_xqc_set_path_active(uint64_t id, int active)
 {
-    fake_path_t *p = find_path(id);
-    assert(p);
-    p->active = active;
+    fake_path_t *fake = find_path(id);
+    assert(fake);
+    if (fake->state < MQVPN_XQC_PATH_STATE_CLOSING)
+        fake->state =
+            active ? MQVPN_XQC_PATH_STATE_ACTIVE : MQVPN_XQC_PATH_STATE_VALIDATING;
 }
 
 void
@@ -176,8 +228,10 @@ void
 fake_xqc_fire_handshake_finished(void)
 {
     assert(F.conn_open);
-    fake_path_t *p = find_path(0);
-    if (p) p->active = 1; /* the handshake validated the initial path */
+    fake_path_t *fake = find_path(0);
+    /* the handshake validated the initial path */
+    if (fake && fake->state < MQVPN_XQC_PATH_STATE_ACTIVE)
+        fake->state = MQVPN_XQC_PATH_STATE_ACTIVE;
     if (F.h3_cbs.h3c_cbs.h3_conn_handshake_finished)
         F.h3_cbs.h3c_cbs.h3_conn_handshake_finished(&fake_h3_conn, F.conn_user_data);
 }
@@ -187,6 +241,7 @@ fake_xqc_fire_ready_to_create_path(void)
 {
     assert(F.conn_open);
     if (!F.mp_negotiated) return; /* xquic never announces it then */
+    F.notify_armed = 0;
     if (F.transport_cbs.ready_to_create_path_notify)
         F.transport_cbs.ready_to_create_path_notify(&F.cid, F.conn_user_data);
 }
@@ -213,10 +268,23 @@ void
 fake_xqc_fire_path_removed(uint64_t id)
 {
     assert(F.conn_open);
-    fake_path_t *p = find_path(id);
-    if (p) p->in_use = 0;
+    /* xqc_path_closed: the path stays known to xquic, CLOSED, until the
+     * connection goes */
+    fake_path_t *fake = find_path(id);
+    if (fake) fake->state = MQVPN_XQC_PATH_STATE_CLOSED;
     if (F.transport_cbs.path_removed_notify)
         F.transport_cbs.path_removed_notify(&F.cid, id, F.conn_user_data);
+}
+
+void
+fake_xqc_abandon_path(uint64_t id)
+{
+    assert(F.conn_open && F.mp_negotiated);
+    fake_path_t *fake = find_path(id);
+    /* the timeout abandons only a secondary still validating: xqc_path_init
+     * arms no validation deadline on the initial path */
+    assert(id != 0 && fake && fake->state == MQVPN_XQC_PATH_STATE_VALIDATING);
+    fake->state = MQVPN_XQC_PATH_STATE_CLOSING;
 }
 
 /* ─── engine ─── */
@@ -316,6 +384,9 @@ xqc_h3_connect(xqc_engine_t *engine, const xqc_conn_settings_t *conn_settings,
     memset(F.reqs, 0, sizeof(F.reqs));
     memset(F.paths, 0, sizeof(F.paths));
     F.next_path_id = 0;
+    /* xquic sets the wait flag once multipath is negotiated
+     * (xqc_conn_try_to_enable_multipath); the handshake is folded in here */
+    F.notify_armed = F.mp_negotiated;
     add_path(0); /* xquic creates the initial path with the connection */
     memset(&F.cid, 0, sizeof(F.cid));
     F.cid.cid_len = 8;
@@ -385,13 +456,19 @@ xqc_conn_create_path(xqc_engine_t *engine, const xqc_cid_t *cid, uint64_t *new_p
     (void)cid;
     fake_xqc_cmds.create_path++;
     fake_xqc_cmds.last_path_status = path_status;
-    int ret = F.script_create_set ? F.script_create_ret : 0;
+    int ret = F.script_create_set     ? F.script_create_ret
+              : F.path_id_budget == 0 ? -XQC_EMP_NO_AVAIL_PATH_ID
+                                      : 0;
     uint64_t id = F.script_create_set ? F.script_create_id : F.next_path_id;
     F.script_create_set = 0;
     if (!F.conn_open) return -XQC_ECONN_NFOUND;
+    /* xqc_conn_create_path: every refusal for want of a path ID sets the
+     * wait flag */
+    if (ret == -XQC_EMP_NO_AVAIL_PATH_ID) F.notify_armed = 1;
     if (ret != 0) return ret;
     assert(!find_path(id));
-    add_path(id);
+    add_path(id)->standby = path_status == 1; /* anything else: AVAILABLE */
+    if (F.path_id_budget > 0) F.path_id_budget--;
     *new_path_id = id;
     return XQC_OK;
 }
@@ -405,11 +482,63 @@ xqc_conn_close_path(xqc_engine_t *engine, const xqc_cid_t *cid, uint64_t closed_
     fake_xqc_cmds.last_close_path_id = closed_path_id;
     int ok = F.script_close_path != 0;
     F.script_close_path = -1;
-    return ok ? XQC_OK : -XQC_ECONN_NFOUND;
+    if (!ok) return -XQC_ECONN_NFOUND;
+    fake_path_t *fake = find_path(closed_path_id);
+    if (fake && fake->state < MQVPN_XQC_PATH_STATE_CLOSING)
+        fake->state = MQVPN_XQC_PATH_STATE_CLOSING;
+    return XQC_OK;
+}
+
+/* Like xquic, for a live path only; the status a later validation reports
+ * is not modelled. */
+void
+xqc_conn_set_dscp(xqc_connection_t *conn, uint8_t dscp)
+{
+    (void)conn;
+    (void)dscp;
+}
+
+xqc_int_t
+xqc_conn_set_path_weight(xqc_engine_t *engine, const xqc_cid_t *cid, uint64_t path_id,
+                         uint32_t weight)
+{
+    (void)engine;
+    (void)cid;
+    (void)path_id;
+    (void)weight;
+    return XQC_OK;
+}
+
+xqc_int_t
+xqc_conn_set_path_dscp_mask(xqc_engine_t *engine, const xqc_cid_t *cid, uint64_t path_id,
+                            uint64_t dscp_mask)
+{
+    (void)engine;
+    (void)cid;
+    (void)path_id;
+    (void)dscp_mask;
+    return XQC_OK;
+}
+
+xqc_int_t
+xqc_conn_mark_path_standby(xqc_engine_t *engine, const xqc_cid_t *cid, uint64_t path_id)
+{
+    (void)engine;
+    (void)cid;
+    fake_xqc_cmds.mark_standby++;
+    int ok = F.script_mark_standby != 0;
+    F.script_mark_standby = -1;
+    if (!F.conn_open) return -XQC_ECONN_NFOUND;
+    if (!F.mp_negotiated) return -XQC_EMP_NOT_SUPPORT_MP;
+    fake_path_t *fake = find_path(path_id);
+    if (!fake) return -XQC_EMP_PATH_NOT_FOUND;
+    if (!ok) return -XQC_ECONN_NFOUND;
+    fake->standby = 1;
+    return XQC_OK;
 }
 
 /* paths_info is malloc'd on every call (the caller frees it): the decoy
- * first, then every live path. Consumes no script. */
+ * first, then every path xquic lists. Consumes no script. */
 xqc_conn_stats_t
 xqc_conn_get_stats(xqc_engine_t *engine, const xqc_cid_t *cid)
 {
@@ -425,11 +554,12 @@ xqc_conn_get_stats(xqc_engine_t *engine, const xqc_cid_t *cid)
         st.paths_info[n++].path_state = MQVPN_XQC_PATH_STATE_ACTIVE;
     }
     for (int i = 0; i < FAKE_MAX_PATHS; i++) {
-        if (!F.paths[i].in_use) continue;
+        /* xqc_conn_path_metrics_print lists a path once it reached ACTIVE,
+         * closing and closed ones included */
+        if (!F.paths[i].in_use || F.paths[i].state < MQVPN_XQC_PATH_STATE_ACTIVE)
+            continue;
         st.paths_info[n].path_id = F.paths[i].id;
-        st.paths_info[n++].path_state = F.paths[i].active
-                                            ? MQVPN_XQC_PATH_STATE_ACTIVE
-                                            : MQVPN_XQC_PATH_STATE_VALIDATING;
+        st.paths_info[n++].path_state = F.paths[i].state;
     }
     st.paths_info_count = n;
     return st;

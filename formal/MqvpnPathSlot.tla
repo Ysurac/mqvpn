@@ -14,12 +14,11 @@
 \* path (see DropLike), and the validation poll chooses its target per poll,
 \* where the code derives it from the scheduler and the path's backup flag
 \* (see EnvValidationPoll). Work the code does synchronously inside one call
-\* is split into separate steps
-\* here: the activate_pending_paths of add_path (ApiAdd, then EnvActivate)
-\* and of cb_ready_to_create_path (EnvMpReady, then EnvActivate), and the
-\* tick's validation, retry and stable passes (EnvValidationPoll,
-\* EnvRetryFire, EnvStableConfirm). See formal/README.md for the map and
-\* the assumptions.
+\* is split into separate steps here: the activate_pending_paths of add_path
+\* (ApiAdd, then EnvActivate) and of cb_ready_to_create_path (EnvMpReady,
+\* then EnvActivate), and the tick's validation, retry and stable passes
+\* (EnvValidationPoll, EnvRetryFire, EnvStableConfirm). See formal/README.md
+\* for the map and the assumptions.
 \*
 \* With a single slot, the slot is always the primary path.
 
@@ -125,9 +124,8 @@ Orphan ==
 \* outcome, a fresh id on success, and a new path that starts unvalidated.
 \* xqc_conn_get_available_path_id returns the next unused id, never 0 (held
 \* by the initial path) and never an abandoned one (xqc_conn.c;
-\* the abandoned-id bitmap, xqc_conn_is_path_abandoned, xqc_multipath.c). MaxXqcIds limits
-\* nothing here: a run that uses up the ids fails TypeOK, loudly but only in
-\* the safety run (the live configuration does not check TypeOK).
+\* xqc_conn_is_path_abandoned, xqc_multipath.c). For running out of ids see
+\* MaxXqcIds.
 Activation(ev) ==
   \E result \in Fsm!Results :
     IF result = "OK"
@@ -160,12 +158,11 @@ ApiConnect ==
   /\ lastTrigger' = <<"BOOTSTRAP", inc>>
   /\ conn' = "Connecting"
   /\ xqcSideActive' = TRUE
-  \* cli_masque_start_tunnel (handshake done, CONNECT-IP request sent) sets
-  \* hold_extra_paths when request_server_scheduler is configured. The
-  \* handshake is folded into the connect, as the bootstrap is. The model
-  \* thus sets hold at connect where C sets it after the handshake; the
-  \* excluded run (start_tunnel fails before setting it) sends no CONNECT-IP
-  \* request and can only close, and mpReady cannot precede the handshake.
+  \* cli_masque_start_tunnel sets hold_extra_paths after the handshake when
+  \* request_server_scheduler is configured; the model folds the handshake
+  \* into the connect. Nothing is lost: a start_tunnel that fails before
+  \* setting hold sends no CONNECT-IP request and can only close, and mpReady
+  \* cannot precede the handshake.
   /\ hold' = reqSched
   /\ UNCHANGED <<opsSet, inc, releaseCount, destroyed, mpReady, mp, mpCredit,
                  closeCount, pendingXqcRemoval, nextXqcId, abandonCount,
@@ -480,15 +477,12 @@ ApiAdd ==
 \* that. A failed abandon leaves the xquic path as it was. Then the event;
 \* the platform now owes the release of an installed transport.
 \*
-\* The first of the two deliberate departures from the code (the other is
-\* EnvValidationPoll's target): the abandon may succeed on the slot's
-\* xquic-ACTIVE path, although xquic refuses to abandon the only ACTIVE path
-\* (xqc_conn_close_path, xqc_multipath.c). Success there stands for a connection on which
-\* another path is active, the multi-slot case this one-slot model
-\* abstracts. It is the only way the slot is reused on a live connection:
-\* requiring ~xqcSideActive for success makes activation, CREATE_WAIT and
-\* DEGRADED unreachable while TLC still reports no error (the vacuity gate
-\* in formal/run_tlc.sh catches it).
+\* Departure from the code: the abandon may succeed on the slot's
+\* xquic-ACTIVE path, which xquic refuses when it is the only ACTIVE path
+\* (xqc_conn_close_path). Success stands for another path being active, the
+\* multi-slot case this model abstracts, and is the only way the slot is
+\* reused on a live connection: without it activation, CREATE_WAIT and
+\* DEGRADED become unreachable (the vacuity gate in formal/run_tlc.sh).
 DropLike(ev) ==
   /\ ~destroyed
   /\ slot.state # "ClosedFree"

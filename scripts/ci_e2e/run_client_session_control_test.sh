@@ -69,7 +69,7 @@
 #        last_error 1004, and the path that got no answer says so in a
 #        path.* event (last_error 1004) recorded before session.closed; with
 #        reconnect, every session.reconnecting carries 1004 and status.get's
-#        path has last_error 1004; the disconnect clears the session's
+#        path has last_error 1004; the disconnect clears the session's last_error
 #
 # Usage: sudo ./run_client_session_control_test.sh [path-to-mqvpn-binary]
 #        (mqvpnctl is looked up next to the binary)

@@ -2,13 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 mp0rta and mqvpn contributors
 #
-# Stage license texts as APK assets/ before the Gradle build. AGP
-# auto-includes src/main/assets/ in the produced APK. Required by
-# Apache-2.0 §4(a) since the APK statically links xquic, BoringSSL, and
-# lwIP (BSD-3-Clause requires the same notice retention).
-#
-# Shared by release.yml and android-repro.yml so the reproducibility gate
-# compares the same payload the release actually ships.
+# Stage license texts into the APK's src/main/assets/ before the Gradle
+# build: Apache-2.0 §4(a) and BSD-3-Clause require them for the statically
+# linked xquic, BoringSSL and lwIP. Shared by release.yml and
+# android-repro.yml so the reproducibility gate builds the same payload.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

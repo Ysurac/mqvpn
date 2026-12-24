@@ -65,9 +65,8 @@ def dead_air_windows(samples, t_end):
     return wins
 
 def read_events(path):
-    # Strictness is intentional: writers (run_publisher / schedule_flap)
-    # complete before analysis runs, so a missing/short line here means
-    # corrupted artifacts, not a race — fail loudly rather than guess.
+    # Strict: the writers finish before analysis, so a short line means a
+    # corrupted artifact, not a race.
     evs = []
     if os.path.exists(path):
         with open(path) as f:
@@ -183,10 +182,8 @@ def cmd_chart(a):
     for cell in a.cell_dirs:
         label = os.path.basename(cell.rstrip("/"))
         lags = session_lags(cell)
-        # x-axis origin = when the publisher first attempted to connect
-        # (cell start, matching the condition's flap schedule), not the
-        # first media sample — otherwise the ~1 s encoder start-up shifts
-        # every event left on the chart
+        # x origin = the first connect attempt (matches the flap schedule), not
+        # the first media sample, which lags by the ~1 s encoder start-up
         evs = read_events(os.path.join(cell, "publisher.events"))
         t0 = next((ts for ts, k, _a in evs if k == "connect"), None)
         color = None

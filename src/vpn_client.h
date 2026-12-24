@@ -103,9 +103,8 @@ typedef struct {
 
 /* CLI → library config bridge (src/platform/client_config_bridge.c): forwards
  * every platform-independent field of `cfg` into `lib_cfg`. Shared by the
- * Linux/Windows/Darwin run loops so a new knob cannot be forwarded on one
- * platform and silently dropped on another (InitMaxPathId was, on Windows).
- * Platform-only knobs (Linux: UdpGso) stay at the call sites.
+ * desktop run loops so no platform can drop a new knob. Platform-only knobs
+ * (Linux: UdpGso) stay at the call sites.
  * Returns MQVPN_OK, or the error of the first setter the library refused
  * (a malformed cfg->server_pin, for one), after logging which setting it
  * was; the caller must then not start the client. */

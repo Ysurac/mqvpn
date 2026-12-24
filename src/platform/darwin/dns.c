@@ -4,29 +4,17 @@
 /*
  * dns.c — networksetup(8)-driven DNS override for the Darwin (macOS) client
  *
- * Twin of linux/dns.c, but macOS has no single resolv.conf to swap: DNS is
- * configured per network *service* (e.g. "Wi-Fi", "USB 10/100/1000 LAN")
- * via `networksetup -setdnsservers <service> <server...>`, and those
- * changes are written into each service's persistent preferences — they
- * survive a reboot, unlike Linux's /etc/resolv.conf rewrite. That single
- * fact drives every divergence from the Linux implementation below:
+ * macOS sets DNS per network service (`networksetup -setdnsservers`), and the
+ * change is persistent: it survives a crash and a reboot. Hence, unlike
+ * linux/dns.c:
+ *   - the backup lives in persistent /var/db, not /var/run;
+ *   - mqvpn_dns_restore_stale() at startup is the only crash recovery;
+ *   - the backup spans N services, so a partial restore is a real state.
  *
- *   - the backup file MUST live in a persistent location (/var/db), not
- *     the tmpfs /var/run that Linux-style code might reach for by default;
- *   - because networksetup changes outlive a crash AND a reboot, the
- *     startup stale-backup recovery path (mqvpn_dns_restore_stale) is the
- *     ONLY crash-recovery mechanism — there is no "next boot rewrites it
- *     anyway" safety net;
- *   - backup covers N independent services instead of 1 file, so partial
- *     failure (some services reverted, some not) is a real, meaningful
- *     state that Linux's single-file copy never has to represent.
- *
- * State machine fields (mqvpn_dns_t, shared with Linux/Windows):
- *   active   — 1 iff system DNS may currently be dirtied by our changes.
- *   lock_fd  — flock() fd on lock_path, held for the entire "may be
- *              dirtied" interval; -1 when not held.
- *   file existence of backup_path — the sole third bit of state (no
- *   additional flags are introduced here; see the "one writer" note).
+ * State (mqvpn_dns_t):
+ *   active   — 1 iff system DNS may carry our changes.
+ *   lock_fd  — flock() fd on lock_path, held exactly while active; -1 if not.
+ *   backup_path existing on disk is the third piece of state.
  */
 #include "dns.h"
 #include "log.h"
@@ -58,18 +46,12 @@
 #define MQVPN_DNS_LIST_CAP 4096
 /* `-getdnsservers <service>` output capture / joined-servers value. */
 #define MQVPN_DNS_GETDNS_CAP 512
-/* One backup line: "<service>\t<servers>\n" + NUL. Derived from the
- * component caps so the constants always compose: worst case is
- * (SVC_MAX-1) service bytes + '\t' + (GETDNS_CAP-1) servers bytes +
- * '\n' + NUL = SVC_MAX + GETDNS_CAP + 1; the +2 leaves one spare byte. */
+/* One backup line: "<service>\t<servers>\n" + NUL, with one spare byte. */
 #define MQVPN_DNS_BACKUP_LINE (MQVPN_DNS_SVC_MAX + MQVPN_DNS_GETDNS_CAP + 2)
-/* Upper bound on enumerated network services; deliberately generous —
- * truncation only logs a warning, it never corrupts state. */
+/* Generous; truncation only logs a warning. */
 #define MQVPN_DNS_MAX_SERVICES 64
-/* Upper bound on whitespace-separated server tokens when restoring a
- * saved value (a machine's *original* DNS config, before mqvpn touched
- * it, is not bounded by MQVPN_DNS_MAX_SERVERS — that constant only caps
- * how many VPN-provided servers mqvpn itself will configure). */
+/* Max server tokens in a restored value. The user's original config is not
+ * bounded by MQVPN_DNS_MAX_SERVERS, which caps only the VPN's servers. */
 #define MQVPN_DNS_RESTORE_MAX_TOKENS 16
 /* "<backup_path>.tmp" scratch buffer. */
 #define MQVPN_DNS_TMP_PATH_MAX 512
@@ -79,8 +61,7 @@ struct dns_service {
 };
 
 /* ------------------------------------------------------------------ */
-/* exec helpers — twins of routing.c's run_route_cmd / discover_route,  */
-/* targeting "networksetup" instead of "route".                        */
+/* exec helpers (like routing.c's, for networksetup)                   */
 /* ------------------------------------------------------------------ */
 
 static int
@@ -127,19 +108,15 @@ run_networksetup_capture(const char *const argv[], char *out, size_t outlen)
 
     close(fds[1]);
 
-    /* Read until EOF — a single read() may return only a partial pipe
-     * buffer, and a partially captured `-getdnsservers` output could
-     * record a real DNS config as "Empty" in the authoritative backup
-     * (a later restore would then clear the user's actual DNS). Retry
-     * EINTR; if the buffer fills before EOF, fail loudly rather than
-     * silently truncating. */
+    /* Read to EOF and fail on overflow: a partial `-getdnsservers` capture
+     * could back up a real config as "Empty", and restoring that would
+     * clear the user's DNS. */
     size_t used = 0;
     int read_failed = 0;
     int overflowed = 0;
     for (;;) {
         if (used >= outlen - 1) {
-            /* Buffer full — probe one more byte to distinguish "output
-             * exactly fits" from truncation. */
+            /* Buffer full: probe one byte to tell "exact fit" from overflow. */
             char probe;
             ssize_t r = read(fds[0], &probe, 1);
             if (r < 0) {
@@ -182,21 +159,13 @@ run_networksetup_capture(const char *const argv[], char *out, size_t outlen)
 static int
 durability_flush(int fd)
 {
-    /* F_FULLFSYNC asks the drive itself to flush its write cache to
-     * stable storage. Plain fsync() on macOS only pushes dirty pages out
-     * of the kernel page cache to the drive's *volatile* write buffer —
-     * it does NOT guarantee the data has reached platter/flash, so a
-     * power loss immediately after a "successful" fsync() can still lose
-     * the write. F_FULLFSYNC is the primitive that gives an actual
-     * durability guarantee on APFS/HFS+. */
+    /* On macOS fsync() stops at the drive's volatile cache; F_FULLFSYNC
+     * flushes the drive too. */
     if (fcntl(fd, F_FULLFSYNC) == 0) return 0;
 
     if (errno == ENOTSUP || errno == EINVAL || errno == ENOTTY) {
-        /* The underlying filesystem doesn't implement F_FULLFSYNC (some
-         * network/exotic filesystems) — fall back to the weaker fsync().
-         * Any OTHER F_FULLFSYNC failure is a real I/O error and must
-         * propagate as-is: a strong primitive's reported error must never
-         * be silently overridden by a weak primitive's success. */
+        /* Filesystem lacks F_FULLFSYNC: fall back to fsync(). Any other
+         * error is a real I/O error and is returned. */
         return fsync(fd);
     }
     return -1;
@@ -238,9 +207,7 @@ write_all(int fd, const char *buf, size_t len)
 }
 
 /* ------------------------------------------------------------------ */
-/* backup line format — single source of truth shared with dns.h's     */
-/* mqvpn_dns_backup_format_line / mqvpn_dns_backup_parse_line, so unit  */
-/* tests can exercise them directly.                                    */
+/* backup line format (declared in dns.h for the unit tests)           */
 /* ------------------------------------------------------------------ */
 
 int
@@ -249,12 +216,8 @@ mqvpn_dns_backup_format_line(char *buf, size_t buflen, const char *service,
 {
     if (!buf || buflen == 0 || !service || !servers) return -1;
     if (service[0] == '\0') return -1;
-    /* TAB is the field separator and newline is the line terminator —
-     * either inside `service` would corrupt the one-line-per-service
-     * format. `servers` is our own joined-IP-literal value (or the
-     * literal "Empty") and never contains a TAB, but a stray newline
-     * would still split one logical record into two lines, so guard it
-     * too. */
+    /* TAB separates fields and newline ends a record, so neither may
+     * appear in `service`; `servers` must not contain a newline. */
     if (strchr(service, '\t') || strchr(service, '\n')) return -1;
     if (strchr(servers, '\n')) return -1;
 
@@ -301,11 +264,8 @@ list_services(struct dns_service *out, int max_out)
         return -1;
     }
 
-    /* Verified on macOS 26.5: output is one explanatory header line —
-     * "An asterisk (*) denotes that a network service is disabled." —
-     * followed by one service name per line, with a leading '*' marking
-     * a disabled service. Skip the header (first line) unconditionally and
-     * any '*'-prefixed (disabled) service. */
+    /* Output (macOS 26.5): one header line, then one service per line;
+     * a leading '*' marks a disabled service. Skip both. */
     int n = 0;
     int first = 1;
     char *saveptr = NULL;
@@ -322,10 +282,8 @@ list_services(struct dns_service *out, int max_out)
             break;
         }
         if (strlen(line) >= sizeof(out[n].name)) {
-            /* A truncated name would target a nonexistent service in
-             * every later networksetup call — downstream failure is safe
-             * (set fails → rollback; snapshot fails → apply aborts) but
-             * would be undiagnosable without this breadcrumb. */
+            /* The truncated name makes later networksetup calls fail
+             * safely; this log is what makes that diagnosable. */
             LOG_WRN("dns: service name longer than %zu bytes truncated: '%s'",
                     sizeof(out[n].name) - 1, line);
         }
@@ -348,14 +306,9 @@ get_dns_servers(const char *service, char *out, size_t outlen)
         return -1;
     }
 
-    /* Verified on macOS 26.5: the "no servers configured" output is the
-     * sentence "There aren't any DNS Servers set on <service>." Rather than
-     * matching that exact string (fragile across locales/macOS versions),
-     * match liberally: ANY output that isn't a clean list of IP literals
-     * (one per line, per `-getdnsservers`'s documented success format) is
-     * treated as "Empty". This is intentionally permissive so an
-     * unrecognized or localized sentence can never be misparsed as a bogus
-     * DNS server. */
+    /* Anything other than a list of IP literals, one per line, counts as
+     * "Empty". The "no servers" output is a sentence that may be localized,
+     * so it is not matched literally. */
     char joined[MQVPN_DNS_GETDNS_CAP];
     joined[0] = '\0';
     size_t used = 0;
@@ -380,11 +333,8 @@ get_dns_servers(const char *service, char *out, size_t outlen)
         size_t llen = strlen(line);
         size_t need = used + (used > 0 ? 1 : 0) + llen;
         if (need >= sizeof(joined)) {
-            /* Joining would overflow: a truncated snapshot would silently
-             * misrepresent the service's original config, and the backup
-             * is the sole restore authority — fail loudly instead. The
-             * caller (write_backup) aborts backup creation, which aborts
-             * apply() before any setdnsservers runs (hard precondition). */
+            /* A truncated snapshot would corrupt the only restore record;
+             * failing here aborts apply() before any DNS is changed. */
             LOG_ERR("dns: DNS server list for service '%s' exceeds %zu bytes; "
                     "refusing lossy backup",
                     service, sizeof(joined));
@@ -418,26 +368,14 @@ get_dns_servers(const char *service, char *out, size_t outlen)
 static int
 acquire_lock(mqvpn_dns_t *dns)
 {
-    /* If we already hold the lock (e.g. a previous restore() attempt
-     * failed and left active=1 + lock_fd held, and the caller is now
-     * retrying apply()), reuse the existing fd rather than re-acquiring:
-     * flock() is per-*process* on the BSDs' semantics we rely on here in
-     * the sense that a second LOCK_EX from the same already-holding
-     * process context would otherwise need careful fd bookkeeping to
-     * avoid a double-acquire hang or leaking the original fd. */
+    /* Already held (a failed restore() left it, and apply() is retried):
+     * reuse it. A second open + flock() would fail against our own lock. */
     if (dns->lock_fd >= 0) return 0;
 
     int lfd = open(dns->lock_path, O_CREAT | O_RDWR, 0644);
     if (lfd < 0) {
-        /* %m is a glibc extension — Apple Libc prints it literally, so
-         * all errno diagnostics in this file use strerror() instead
-         * (errno captured immediately, before any call can clobber it).
-         *
-         * Intentional divergence from Linux dns.c (which warns and
-         * continues WITHOUT the lock when the lock file can't be
-         * created): here the lock protects the authoritative backup
-         * that is a hard precondition for mutating DNS at all, so
-         * proceeding unlocked is not acceptable — abort instead. */
+        /* Apple Libc has no %m, so this file uses strerror(). Unlike
+         * linux/dns.c, fail without the lock: it guards the only backup. */
         int e = errno;
         LOG_ERR("dns: cannot open lock file %s: %s", dns->lock_path, strerror(e));
         return -1;
@@ -460,13 +398,9 @@ release_lock(mqvpn_dns_t *dns)
     unlink(dns->lock_path);
 }
 
-/* FAILURE POLICY (applies to every mqvpn_dns_apply() abort path): lock
- * lifetime is "the interval during which system DNS may be dirtied by our
- * changes" — i.e. exactly while `active` is 1. If we're aborting with
- * active still 0 (nothing was ever mutated), the lock must be released so
- * it doesn't block later recovery or another process. If active is 1
- * (step-5 rollback failed, or a failed re-apply after an earlier failed
- * restore), the lock must be kept. */
+/* FAILURE POLICY for every mqvpn_dns_apply() abort: the lock is held
+ * exactly while `active` is 1. Abort with active 0 releases it; abort with
+ * active 1 (rollback failed, or a retry after a failed restore) keeps it. */
 static void
 release_lock_if_inactive(mqvpn_dns_t *dns)
 {
@@ -493,11 +427,7 @@ validate_existing_backup(const mqvpn_dns_t *dns)
     int lineno = 0;
     while (fgets(line, sizeof(line), fp)) {
         lineno++;
-        /* Overlong-line fragment guard: an fgets() that fills the buffer
-         * without reaching '\n' (and not at EOF) returned only a fragment
-         * of a physical line — the logical line is unparseable as a
-         * whole, and the leftover tail must not be misread as a second
-         * line. */
+        /* Buffer filled without '\n' (not at EOF): the line is overlong. */
         if (!strchr(line, '\n') && !feof(fp)) {
             LOG_ERR("dns: existing backup %s line %d exceeds %d bytes — it may be the "
                     "only copy of your original DNS settings; inspect or move the file "
@@ -515,9 +445,7 @@ validate_existing_backup(const mqvpn_dns_t *dns)
             return -1;
         }
     }
-    /* An I/O error can end the fgets loop early, silently vouching for
-     * lines that were never actually read — that must not count as a
-     * successful validation. */
+    /* A read error ends the loop early; unread lines are not validated. */
     if (ferror(fp)) {
         LOG_ERR("dns: read error while validating backup %s", dns->backup_path);
         fclose(fp);
@@ -531,9 +459,7 @@ static int
 write_backup(const mqvpn_dns_t *dns, const char *tmp_path, const struct dns_service *svcs,
              int n)
 {
-    /* Only ENOENT ("nothing to clean up") is success-equivalent here; any
-     * other unlink() errno means we can't be sure O_EXCL below will
-     * actually create a fresh file, so it's a hard failure. */
+    /* Any error but ENOENT means O_EXCL below could not create the file. */
     if (unlink(tmp_path) < 0 && errno != ENOENT) {
         int e = errno;
         LOG_ERR("dns: cannot remove stale %s: %s", tmp_path, strerror(e));
@@ -588,10 +514,7 @@ write_backup(const mqvpn_dns_t *dns, const char *tmp_path, const struct dns_serv
         return -1;
     }
 
-    /* Durability also requires flushing the parent directory: a renamed
-     * file whose data has been fsync'd but whose containing directory
-     * entry hasn't can, on crash, leave the directory pointing at the old
-     * name (or nothing) even though the file's own bytes reached disk. */
+    /* Flush the directory too, so the rename itself survives a crash. */
     char dirbuf[MQVPN_DNS_TMP_PATH_MAX];
     parent_dir(dns->backup_path, dirbuf, sizeof(dirbuf));
     int dirfd = open(dirbuf, O_RDONLY);
@@ -610,12 +533,9 @@ write_backup(const mqvpn_dns_t *dns, const char *tmp_path, const struct dns_serv
     return 0;
 }
 
-/* Does the (already validated) pre-existing backup contain a line for
- * `name`? GUARD-path helper for mqvpn_dns_apply step 4: a service with no
- * backup line has NO restore path — once its DNS is overwritten, nothing
- * ever reverts it, and a later successful restore unlinks the backup while
- * that service is still dirty. validate_existing_backup() already rejected
- * unparseable/overlong lines, so a plain per-line parse suffices here. */
+/* Does the pre-existing backup (already validated) have a line for `name`?
+ * Used by mqvpn_dns_apply step 4: a service without one could never be
+ * restored. */
 static int
 backup_has_service(const mqvpn_dns_t *dns, const char *name)
 {
@@ -634,17 +554,9 @@ backup_has_service(const mqvpn_dns_t *dns, const char *name)
     return found;
 }
 
-/* Issue `networksetup -setdnsservers <service> <servers...>` for one
- * saved backup value. `servers` is either the literal "Empty" (passed
- * through as-is) or a space-joined list of IP literals, which we split
- * back into separate argv entries. Shared by apply()'s self-rollback,
- * mqvpn_dns_restore(), and mqvpn_dns_restore_stale().
- *
- * UNVERIFIED on real macOS hardware: the "Empty" unset semantics —
- * `networksetup -setdnsservers <service> Empty` clearing the service's
- * DNS override back to "no servers set" — is taken from networksetup(8)
- * documentation and common usage, not verified against a real Mac.
- * Confirm before relying on this in production. */
+/* Restore one backup value: "Empty" or space-joined IP literals.
+ * That "Empty" clears the override is from networksetup(8), not yet
+ * verified on a real Mac. */
 static int
 restore_one(const char *service, const char *servers)
 {
@@ -664,10 +576,7 @@ restore_one(const char *service, const char *servers)
         for (char *tok = strtok_r(buf, " ", &saveptr); tok;
              tok = strtok_r(NULL, " ", &saveptr)) {
             if (argc >= (int)(sizeof(argv) / sizeof(argv[0])) - 1) {
-                /* More saved tokens than we can pass — restoring only a
-                 * prefix would silently misrepresent the original config;
-                 * fail loudly instead (counts as a restore failure, so
-                 * the backup is kept). */
+                /* Never restore a prefix; failing keeps the backup. */
                 LOG_ERR("dns: backup entry for service '%s' has more than %d server "
                         "tokens; refusing lossy restore",
                         service, MQVPN_DNS_RESTORE_MAX_TOKENS);
@@ -686,24 +595,10 @@ restore_one(const char *service, const char *servers)
     return 0;
 }
 
-/* Reads dns->backup_path and restores each listed service's original DNS
- * setting via restore_one().
- *
- * If `filter` is non-NULL, only services whose name appears in
- * filter[0..filter_n) are restored — used ONLY by apply()'s FRESH-path
- * self-rollback, where the backup was created by that same apply() call
- * and therefore exactly matches the pre-apply state, so touching only
- * the subset possibly changed is complete by construction. Pass
- * filter=NULL to restore every line in the backup (mqvpn_dns_restore(),
- * mqvpn_dns_restore_stale(), and apply()'s GUARD-path rollback, where a
- * pre-existing backup may cover services dirtied before this process's
- * apply ever ran — see the step-5 comment in mqvpn_dns_apply()).
- *
- * An unparseable backup line is logged and treated as a failed restore
- * for that service (its data can't be recovered), but does not abort the
- * remaining lines — every line gets a restore attempt.
- *
- * Returns 0 iff every attempted restore succeeded, -1 otherwise. */
+/* Restore every service in the backup, or only those in filter[0..filter_n)
+ * (apply()'s fresh-path rollback; see step 5 of mqvpn_dns_apply()).
+ * A bad line counts as a failure but the remaining lines are still tried.
+ * Returns 0 iff every attempted restore succeeded. */
 static int
 restore_from_backup_file(const mqvpn_dns_t *dns, const struct dns_service *filter,
                          int filter_n)
@@ -720,9 +615,7 @@ restore_from_backup_file(const mqvpn_dns_t *dns, const struct dns_service *filte
     int lineno = 0;
     while (fgets(line, sizeof(line), fp)) {
         lineno++;
-        /* Overlong-line fragment guard (see validate_existing_backup):
-         * treat the whole logical line as unparseable, and consume the
-         * remainder of the physical line so its tail isn't misread as
+        /* Overlong line: skip the rest of it so its tail is not read as
          * the next record. */
         if (!strchr(line, '\n') && !feof(fp)) {
             LOG_ERR("dns: backup %s line %d exceeds %d bytes, skipping that service",
@@ -754,10 +647,7 @@ restore_from_backup_file(const mqvpn_dns_t *dns, const struct dns_service *filte
 
         if (restore_one(svc, srv) < 0) ok = 0;
     }
-    /* An I/O error can end the fgets loop before every backup line was
-     * seen — services on the unread lines got no restore attempt, so
-     * this must NOT count as full restore success (the backup has to
-     * survive for a retry). */
+    /* A read error leaves later lines unrestored: not a success. */
     if (ferror(fp)) {
         LOG_ERR("dns: read error while restoring from backup %s", dns->backup_path);
         ok = 0;
@@ -776,27 +666,15 @@ mqvpn_dns_init(mqvpn_dns_t *dns)
     memset(dns, 0, sizeof(*dns));
     dns->lock_fd = -1;
 
-    /* Darwin has no single resolv.conf to swap out; DNS is driven
-     * entirely per-service via networksetup(8). */
+    /* No resolv.conf on Darwin; DNS is set per service. */
     dns->resolv_path = NULL;
     dns->use_resolvectl = 0;
 
-    /* Backup MUST live in /var/db (persistent storage), NOT /var/run:
-     * macOS mounts /var/run as tmpfs and wipes it on every boot, but
-     * networksetup DNS changes are written into each network service's
-     * persistent preferences and DO survive a reboot. If the backup lived
-     * in /var/run and mqvpn crashed mid-apply, a reboot would silently
-     * destroy the only record of the user's original DNS settings before
-     * mqvpn_dns_restore_stale() ever got a chance to run — permanently
-     * stranding the dirtied services. /var/db is the durable location
-     * this crash-recovery design requires. */
+    /* Persistent, unlike /var/run (cleared at boot): the DNS changes
+     * survive a reboot, so the backup must too. */
     dns->backup_path = "/var/db/mqvpn-dns.bak";
 
-    /* The lock, by contrast, is correctly volatile: flock() is scoped to
-     * process liveness and is released by the kernel the moment the
-     * holding process dies, so a stale lock can never survive to falsely
-     * block startup recovery — /var/run is the right (and simpler)
-     * location for it. */
+    /* flock() dies with the process, so the lock can be volatile. */
     dns->lock_path = "/var/run/mqvpn-dns.lock";
 }
 
@@ -822,9 +700,7 @@ mqvpn_dns_apply(mqvpn_dns_t *dns)
      * already-held lock instead of re-acquiring — see acquire_lock(). */
     if (acquire_lock(dns) < 0) return -1;
 
-    /* Step 2: enumerate services, skipping the explanatory header line
-     * and any service prefixed '*' (disabled). Used both for the step-3
-     * snapshot and the step-4 set loop. */
+    /* Step 2: enumerate the enabled services. */
     struct dns_service svcs[MQVPN_DNS_MAX_SERVICES];
     int n = list_services(svcs, MQVPN_DNS_MAX_SERVICES);
     if (n < 0) {
@@ -832,11 +708,7 @@ mqvpn_dns_apply(mqvpn_dns_t *dns)
         return -1;
     }
     if (n == 0) {
-        /* No network services to configure DNS on at all — there is
-         * nothing meaningful step 4 could do, and proceeding would set
-         * `active` only if at least one set succeeds, which can never
-         * happen with zero services. Treat as a failure rather than a
-         * silent success that leaves nothing configured. */
+        /* Nothing to configure: fail rather than report success. */
         LOG_ERR("dns: no network services enumerated, nothing to configure");
         release_lock_if_inactive(dns);
         return -1;
@@ -850,44 +722,30 @@ mqvpn_dns_apply(mqvpn_dns_t *dns)
         return -1;
     }
 
-    /* Step 3 GUARD: an existing backup is the authoritative original from
-     * a prior (crashed or otherwise incomplete) run — it must never be
-     * overwritten. `preexisting_backup` is a function-local (not a new
-     * struct field — the persistent state stays exactly active/lock_fd/
-     * backup-file-existence) recording which case we're in, because
-     * step 5's rollback SCOPE depends on it. */
+    /* Step 3: an existing backup is the original from an earlier,
+     * incomplete run and is never overwritten (GUARD path). Otherwise
+     * snapshot a fresh one (FRESH path). Step 5's rollback scope depends
+     * on which. */
     int preexisting_backup = 0;
     if (access(dns->backup_path, F_OK) == 0) {
         preexisting_backup = 1;
-        /* (a) Unconditionally clean up a stale .tmp — the cleanup
-         * invariant holds on the guard path too, even though we're not
-         * about to write a fresh backup ourselves. */
+        /* (a) Remove a stale .tmp. */
         if (unlink(tmp_path) < 0 && errno != ENOENT) {
             int e = errno;
             LOG_ERR("dns: cannot remove stale %s: %s", tmp_path, strerror(e));
             release_lock_if_inactive(dns);
             return -1;
         }
-        /* (b) Parse-validate EVERY line before doing anything else: the
-         * file may be the only copy of the original DNS settings, so we
-         * can neither discard it nor mutate DNS while its authority is
-         * unprovable. */
+        /* (b) Validate every line: it may be the only copy of the
+         * original settings, so change nothing if it is unreadable. */
         if (validate_existing_backup(dns) < 0) {
             release_lock_if_inactive(dns);
             return -1;
         }
-        /* Existing backup validated OK — it is the authoritative
-         * original; skip snapshot+backup creation entirely and fall
-         * through to step 4. */
     } else {
-        /* No existing backup: snapshot every enumerated service's current
-         * DNS setting and write it out atomically + durably. */
+        /* Snapshot every service, atomically and durably. Never change
+         * DNS without this backup on disk. */
         if (write_backup(dns, tmp_path, svcs, n) < 0) {
-            /* Hard precondition: never mutate a single service's DNS
-             * without a valid, durable, authoritative backup on disk.
-             * Darwin's backup is the ONLY record of N independent
-             * services' original settings, so we abort before touching
-             * anything. */
             release_lock_if_inactive(dns);
             return -1;
         }
@@ -897,11 +755,8 @@ mqvpn_dns_apply(mqvpn_dns_t *dns)
     int applied;
     int set_count = 0;
     for (applied = 0; applied < n; applied++) {
-        /* GUARD path: never touch a service the pre-existing backup has
-         * no line for. It appeared after that backup was written (e.g.
-         * between a crash and this restart), so no restore path could
-         * ever revert it — overwriting would strand it on VPN DNS
-         * permanently once the backup is consumed. */
+        /* GUARD path: a service added after the backup was written has
+         * no restore record, so leave it alone. */
         if (preexisting_backup && !backup_has_service(dns, svcs[applied].name)) {
             LOG_WRN("dns: service '%s' has no line in pre-existing backup %s; "
                     "leaving its DNS untouched",
@@ -923,21 +778,15 @@ mqvpn_dns_apply(mqvpn_dns_t *dns)
                     svcs[applied].name);
             break;
         }
-        /* `active` transitions to 1 at the FIRST successful set, not at
-         * loop completion: it means "system DNS may be dirtied by our
-         * changes", which becomes true the instant we mutate anything —
-         * not only once every service is done. */
+        /* DNS may carry our changes from the first successful set. */
         dns->active = 1;
         set_count++;
     }
 
     if (applied == n) {
         if (set_count == 0) {
-            /* Every enumerated service was skipped by the GUARD filter:
-             * nothing was dirtied (`active` never set), so nothing needs
-             * rolling back — but reporting success would be a lie, and
-             * the stale backup needs a later restore/startup attempt to
-             * finally clear it. */
+            /* GUARD skipped every service: nothing changed, but this is
+             * not a success; the stale backup is left for a later restore. */
             LOG_WRN("dns: pre-existing backup %s covers none of the %d enumerated "
                     "service(s); DNS left untouched",
                     dns->backup_path, n);
@@ -949,29 +798,12 @@ mqvpn_dns_apply(mqvpn_dns_t *dns)
         return 0;
     }
 
-    /* Step 5: a set failed mid-loop (services [0, applied) were already
-     * changed) — self-rollback using the backup validated/created above.
-     * The rollback SCOPE depends on which step-3 path we took:
-     *
-     *   FRESH path (this apply created the backup): before this call, all
-     *   services matched the backup exactly, so only the [0, applied]
-     *   subset — INCLUDING the service whose set was reported failed (a
-     *   signal-killed networksetup can mutate state and still exit
-     *   nonzero) — can be dirty; a subset-filtered rollback over those
-     *   applied+1 services is complete by construction (applied < n
-     *   always holds here, so applied+1 <= n, and restoring an unmutated
-     *   service to its own fresh snapshot is idempotent).
-     *
-     *   GUARD path (backup pre-existed): the file is the authoritative
-     *   original from an earlier run whose restore may itself have
-     *   partially failed, i.e. services OUTSIDE [0, applied) may already
-     *   be dirty from before this apply ever ran. A subset rollback here
-     *   can "succeed" vacuously (worst case applied == 0, empty filter)
-     *   while the system is still dirty — deleting the backup on that
-     *   basis would permanently destroy the only record of the still-
-     *   dirty services. So on the guard path the rollback must restore
-     *   the FULL backup (filter=NULL), and only a fully successful full
-     *   restore may declare DNS clean. */
+    /* Step 5: a set failed mid-loop; roll back from the backup.
+     *   FRESH path: only services [0, applied] can differ from the snapshot
+     *   (the failed one too: a killed networksetup may still have changed
+     *   it), so restore just those.
+     *   GUARD path: services outside that range may still carry changes
+     *   from the earlier run, so restore the whole backup. */
     LOG_WRN("dns: apply failed after %d/%d service(s); rolling back", applied, n);
     int rolled_back;
     if (preexisting_backup)
@@ -979,24 +811,14 @@ mqvpn_dns_apply(mqvpn_dns_t *dns)
     else
         rolled_back = restore_from_backup_file(dns, svcs, applied + 1);
     if (rolled_back == 0) {
-        /* Rollback success: every service the backup covers is back to
-         * its original setting — DNS is clean again, so the backup is no
-         * longer needed and the lock can be released. */
         dns->active = 0;
         unlink(dns->backup_path);
         release_lock_if_inactive(dns);
         return -1;
     }
 
-    /* Rollback failure: some services are still left with our VPN DNS
-     * settings applied. Keep the backup file, keep `active` = 1, and keep
-     * the lock — per the FAILURE POLICY, only the in-process restore
-     * paths (disconnect cleanup and shutdown, both of which call
-     * mqvpn_dns_restore()) should retry this, gated by `active`; a
-     * follow-up connect attempt's apply() will also see lock_fd >= 0 and
-     * reuse it rather than hang. Startup stale-backup recovery
-     * (mqvpn_dns_restore_stale) is the post-crash last resort, not the
-     * primary path for an in-process failure like this one. */
+    /* Rollback failed: keep backup, active and lock (FAILURE POLICY) so
+     * mqvpn_dns_restore() at disconnect or shutdown can retry. */
     dns->active = 1;
     LOG_ERR("dns: rollback failed; backup and lock retained for retry via restore");
     return -1;
@@ -1015,16 +837,9 @@ mqvpn_dns_restore(mqvpn_dns_t *dns)
         return;
     }
 
-    /* Intentional divergence from Linux dns.c's mqvpn_dns_restore (which
-     * clears `active` unconditionally, even on failure): a single resolv.conf copy
-     * has no notion of partial failure, but a Darwin backup spans N
-     * independent services, so a partial restore failure is a real and
-     * meaningful state — some services now carry our VPN DNS settings
-     * while others were reverted. Clearing `active` here would let a
-     * caller believe DNS is fully clean and let the backup be discarded
-     * or the lock released, permanently losing the only record of the
-     * services that are still dirty. Keep backup + active + lock so a
-     * later mqvpn_dns_restore() call can retry. */
+    /* Unlike linux/dns.c, keep `active`, the backup and the lock on
+     * failure: some services may still carry our DNS, so a later call can
+     * retry. */
     LOG_ERR("dns: restore incomplete; some service(s) could not be reverted — backup "
             "retained at %s for retry",
             dns->backup_path);
@@ -1041,19 +856,12 @@ mqvpn_dns_restore_stale(mqvpn_dns_t *dns)
 {
     if (!mqvpn_dns_has_stale_backup(dns)) return;
 
-    /* This startup path is the ONLY crash-recovery mechanism for Darwin
-     * DNS: networksetup writes changes into each service's persistent
-     * preferences, so they survive a reboot (unlike Linux's
-     * resolv.conf-copy version, which the next boot's own network config
-     * simply overwrites) — dependence on this path recovering correctly
-     * is therefore higher here than on Linux. */
+    /* The only crash recovery: the changes survive a reboot. */
     LOG_WRN("dns: stale backup found at %s (crash or unclean shutdown), restoring at "
             "startup",
             dns->backup_path);
 
-    /* mqvpn_dns_restore()'s `if (!active) return;` guard would make it a
-     * no-op here (active is 0 at startup, before any connect), so drive
-     * the restore machinery directly instead of calling it. */
+    /* active is 0 at startup, so mqvpn_dns_restore() would do nothing. */
     if (acquire_lock(dns) < 0) {
         LOG_ERR("dns: cannot acquire lock for stale-backup restore, leaving backup in "
                 "place for the next attempt");
@@ -1070,13 +878,7 @@ mqvpn_dns_restore_stale(mqvpn_dns_t *dns)
                 dns->backup_path);
     }
 
-    /* `active` stays 0 through this entire function (it was 0 on entry
-     * and this path never sets it): unlike apply()'s FAILURE POLICY,
-     * there is no in-process retry loop to hand off to at startup — the
-     * connection hasn't even been attempted yet. Holding the lock forever
-     * with active==0 would violate the lock's own lifetime contract
-     * ("the interval during which system DNS may be dirtied by our
-     * changes"), which is never true on this path. Release unconditionally,
-     * on both success and partial failure. */
+    /* active stays 0 here, so the lock is released even on failure; the
+     * backup stays for the next startup. */
     release_lock(dns);
 }

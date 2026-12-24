@@ -1,22 +1,43 @@
 #!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 mp0rta and mqvpn contributors
+
 set -e
 
-# Stop the client services while their files are still installed, so that
-# each client restores its routes and DNS. On removal also disable them, so
-# no dangling enablement symlinks are left behind. An upgrade leaves running
-# services alone. The mqvpn-server deb stops the server itself.
-case "$1" in
-    remove|deconfigure)
-        if [ -d /run/systemd/system ] && command -v systemctl > /dev/null 2>&1; then
-            systemctl stop 'mqvpn-client@*.service' || true
-            if [ "$1" = remove ]; then
-                for link in /etc/systemd/system/*.wants/mqvpn-client@?*.service; do
-                    [ -e "$link" ] || [ -L "$link" ] || continue
-                    systemctl disable "$(basename "$link")" > /dev/null 2>&1 || true
-                done
+# Not on upgrade: the clients keep running. Not on deconfigure either: the
+# files stay, and nothing would start the clients again. mqvpn-server's prerm
+# stops the server.
+if [ "$1" = remove ]; then
+    if [ -d /run/systemd/system ]; then
+        running=$(systemctl list-units --plain --no-legend --state=active 'mqvpn-client@*.service' | cut -d ' ' -f 1)
+        # Each client takes its routes down and restores DNS as it stops. One
+        # that cannot exits with an error, which leaves its unit failed: say
+        # so, since its files are about to go.
+        deb-systemd-invoke stop 'mqvpn-client@*.service' >/dev/null || true
+        for unit in $running; do
+            if systemctl --quiet is-failed "$unit"; then
+                echo "mqvpn: $unit failed as it stopped, so its cleanup may be incomplete: see journalctl -u $unit" >&2
             fi
+        done
+    fi
+    # Remove the links that enable instances of the template that this
+    # package removes (systemctl enable, also with --runtime): those in a
+    # .wants directory that resolve to the template, except the link of an
+    # instance still running because policy-rc.d declined the stop. The
+    # links themselves, as deb-systemd-helper handles them, and only those to
+    # this template: systemctl disable leaves the links of a masked instance,
+    # and would also disable a unit file of the admin's own that has an
+    # instance name. A .requires link stays, so that a unit that requires the
+    # VPN keeps failing to start without it. The postrm reloads systemd.
+    for link in /etc/systemd/system/*.wants/mqvpn-client@?*.service \
+        /run/systemd/system/*.wants/mqvpn-client@?*.service; do
+        [ -L "$link" ] || continue
+        [ "$(readlink -f "$link")" = /usr/lib/systemd/system/mqvpn-client@.service ] || continue
+        if [ -d /run/systemd/system ] && systemctl --quiet is-active "${link##*/}"; then
+            continue
         fi
-        ;;
-esac
+        rm -f "$link" || echo "mqvpn: could not remove $link" >&2
+    done
+fi
 
 exit 0

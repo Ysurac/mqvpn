@@ -11,17 +11,11 @@
  *     POSIX transport (mqvpn_bind_posix), one syscall per datagram here
  *   - Signal handling (posix/stop_signals.h)
  *
- * Structurally cloned from platform_linux.c's client run loop. Client mode
- * is fully wired: routing, killswitch, and DNS are ported (routing.c,
- * killswitch.c, dns.c) and main.c dispatches to darwin_platform_run_client
- * on __APPLE__. Server mode and the control socket are intentionally NOT
- * ported here — server mode is not built on macOS in v1.
+ * Modelled on platform_linux.c's client run loop; main.c dispatches here on
+ * __APPLE__. Client only: server mode is not built on macOS.
  *
- * This platform layer compiles in the darwin CI job (macos-14) but has not
- * yet run on real Darwin hardware, so hardware verification (route(8)/
- * networksetup(8)/pfctl(8) output shapes, utun ioctls, PF_ROUTE event
- * decoding) is still pending — see the UNVERIFIED notes in
- * routing.c/dns.c/killswitch.c/route_mon.c.
+ * Partly verified on macOS 26.5; what is not yet verified on hardware is
+ * marked in routing.c, killswitch.c, route_mon.c and tun_utun.c.
  */
 
 #ifdef __APPLE__
@@ -58,11 +52,8 @@ static void status_log_cb(evutil_socket_t fd, short what, void *arg);
  *  Socket pinning to a specific egress interface
  * ================================================================ */
 
-/* Pin an outgoing UDP socket to the given interface via IP_BOUND_IF /
- * IPV6_BOUND_IF. Symmetric to linux_pin_socket_to_iface() in
- * platform_linux.c / win_pin_socket_to_iface() in platform_windows.c.
- * Returns 0 on success, -1 on failure. The caller decides whether
- * failure is fatal. */
+/* Pin a UDP socket to an interface (IP_BOUND_IF / IPV6_BOUND_IF).
+ * Returns -1 on failure; the caller decides whether that is fatal. */
 int
 darwin_pin_socket_to_iface(int fd, const char *ifname, sa_family_t af)
 {
@@ -122,14 +113,8 @@ cb_tunnel_config_ready(const mqvpn_tunnel_info_t *info, void *user_ctx)
         goto fail;
     }
 
-    /* Darwin deviation: utun auto-allocation can hand back a name that
-     * differs from what was requested (tun_name_cfg), discovered only now
-     * by mqvpn_tun_create(). dns.tun_name was seeded from the requested
-     * name at start-up, before the real name was knowable — reseed it here
-     * from the kernel-discovered p->tun.name, before any of the DNS/route/
-     * killswitch setup below runs. (Audited: routing.c/killswitch.c key off
-     * p->tun.name directly at call time, not a pre-snapshot, so they need
-     * no equivalent reseed once ported.) */
+    /* utun may get another name than requested; dns.tun_name was seeded
+     * from the requested one. routing.c and killswitch.c read p->tun.name. */
     snprintf(p->dns.tun_name, sizeof(p->dns.tun_name), "%s", p->tun.name);
 
     /* Set IPv4 address */
@@ -156,19 +141,9 @@ cb_tunnel_config_ready(const mqvpn_tunnel_info_t *info, void *user_ctx)
     LOG_INF("TUN %s configured: %s → %s (mtu=%d)", p->tun.name, local_ip, peer_ip,
             info->mtu);
 
-    /* Set up routes, killswitch, DNS.
-     *
-     * manage_routes=false skips setup_routes() entirely. TUN is still
-     * created + addressed + UP and the kernel auto-adds the connected
-     * route for the tunnel subnet (e.g. 10.0.0.0/24 dev mqvpn0).
-     *
-     * Skipped: server-pin (<server_ip>/32 via orig gateway) + catch-all
-     * redirect (0.0.0.0/1 + 128.0.0.0/1 + IPv6 ::/1 + 8000::/1 into
-     * mqvpn0). Without these, traffic outside the tunnel subnet uses
-     * the existing default route — the integrator must add `ip route`
-     * / `ip rule` externally (router/embedded use case). killswitch
-     * and DNS overrides remain independently controllable.
-     */
+    /* Routes, kill switch, DNS. manage_routes=false skips setup_routes()
+     * (no server pin, no catch-all routes into the tunnel): the integrator
+     * routes traffic itself. Kill switch and DNS are independent of it. */
     if (p->manage_routes) {
         if (setup_routes(p) < 0) {
             LOG_ERR("route setup failed, aborting tunnel");
@@ -209,14 +184,10 @@ cb_tunnel_config_ready(const mqvpn_tunnel_info_t *info, void *user_ctx)
         event_add(p->ev_status, &tv);
     }
 
-    /* Start periodic dropped-path re-add timer. Carrier-up route events
-     * fire only once and `netmon_try_readd_removed_path()` can fail synchronously
-     * (e.g. re-adding is deferred while the interface has no route to the
-     * server yet). Without this timer the slot
-     * would sit in CLOSED_DROPPED indefinitely — no further route event
-     * arrives because IP and link state never change again. The library's
-     * tick_drive_retry_timer only services CREATE_WAIT/DEGRADED, not
-     * CLOSED_DROPPED, so a platform-side timer is needed. */
+    /* Periodic re-add of dropped paths: the carrier-up event fires once and
+     * netmon_try_readd_removed_path() can fail then (no route to the server
+     * yet). The library's tick_drive_retry_timer does not cover
+     * CLOSED_DROPPED. */
     if (!p->ev_recover) p->ev_recover = evtimer_new(p->eb, recover_dropped_paths_cb, p);
     if (p->ev_recover) {
         struct timeval tv = {.tv_sec = RECOVER_INTERVAL_SEC};
@@ -233,13 +204,9 @@ fail:
     if (p->tun.fd >= 0) mqvpn_tun_destroy(&p->tun);
     p->tun.fd = -1;
     p->tun_up = 0;
-    /* Host state, not wire state — the TUN, its addressing, the routes, the
-     * kill switch — so an in-process retry every ReconnectInterval seconds
-     * would fail identically forever and tell nobody; Reconnect covers the
-     * connection dropping, not a host the client cannot configure. Mark fatal
-     * so the event loop exits non-zero once the disconnect below reaches
-     * CLOSED, and leave it to the supervisor. Same as the Windows twin
-     * (platform_windows.c cb_tunnel_config_ready, its rc in win_platform_run_client). */
+    /* A host the client cannot configure is not something Reconnect fixes:
+     * mark fatal so the loop exits non-zero once the disconnect reaches
+     * CLOSED, and leave it to the supervisor (as on Windows). */
     p->fatal_error = PLATFORM_FATAL_TUNNEL_SETUP;
     p->shutting_down = 1;
     /* Record it now: the disconnect reaches CLOSED at once, but tunnel_closed
@@ -284,11 +251,8 @@ cb_state_changed(mqvpn_client_state_t old_state, mqvpn_client_state_t new_state,
      * that stale fd events don't fire ("tun read: Bad file descriptor").
      * The TUN will be recreated in cb_tunnel_config_ready on reconnect. */
     if (new_state == MQVPN_STATE_RECONNECTING || new_state == MQVPN_STATE_CLOSED) {
-        /* PR5: path lifecycle state is owned by libmqvpn — no state mirror
-         * to reset here. Library handles slot recycling across reconnects.
-         * Each slot's recover_failures IS reset — Level-2 reconnect creates
-         * a fresh xquic conn with fresh path_id namespace, so prior failures
-         * shouldn't count against the new connection's retry budget. */
+        /* A reconnect is a new connection with new path IDs: earlier
+         * failures do not count against its retry budget. */
         for (int i = 0; i < p->n_paths; i++)
             p->paths[i].recover_failures = 0;
         if (p->ev_status) event_del(p->ev_status); /* pause — reused on reconnect */
@@ -325,9 +289,7 @@ static void
 cb_path_event(mqvpn_path_handle_t path, mqvpn_path_status_t status, void *user_ctx)
 {
     platform_ctx_t *p = (platform_ctx_t *)user_ctx;
-    /* PR5: path lifecycle state is owned entirely by libmqvpn. Platform
-     * no longer mirrors recoverable / removed state — netmon_try_reactivate_by_ifname
-     * queries lib state directly via mqvpn_client_get_paths(). */
+    /* Path state lives in libmqvpn; the platform keeps no mirror. */
     const char *iface;
     PLATFORM_PATH_IFACE(iface, p, path);
     char line[PLATFORM_PATH_LINE_MAX];
@@ -473,12 +435,8 @@ on_tun_read(evutil_socket_t fd, short what, void *arg)
         }
     }
 
-    /* The sends above updated the engine's requested wake (pacing flush,
-     * PTO) — drive the engine and re-arm the tick from it, exactly as
-     * on_socket_read does. Without this, outbound-only traffic leaves the
-     * old timer armed: if the sent packet is lost, no ACK arrives to
-     * re-arm, and the PTO probe waits on the stale (possibly seconds-out)
-     * timer. */
+    /* The sends moved the engine's next wake (pacing, PTO): re-arm the tick,
+     * or a lost packet's PTO probe waits on the stale timer. */
     mqvpn_client_tick(p->client);
     schedule_next_tick(p);
 }
@@ -487,27 +445,19 @@ void
 on_socket_read(evutil_socket_t fd, short what, void *arg)
 {
     (void)what;
-    /* The event's arg is its slot (platform_path_arm), so no fd -> slot
-     * scan: nothing on the receive path mutates the table — the route
-     * monitor's re-add runs from its own libevent event, never reentrantly
-     * here. */
+    /* The arg is the slot (platform_path_arm). Safe: the route monitor
+     * changes the table only from its own event, never from here. */
     platform_path_t *s = (platform_path_t *)arg;
     platform_ctx_t *p = s->p;
 
     if (!s->bind_ctx) {
-        /* Unreachable by construction: a read event is armed only after
-         * add_path succeeded (startup loop, route-monitor re-add), and
-         * platform_path_close_socket frees it before the transport is
-         * released. Kept anyway: were an invariant ever broken, a
-         * level-triggered event on a socket nobody drains would spin at
-         * 100 % CPU — disarming it turns that into this one WARN. */
+        /* Unreachable (armed only after add_path succeeds). If it happens,
+         * disarm: an undrained level-triggered event would spin the CPU. */
         LOG_WRN("path rx: no transport for fd=%d, disarming its event", (int)fd);
         platform_path_disarm(s);
         return;
     }
-    /* Budget and delivery live in the bind (one datagram per receive off
-     * Linux). A hard error is ignored, as before: the route monitor owns
-     * drop detection. */
+    /* A hard error is ignored: the route monitor detects drops. */
     (void)mqvpn_bind_posix_path_drain(s->bind_ctx, p->client, s->handle, BULK_READ_COUNT);
 
     /* Drive engine after receiving packets */
@@ -533,15 +483,10 @@ on_signal(evutil_socket_t sig, short what, void *arg)
  *  Main entry point: darwin_platform_run_client
  * ================================================================ */
 
-/* Single-instance gate. The per-host state this client owns is all keyed
- * by FIXED names — the pf anchor (MQVPN_PF_ANCHOR), the DNS backup path,
- * the startup stale-recovery flush — so two concurrent instances corrupt
- * each other: most acutely, a second process's unconditional startup
- * anchor flush silently disarms the first instance's live kill switch
- * (the DNS side is flock-protected; the anchor has no equivalent).
- * flock() is released by the kernel the moment the holder dies, so a
- * crash can never wedge future startups. The returned fd is deliberately
- * held open (never closed) for the process lifetime. */
+/* Single-instance gate: the pf anchor and DNS backup have fixed names, and
+ * a second instance's startup flush would disarm the first one's kill
+ * switch. The fd stays open for the process lifetime; flock() dies with
+ * the process, so a crash cannot wedge later starts. */
 static int
 acquire_instance_lock(void)
 {
@@ -577,13 +522,9 @@ client_ctx_reset(platform_ctx_t *ctx)
                       * close stdin */
 }
 
-/* Startup stale recovery (spec carve-out): a previous crash can leave
- * (a) persistent networksetup DNS changes with our backup file on disk,
- * (b) a loaded pf anchor blocking all egress. Recover both before any
- * network activity. The anchor flush is unconditional — setup_killswitch
- * is only reached at tunnel-up, which a stale blocking anchor can itself
- * prevent, and a restart without --kill-switch must still recover. Only
- * safe under the instance lock (see acquire_instance_lock). */
+/* Undo what a crash left: persistent DNS changes (with our backup) and a
+ * pf anchor blocking all egress (see kill_switch_flush_stale_anchor).
+ * Only safe under the instance lock. */
 static void
 restore_stale_host_state(void)
 {
@@ -635,11 +576,8 @@ client_session_start(platform_ctx_t *ctx, const mqvpn_client_cfg_t *cfg)
     }
     mqvpn_sa_set_port(&ctx->server_addr, (uint16_t)cfg->server_port);
 
-    /* Fill server_ip_str here, not only in setup_routes(): killswitch.c
-     * interpolates it into the pf server pass rule, and setup_routes() is
-     * skipped entirely with --no-manage-routes — an empty host in
-     * "pass out ... to <host> port = N" is valid pf syntax matching ANY
-     * destination, i.e. a silent kill-switch bypass. */
+    /* Here, not only in setup_routes() (skipped with --no-manage-routes):
+     * the kill switch's server pass rule needs it. */
     mqvpn_sa_ntop(&ctx->server_addr, ctx->server_ip_str, sizeof(ctx->server_ip_str));
 
     /* Create libmqvpn config */
@@ -707,10 +645,9 @@ client_session_start(platform_ctx_t *ctx, const mqvpn_client_cfg_t *cfg)
             }
         }
 
-        /* The transport ctx borrows the fd (closed at teardown, after the
-         * library is gone) and applies the 7 MiB buffers the library used to
-         * set. udp_gso / udp_gro are Linux-only and ignored here; left 0 so
-         * the route monitor's re-add builds an identical ctx. */
+        /* The transport borrows the fd (closed at teardown, after the
+         * library). socket_buf_bytes 0 = the 7 MiB default; the route
+         * monitor's re-add builds the same opts. */
         mqvpn_bind_posix_opts_t bopts = {0};
         bopts.struct_size = sizeof(bopts);
         bopts.socket_buf_bytes = 0;
@@ -785,19 +722,11 @@ session_cleanup_failed(const platform_ctx_t *ctx)
 static int
 client_session_stop(platform_ctx_t *ctx)
 {
-    /* Library teardown FIRST, while every callback-owned platform object is
-     * still alive: the destroy-time deferred flush drives the engine, which
-     * can fire the same callbacks as normal operation — cb_state_changed
-     * pauses/frees events and tears down the TUN, NULLing ctx fields as it
-     * goes, exactly as it does for an in-loop close. Freeing those objects
-     * before the destroy (the old order) handed the callbacks freed events
-     * and a dead TUN. After destroy returns no callback can fire, and the
-     * NULL guards below skip whatever the callbacks already released. Path
-     * fds must also outlive the destroy (the flush sends on them), so
-     * platform_paths_close_all stays below as well. destroy also finalises every
-     * still-attached transport ctx — never call on_platform_path_released
-     * after it. Darwin prints no udp-rx line, so its RX counters are not
-     * harvested first. */
+    /* Destroy the library first: its final flush can fire callbacks
+     * (cb_state_changed frees events and the TUN), so everything they touch
+     * must still exist; the NULL guards below skip what they released. Path
+     * fds must outlive it too (the flush sends on them). destroy finalises
+     * every transport ctx: never call on_platform_path_released after it. */
     mqvpn_client_destroy(ctx->client);
     ctx->client = NULL;
     for (int i = 0; i < ctx->n_paths; i++)
@@ -835,10 +764,7 @@ client_session_stop(platform_ctx_t *ctx)
         event_free(ctx->ev_recover);
     }
 
-    /* Path fds (and their read events) close only here, after the library
-     * is gone (see the destroy comment above): the
-     * destroy-time flush sends on them, and the library never closes them
-     * itself. */
+    /* Path fds close last (see the destroy comment above). */
     platform_paths_close_all(ctx);
 
     if (session_cleanup_failed(ctx)) return -1;
@@ -884,19 +810,10 @@ int
 darwin_platform_run_client(const mqvpn_client_cfg_t *cfg,
                            const mqvpn_client_cfg_source_t *src)
 {
-    /* stdout/stderr may be a pipe (`mqvpn ... | tee log`). Ctrl-C delivers
-     * SIGINT to the whole foreground process group, so the pipe reader can
-     * die before our graceful shutdown finishes logging — and with SIGPIPE
-     * at its default disposition, the FIRST log write after that kills the
-     * process before any cleanup runs, leaving the kill-switch anchor and
-     * DNS overrides applied (hardware-reproduced on macOS 26.5: Ctrl-C
-     * under tee left pf blocking all egress). Ignore process-wide: log
-     * writes fail with EPIPE instead and cleanup completes. Fork children
-     * (route(8)/networksetup(8)/pfctl(8)) inherit the SIG_IGN across exec
-     * DELIBERATELY — they write diagnostics to the same dead pipe, and a
-     * default disposition killed cleanup's `pfctl -F all` on its ALTQ
-     * banner before the flush ran (hardware-reproduced), leaving the kill
-     * switch loaded after exit. */
+    /* Under `| tee`, Ctrl-C can kill the reader first; the next log write
+     * would then kill us by SIGPIPE before cleanup, leaving the kill switch
+     * and DNS applied. The route/networksetup/pfctl children inherit the
+     * SIG_IGN on purpose for the same reason. */
     mqvpn_ignore_sigpipe();
 
     int rc = 1;
@@ -907,10 +824,7 @@ darwin_platform_run_client(const mqvpn_client_cfg_t *cfg,
     platform_ctx_t ctx = {0};
     client_ctx_reset(&ctx);
 
-    /* Single-instance gate — MUST precede every restore_stale_host_state():
-     * its unconditional anchor flush is only safe when no other instance is
-     * running. The fd stays open until process exit
-     * (kernel releases the flock on death, including crashes). */
+    /* Before any restore_stale_host_state(): see acquire_instance_lock. */
     if (acquire_instance_lock() < 0) return 1;
 
     ctx.eb = event_base_new();

@@ -18,10 +18,9 @@
  * is never larger than the connection's datagram MSS, which the outer
  * packet size bounds (MQVPN_XQC_MAX_PKT_OUT_SIZE at most, whatever the
  * PathMTU), and xquic decrypts packets into a 1500-byte buffer. A larger
- * packet takes a heap buffer instead, so it is handled exactly as before.
- * Keep these buffers small: with -fstack-clash-protection (Ubuntu's gcc
- * default), a function with a 64 KiB stack array writes to each of its 16
- * pages on every call, which costs more than the copy itself.
+ * packet takes a heap buffer instead. Keep these buffers small: with
+ * -fstack-clash-protection (Ubuntu's gcc default), a function with a 64 KiB stack array
+ * writes to each of its 16 pages on every call, which costs more than the copy itself.
  */
 
 #include <stddef.h>

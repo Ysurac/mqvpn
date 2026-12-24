@@ -4,18 +4,10 @@
 #
 # bench_router_window.sh — lwIP receive-window sweep on the ROUTER topology.
 #
-# WHY THIS EXISTS (do not fold it into sweep_single_path.sh):
-# docs/hybrid_h2_memory_budget.md §5a retired the "shrinking TCP_WND costs
-# goodput" caveat, but explicitly scoped the retirement to a topology where the
-# inner TCP connection terminates ON THE SAME DEVICE that runs lwIP — an iOS app
-# talking to its own Network Extension, µs-scale, no real BDP to fill. Every
-# existing sweep inherits that shape: bench_env_setup.sh runs iperf3 inside
-# NS_CLIENT, i.e. the same netns as the lwIP terminator, reaching it over the
-# TUN. The WAN legs were the swept variable; the inner hop never was.
-#
-# On a router (the OpenMPTCProuter integration) that assumption does not hold:
-# the inner TCP peer is a DIFFERENT MACHINE on the LAN, so the lwIP window has
-# to cover a real LAN bandwidth-delay product. This script builds that shape —
+# Kept separate from sweep_single_path.sh: the other sweeps run iperf3 in the
+# same netns as lwIP (the on-device case of docs/hybrid_h2_memory_budget.md
+# §5a, no inner BDP to fill). On a router (OpenMPTCProuter) the inner TCP peer
+# is another LAN machine, so the lwIP window must cover a real LAN BDP:
 #
 #   [bench-lan]  iperf3 client, 192.168.50.2
 #        | veth-lan0/1  (+ netem: the LAN hop under test)
@@ -24,8 +16,7 @@
 #        | veth-a0/b0 (+ netem: the two WAN legs)
 #   [bench-server]  mqvpn server + iperf3 target 10.222.0.1 (OUT of tunnel)
 #
-# — and sweeps MQVPN_LWIP_RCV_SCALE so the window can be sized from measurement
-# instead of from the iOS result.
+# It sweeps MQVPN_LWIP_RCV_SCALE over that topology.
 #
 # Usage:
 #   sudo -E benchmarks/bench_router_window.sh
@@ -39,14 +30,10 @@
 #   BUILD_DIR  where per-scale builds are staged (default build-winsweep)
 #   XQUIC_BUILD_DIR  prebuilt xquic (default third_party/xquic/build)
 #
-# TWO TRAPS INHERITED FROM bench_hybrid_scheduler.sh — both silently produce a
-# "hybrid on" number that actually measured RAW:
-#   1. The iperf3 target MUST be out-of-tunnel (10.222.0.1, a /32 on the server's
-#      lo, reached via [Hybrid] EgressAllow). A tunnel-subnet target is forced to
-#      RAW by the classifier.
-#   2. Lane engagement is proven by the SERVER control API's get_stats
-#      tcp_flows_total, NOT by the client's [STATUS] log line — that ticks every
-#      30 s, so a short run emits none and a grep reads a false 0.
+# Two traps that silently measure RAW (see bench_hybrid_scheduler.sh):
+#   1. The target must be out of the tunnel subnet (10.222.0.1 + EgressAllow).
+#   2. Lane use is read from get_stats tcp_flows_total, not the client's
+#      [STATUS] line (every 30 s, so a short run has none).
 set -uo pipefail
 
 BENCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -79,15 +66,11 @@ echo "scale,lan_profile,P,rep,bw_mbps,tcp_flows_total,status" >"$CSV"
 echo "output: $OUT"
 
 # ── build one mqvpn per scale ───────────────────────────────────────────────
-# Separate build dirs, not a rebuild in place: a stale object from the previous
-# scale would silently mix two window sizes into one binary.
+# One build dir per scale: rebuilding in place could mix two window sizes.
 for s in $SCALES; do
     bdir="$BUILD_DIR/s$s"
-    # ALWAYS reconfigure and rebuild — never trust an existing binary. cmake is
-    # incremental so an unchanged tree costs seconds, whereas a cached
-    # build-winsweep/sN/mqvpn from an older source tree would be measured under
-    # the current commit's label and silently report OK for code that was never
-    # compiled.
+    # Always rebuild (incremental, cheap): a cached binary from an older tree
+    # would be measured under this commit's label.
     echo "=== building scale $s -> $bdir ==="
     cmake -S "$ROOT" -B "$bdir" -DCMAKE_BUILD_TYPE=Release \
         -DMQVPN_ENABLE_HYBRID_TCP_LANE=ON \
@@ -95,8 +78,7 @@ for s in $SCALES; do
         -DCMAKE_C_FLAGS="-DMQVPN_LWIP_RCV_SCALE=$s" >"$OUT/build-s$s.log" 2>&1 \
       && cmake --build "$bdir" -j"$(nproc)" >>"$OUT/build-s$s.log" 2>&1 \
       || { echo "BUILD FAILED for scale $s — see $OUT/build-s$s.log"; exit 1; }
-    # Prove the binary really carries this scale rather than the default: the
-    # whole sweep is meaningless if the -D silently failed to reach lwipopts.h.
+    # Check the -D actually reached lwipopts.h.
     got=$(cc -E -dM -DMQVPN_LWIP_RCV_SCALE=$s -I"$ROOT/src" -I"$ROOT/src/hybrid" \
               -I"$ROOT/src/hybrid/lwip_port" -I"$ROOT/third_party/lwip/src/include" \
               -include "$ROOT/src/hybrid/lwip_port/lwipopts.h" -x c /dev/null \
@@ -121,9 +103,8 @@ lan_teardown() {
 }
 trap 'lan_teardown; bench_cleanup; rm -rf "$WORK"' EXIT
 
-# ── LAN leg: the whole point of this script ─────────────────────────────────
-# Must run AFTER the tunnel is up: the MASQUERADE rule and the forward route
-# both reference the TUN device mqvpn creates at connect time.
+# ── LAN leg ─────────────────────────────────────────────────────────────────
+# Run after the tunnel is up: the MASQUERADE rule and route use the TUN device.
 lan_setup() {
     local netem="$1" tun
     lan_teardown
@@ -138,8 +119,7 @@ lan_setup() {
     ip netns exec "$NS_CLIENT" ip addr add "$LAN_IP_ROUTER/24" dev "$LAN_VETH_R"
     ip netns exec "$NS_CLIENT" ip link set "$LAN_VETH_R" up
 
-    # netem on the ROUTER side of the LAN pair shapes router->LAN (the
-    # download direction the iperf3 receiver measures).
+    # netem on the router side shapes router->LAN, the measured direction.
     # shellcheck disable=SC2086
     ip netns exec "$NS_CLIENT" tc qdisc add dev "$LAN_VETH_R" root netem $netem
     # shellcheck disable=SC2086
@@ -149,27 +129,22 @@ lan_setup() {
     tun="$(ip netns exec "$NS_CLIENT" ip -o link show \
            | awk -F': ' '/mqvpn|tun/{print $2; exit}')"
     [ -n "$tun" ] || { echo "  ERROR: no TUN in $NS_CLIENT"; return 1; }
-    # MASQUERADE rather than a return route on the server: it is what a real
-    # router does, and it keeps the server side identical to every other bench
-    # (packets enter the tunnel with the client's assigned tunnel IP, so the
-    # classifier sees exactly the source it sees without a LAN leg).
+    # MASQUERADE, as a real router does: packets enter the tunnel with the
+    # client's tunnel IP, so the server side matches every other bench.
     ip netns exec "$NS_CLIENT" iptables -t nat -A POSTROUTING -o "$tun" \
         -s "192.168.50.0/24" -j MASQUERADE || return 1
     echo "  LAN leg up via $tun (netem: $netem)"
 }
 
 # run_iperf_lan <P> [duration] — receiver Mbps measured FROM THE LAN NETNS
-# ("0.0" on error). Duration is an explicit arg, not an inherited global: the
-# pre-flight needs a short probe and `DURATION=2 run_iperf_lan` would rely on
-# assignment-prefix scoping rules that differ between shells.
+# ("0.0" on error). Duration is an argument so the pre-flight can pass a short one.
 run_iperf_lan() {
     local P="$1" dur="${2:-$DURATION}" json ipid
     json="$(mktemp)"
     ip netns exec "$NS_SERVER" iperf3 -s -B "$TARGET" -1 &>/dev/null &
     ipid=$!
     sleep 1
-    # -O 3 drops the CC ramp; the arms ramp differently per window size and the
-    # transient would otherwise leak straight into the comparison.
+    # -O 3: skip the CC ramp, which differs per window size.
     ip netns exec "$NS_LAN" timeout $((dur + 20)) \
         iperf3 -c "$TARGET" -t "$dur" -O 3 -P "$P" --json >"$json" 2>/dev/null || true
     kill "$ipid" 2>/dev/null || true; wait "$ipid" 2>/dev/null || true
@@ -196,17 +171,15 @@ for netem in "${LAN_PROFILES[@]}"; do
     lan_idx=$((lan_idx + 1))
     for s in $SCALES; do
         echo "=== scale $s | LAN '$netem' ($(date '+%H:%M:%S')) ==="
-        # Consumed by the sourced harness (bench_start_vpn_{server,client} read
-        # $MQVPN at call time), which is why shellcheck cannot see the use.
+        # Read by bench_start_vpn_{server,client}.
         # shellcheck disable=SC2034
         MQVPN="$BUILD_DIR/s$s/mqvpn"
         bench_cleanup >/dev/null 2>&1 || true
         bench_setup_netns >/dev/null || { echo "  netns setup failed"; continue; }
         bench_apply_netem >/dev/null 2>&1 || true
         bench_add_server_host_routes 2 >/dev/null 2>&1 || true
-        # The out-of-tunnel egress target. Without it the server's connect-tcp
-        # fails ENETUNREACH, which still ADMITS the flow (tcp_flows_total ticks)
-        # — so the lane gate reads healthy while every cell measures 0 Mbps.
+        # The egress target. Without it connect-tcp fails ENETUNREACH but
+        # tcp_flows_total still ticks, so the lane check passes at 0 Mbps.
         ip netns exec "$NS_SERVER" ip addr add "${TARGET}/32" dev lo 2>/dev/null || true
         bench_start_vpn_server "--control-port $CTRL_PORT --config $INI" \
             "$OUT/server-s$s-l$lan_idx.log" >/dev/null || { echo "  server failed"; continue; }
@@ -215,11 +188,8 @@ for netem in "${LAN_PROFILES[@]}"; do
         bench_wait_tunnel 20 >/dev/null || { echo "  tunnel not up"; continue; }
         lan_setup "$netem" || { echo "  LAN setup failed"; continue; }
 
-        # Pre-flight, once per cell: a 3 s probe over the exact path the sweep
-        # measures. Infra faults here (missing egress alias, NAT/forwarding
-        # gap, dead tunnel) otherwise surface only as a wall of plausible
-        # 0.0 Mbps rows — the gate catches them, but not before burning the
-        # whole matrix. Abort loudly instead of grinding on.
+        # Pre-flight, once per cell: a 3 s probe on the measured path, so a
+        # setup fault aborts now instead of filling the matrix with 0.0 rows.
         probe=$(run_iperf_lan 1 3)
         if [ "$probe" = "0.0" ]; then
             echo "  PRE-FLIGHT FAILED (0 Mbps over the LAN path)."
@@ -236,8 +206,7 @@ for netem in "${LAN_PROFILES[@]}"; do
                 after=$(server_flows)
                 delta=$((after - before))
                 status=OK
-                # Trap 2: a nonzero bw with delta==0 means the traffic went RAW,
-                # not through the lane — that row must NOT be averaged in.
+                # Trap 2: bw > 0 with delta == 0 went RAW; do not average it.
                 [ "$delta" -gt 0 ] || status=NO_LANE
                 [ "$bw" = "0.0" ] && status=ZERO_BW
                 echo "$s,$lan_idx,$P,$rep,$bw,$delta,$status" >>"$CSV"

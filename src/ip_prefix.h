@@ -30,25 +30,17 @@ mqvpn_ip_prefix_wellformed(uint8_t ip_ver, const uint8_t *addr, uint8_t prefix)
     return 1;
 }
 
-/* One parsed CIDR range (v4 or v6), network-byte-order, net pre-masked
- * (bits beyond prefix_len are zeroed) so a match test is a fixed bit-prefix
- * compare against the SAME byte layout the flow key uses (mqvpn_flow_key_t's
- * src_ip/dst_ip in reorder.h: v4 in [0..3], rest zero) — no host-order
- * conversion needed at the classifier gate. family 0 is the "unset"
- * sentinel (replaces the old mask==0 dual-use: a real 0.0.0.0/0 or ::/0 ACL
- * row now has its own family+prefix_len==0 shape, distinct from "never
- * learned"). */
+/* One parsed CIDR range in the byte layout of mqvpn_flow_key_t's addresses
+ * (network order, v4 in [0..3]), so matching needs no conversion. family 0
+ * means unset; 0.0.0.0/0 is family 4 with prefix_len 0. */
 typedef struct {
     uint8_t family;     /* 4 or 6; 0 = unset sentinel */
     uint8_t prefix_len; /* 0..32 (v4) or 0..128 (v6) */
     uint8_t net[16];    /* network-order, pre-masked; v4 in [0..3], rest zero */
 } mqvpn_cidr_entry_t;
 
-/* Zero any net[] bits beyond prefix_len (route-table convention: a
- * caller-supplied host part, e.g. "10.1.2.3/8", is silently normalized the
- * way route tables normally are). Shared by mqvpn_parse_cidr and
- * mqvpn_tunnel_subnet_learn{,_v6} so the masking logic can't drift between
- * them. prefix_len must already be validated into [0,128] by the caller. */
+/* Zero the net[] bits beyond prefix_len, so "10.1.2.3/8" becomes 10.0.0.0/8
+ * as in a route table. prefix_len must be in [0,128]. */
 static inline void
 mqvpn_cidr_premask(uint8_t net[16], int prefix_len)
 {
@@ -63,20 +55,10 @@ mqvpn_cidr_premask(uint8_t net[16], int prefix_len)
         net[i] = 0;
 }
 
-/* Single-site CIDR membership test, shared by the classifier's tunnel-
- * subnet gate and the server egress ACL's tunnel/allow/deny walks
- * (svr_tcp_egress_acl_decide). addr is network byte order, 16 bytes, v4 in
- * [0..3] — same layout as mqvpn_flow_key_t's src_ip/dst_ip, so callers never
- * need a host-order round trip. A family mismatch (including the e->family
- * == 0 unset sentinel) always misses; a real "match everything" row is
- * family + prefix_len == 0 (e.g. a parsed "0.0.0.0/0"), NOT the unset
- * sentinel — the two are no longer the same bit pattern, so no caller-side
- * gate is needed on top of this function anymore. Precondition (same as
- * mqvpn_cidr_premask): prefix_len is in [0,128]; every producer here
- * (mqvpn_parse_cidr, mqvpn_tunnel_subnet_learn{,_v6}, svr_get_egress_policy)
- * enforces it, but a prefix_len > 128 would drive full > 16 and over-read
- * addr[]/net[], so a careless future caller is fenced off with an explicit
- * guard rather than left to corrupt memory. */
+/* 1 when addr (layout of mqvpn_cidr_entry_t.net) is inside e. An unset
+ * entry (family 0) or another family never matches; prefix_len 0 matches
+ * every address of its family. An entry with prefix_len > 128 never
+ * matches, rather than reading past net[]. */
 static inline int
 mqvpn_cidr_match(const mqvpn_cidr_entry_t *e, uint8_t family, const uint8_t addr[16])
 {
@@ -97,18 +79,10 @@ mqvpn_cidr_match(const mqvpn_cidr_entry_t *e, uint8_t family, const uint8_t addr
 }
 
 /* Parse "a.b.c.d/n" (n = 0..32) or "x:x::.../n" (n = 0..128) into *out,
- * network-byte-order, net pre-masked so a caller-supplied host part (e.g.
- * "10.1.2.3/8") is quietly normalized the way route tables normally are.
- * Family is auto-detected by the presence of ':' in the address part
- * (bare-address/implicit-prefix forms are not accepted for either family,
- * and neither is surrounding whitespace). Returns 0 on success, -1 on
- * malformed input — this header has no logging dependency on purpose
- * (config.h pulls it in), so callers decide how/whether to log a failure.
- * static inline for the same reason mqvpn_hybrid_config_default is: src/
- * config.c, src/mqvpn_config.c, and test binaries that skip mqvpn_lib all
- * need this, and an out-of-line definition would need a .c home in every
- * one of those link sets. buf is sized for the longest valid full-form v6
- * literal ("xxxx:" x8 = 39 chars) plus the "/128" suffix and slack. */
+ * pre-masked by mqvpn_cidr_premask. A ':' selects IPv6. The "/n" is
+ * required and whitespace is rejected. Returns 0, or -1 on malformed input;
+ * the caller logs. static inline because config.c, mqvpn_config.c and tests
+ * that do not link mqvpn_lib all use it. */
 static inline int
 mqvpn_parse_cidr(const char *s, mqvpn_cidr_entry_t *out)
 {

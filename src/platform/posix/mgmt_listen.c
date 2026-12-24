@@ -86,8 +86,6 @@ path_is_ours(const char *path, unsigned long long dev, unsigned long long ino)
            (unsigned long long)st.st_dev == dev && (unsigned long long)st.st_ino == ino;
 }
 
-/* Is someone accepting on path? Only "connection refused" proves nobody is;
- * every other outcome counts as in use. */
 /* After bind() the socket is reached by name (chmod, chown, unlink), so the
  * directory must not let anyone else swap that name in the meantime. */
 static int
@@ -116,6 +114,8 @@ parent_dir_private(const char *path, char *errbuf, size_t errlen)
     return 1;
 }
 
+/* Is someone accepting on path? Only "connection refused" proves nobody is;
+ * every other outcome counts as in use. */
 static int
 path_has_listener(const char *path)
 {

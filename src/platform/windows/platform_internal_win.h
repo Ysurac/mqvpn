@@ -4,8 +4,7 @@
 /*
  * platform_internal_win.h — Shared types for Windows platform layer
  *
- * Internal header used by platform_windows.c, routing.c, firewall.c, dns.c.
- * NOT part of the public API.
+ * Internal to the Windows platform layer; not part of the public API.
  */
 
 #ifndef MQVPN_PLATFORM_INTERNAL_WIN_H
@@ -35,11 +34,10 @@ typedef struct platform_win_ctx platform_win_ctx_t;
 struct mgmt_provider;
 struct session_ctl; /* session_ctl.h */
 
-/* One platform path slot — the Windows sibling of the POSIX platform_path_t
- * (src/platform/posix/platform_internal.h): the socket this platform owns
- * for a configured adapter, the library incarnation registered on it, and
- * the per-path recovery state. Kept in platform_win_ctx_t for the whole
- * event loop; never moves, so a slot pointer is a stable event arg.
+/* One platform path slot (Windows counterpart of the POSIX platform_path_t):
+ * the socket for a configured adapter, the library incarnation on it, and
+ * its recovery state. Slots never move, so a slot pointer is a stable event
+ * arg.
  *
  * Ownership (mechanics in platform_windows.c):
  *   sock      — only platform_path_close_socket() closes a socket once it is
@@ -62,10 +60,8 @@ typedef struct platform_path {
     mqvpn_path_handle_t handle; /* last successfully registered incarnation */
     void *bind_ctx;             /* current transport ctx; NULL once finalised */
     int recover_failures;       /* failed re-adds in a row; reset on success/reconnect */
-    /* Route-gate log throttle. Intentionally NOT reset on reconnect — it
-     * self-resets in the reconciler when a route reappears (POSIX canon:
-     * netmon_common.c recover_dropped_paths_cb); a stale value only delays
-     * one throttled log line and self-heals within a few polls. */
+    /* Route-gate log throttle; reset when a route reappears, not on
+     * reconnect (a stale value only delays one log line). */
     int route_gate_blocked;
 } platform_path_t;
 
@@ -205,8 +201,8 @@ void on_socket_read(evutil_socket_t fd, short what, void *arg);
  * and check no library status; those stay with their callers. */
 
 /* Append a slot for iface (NULL or "" = any): INVALID_SOCKET, handle -1.
- * NULL when the table is full — which the CLI cannot reach (the input caps
- * are pinned to MQVPN_MAX_PATHS by _Static_assert). */
+ * NULL when the table is full (the CLI cannot get there: its input caps are
+ * _Static_assert-ed to MQVPN_MAX_PATHS). */
 platform_path_t *platform_path_append(platform_win_ctx_t *p, const char *iface);
 
 /* A slot's index in p->paths, for log lines that name path[N]. */

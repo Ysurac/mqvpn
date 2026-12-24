@@ -1,19 +1,12 @@
 name: Android reproducible-build gate
 
-# Builds the Android APK twice from clean trees and fails if the outputs are
-# not byte-identical. Guards the reproducibility contract required by the
-# F-Droid listing (which rebuilds our releases and byte-compares them against
-# the signed APK we publish). The usual way this breaks is an AGP/Gradle/NDK
-# bump reintroducing path- or time-dependent output — catch it here, not
-# after a tag.
+# Builds the Android APK twice from clean trees and fails unless the outputs
+# are byte-identical: F-Droid rebuilds our releases and byte-compares them
+# with the APK we sign. An AGP/Gradle/NDK bump is the usual breakage.
 #
-# The two builds differ in build path, file timestamps, directory-entry
-# order, Gradle home, and — because the second runs in a Debian container
-# with Debian's OpenJDK — in distribution, JDK build, cmake version and uid.
-# That matters: F-Droid rebuilds on their own Debian buildserver, so a check
-# that only varies paths within one runner image would prove much less than
-# it appears. What it still cannot model is different hardware and a fresh
-# checkout, so F-Droid's rebuild remains the authoritative check.
+# The builds differ in path, timestamps, directory order and Gradle home; the
+# second runs in Debian with Debian's OpenJDK, as F-Droid does. Hardware and
+# a fresh checkout are not varied, so F-Droid's rebuild stays authoritative.
 
 on:
   pull_request:
@@ -54,10 +47,8 @@ jobs:
           submodules: recursive
 
       - name: Check toolchain pins are in sync
-        # The gate is only meaningful if it builds with the same toolchain as
-        # the release. These values are declared per workflow (reusable
-        # workflows do not inherit the caller's env), so assert equality
-        # instead of relying on "keep in sync" comments.
+        # Reusable workflows do not inherit the caller's env, so assert that
+        # the toolchain pins match the release's.
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
@@ -87,13 +78,11 @@ jobs:
           java-version: '21'
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
         with:
-          # Used for wrapper validation only. Caching is disabled because each
-          # build below runs against its own GRADLE_USER_HOME — a shared one
-          # would let the second build reuse the first's artifact-transform
-          # outputs (dependency dexing lands in the APK), hiding exactly the
-          # nondeterminism this gate exists to catch.
+          # Wrapper validation only. No cache: a shared Gradle home would let
+          # the second build reuse the first's transform outputs and hide the
+          # nondeterminism this gate looks for.
           cache-disabled: true
 
       - name: Install the NDK and CMake
@@ -106,13 +95,10 @@ jobs:
           scripts/ci_install_android_sdk.sh "ndk;${NDK_VERSION}" "cmake;${CMAKE_PIN}"
 
       - name: Build tree A on the runner
-        # tar -m (not cp -a): extraction-time mtimes, so the trees also differ
-        # in file timestamps. --sort differs per tree so directory entries are
-        # created in a different order too. --exclude=.git keeps repo metadata
-        # out of the build trees. Distinct Gradle homes give full cache
-        # isolation and expose a Gradle-home path leaking into outputs. Both
-        # builds fetch Maven Central's files from a mirror of it (see the init
-        # script for why).
+        # tar -m gives fresh mtimes and --sort differs per tree, so timestamps
+        # and directory order differ. Separate Gradle homes expose a home path
+        # leaking into outputs. Maven Central comes from a mirror (see the
+        # init script).
         run: |
           set -euo pipefail
           d="$RUNNER_TEMP/repro-a"
@@ -128,10 +114,8 @@ jobs:
             -Pandroid.builder.sdkDownload=false :app:assembleRelease
 
       - name: Build tree B in a Debian container
-        # Debian with Debian's OpenJDK, mirroring where F-Droid rebuilds us.
-        # The SDK is mounted read-only on purpose: if the container's AGP
-        # wanted a build-tools version the runner does not have, we want a
-        # loud failure rather than a silent second toolchain.
+        # Debian with Debian's OpenJDK, as F-Droid. The SDK is read-only so a
+        # missing build-tools version fails instead of installing a second one.
         run: |
           set -euo pipefail
           d="$RUNNER_TEMP/repro-b"
@@ -167,9 +151,7 @@ jobs:
           echo "Byte-identical APKs — reproducibility gate PASS"
 
       - name: Upload rebuilt APK
-        # release.yml compares this independently rebuilt APK against the one
-        # it is about to publish, so the gate covers the shipped artifact and
-        # not just two builds on this runner.
+        # release.yml compares this rebuild with the APK it publishes.
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: repro-android

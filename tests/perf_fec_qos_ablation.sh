@@ -62,8 +62,7 @@ run_one_cell() {
     local server_log="${LOG_DIR}/${qos}_${profile}_server.log"
     local client_log="${LOG_DIR}/${qos}_${profile}_client.log"
 
-    # Generate PSK and TLS cert for this cell (matches bench_start_vpn_server
-    # flow which always regenerates into a fresh _BENCH_WORK_DIR).
+    # Fresh PSK and TLS cert per cell, as bench_start_vpn_server does.
     _BENCH_WORK_DIR="$(mktemp -d)"
     ALL_WORK_DIRS+=("$_BENCH_WORK_DIR")
     _BENCH_PSK=$("$MQVPN" --genkey 2>/dev/null)
@@ -71,8 +70,7 @@ run_one_cell() {
         -keyout "${_BENCH_WORK_DIR}/server.key" -out "${_BENCH_WORK_DIR}/server.crt" \
         -days 365 -nodes -subj "/CN=mqvpn-bench" 2>/dev/null
 
-    # Start server inside the server netns.
-    # Flags deliberately mirror bench_start_vpn_server (bench_env_setup.sh).
+    # Flags mirror bench_start_vpn_server (bench_env_setup.sh).
     ip netns exec "$NS_SERVER" "$MQVPN" \
         --mode server \
         --listen "0.0.0.0:${VPN_LISTEN_PORT}" \
@@ -152,9 +150,7 @@ mkdir -p "$(dirname "$RESULTS")"
     echo ""
     echo "| QoS | netem | UDP loss % | TCP Mbps | fec_send | fec_recover | CPU u/s |"
     echo "|---|---|---|---|---|---|---|"
-    # Filter out helper-stdout noise that the outer `tee` captured alongside
-    # the per-cell echo lines. Only rows whose qos column matches the matrix
-    # values and that have all 8 fields are real data.
+    # Keep only real rows (8 fields, known qos value); `tee` also captured helper output.
     awk -F, 'NF==8 && $1 ~ /^(high|normal)$/ { printf "| %s | %s | %s | %s | %s | %s | %s/%s |\n", $1,$2,$3,$4,$5,$6,$7,$8 }' \
         "${LOG_DIR}/results.csv"
     echo ""

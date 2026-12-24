@@ -4,21 +4,14 @@
 # run_carrier_flap_test.sh — E2E test for carrier-flap recovery (ip link
 # set down/up without ip addr del/add).
 #
-# Distinct from run_dellink_test.sh: that exercises RTM_DELLINK (interface
-# fully destroyed and recreated, RTM_NEWADDR follows). This exercises
-# carrier-only flaps that emit RTM_NEWLINK with IFF_UP / IFF_RUNNING
-# toggling but DO NOT emit RTM_NEWADDR — the failure mode protected by
-# the 3s recover_dropped_paths_cb timer (platform_linux.c).
+# Unlike run_dellink_test.sh (interface destroyed and recreated, followed by
+# RTM_NEWADDR), a carrier flap emits only RTM_NEWLINK. If the one
+# netmon_try_readd_removed_path() it triggers fails, no further event
+# arrives, and only the 3s recover_dropped_paths_cb timer (netmon_common.c)
+# keeps the slot recoverable.
 #
-# Why this needs its own test: if the one-shot netmon_try_readd_removed_path()
-# driven by the single RTM_NEWLINK fails (e.g. xqc_conn_create_path
-# transient error during the carrier transient), there is no further
-# netlink event to retry on — only the 3s timer keeps the slot
-# recoverable.
-#
-# Testing principle: idle recovery. No iperf/ping runs during Test 2's
-# recovery-measurement window (re-add -> activation) below; see the
-# header of run_admin_down_test.sh for the full rationale.
+# Idle recovery: no iperf/ping during Test 2's recovery window; see
+# run_admin_down_test.sh.
 #
 # Topology (dual-path multipath):
 #   vpn-client                   vpn-server
@@ -205,24 +198,17 @@ echo "OK: dual-path active"
 #  Test 1: peer-side link down → carrier lost, surviving path continues
 # =================================================================
 #
-# Take the SERVER-side end of the veth pair down — this causes the
-# client-side veth to lose carrier (operstate IF_OPER_LOWERLAYERDOWN)
-# while admin IFF_UP stays 1. That's what `is_carrier_loss()` in
-# platform_linux.c gates on (it ignores admin-down events to avoid
-# treating intentional `ip link set down` as a transient flap).
-#
-# Doing `ip link set <local> down` would clear IFF_UP and be filtered
-# out by the carrier-loss gate — that's by design, so test the
-# real-world case.
+# Down the server end of the veth: the client end loses carrier
+# (LOWERLAYERDOWN) with IFF_UP still set, which is what is_carrier_loss()
+# (netlink_mon.c) detects. Downing the client end clears IFF_UP and is the
+# admin-down case (run_admin_down_test.sh).
 
 echo ""
 echo "=== Test 1: Carrier loss (peer-side ip link set down) — Path B survives ==="
 
 ip netns exec "$NS_SERVER" ip link set "$VETH_A1" down
 
-# After RTM_NEWLINK with operstate=LOWERLAYERDOWN, handle_rtm_newlink
-# should call remove_path_by_slot → public APIs
-# (on_platform_path_dropped + on_platform_path_released). Log marker:
+# Expect remove_path_by_slot's drop log:
 #   "netlink: interface veth-a0-cf carrier lost, closing path"
 if ! wait_for_log "${WORK_DIR}/client.log" "netlink: interface ${VETH_A0}.*closing path" 15; then
     echo "=== FAIL: Carrier-loss event not handled ==="
@@ -257,11 +243,8 @@ ip netns exec "$NS_SERVER" ip link set "$VETH_A1" up
 
 READD_PATTERN="path .* re-added|timer re-added path"
 
-# Allow up to 20s — the recovery timer fires every 3s, so even if the
-# RTM_NEWLINK-driven netmon_try_readd_removed_path() fails synchronously, the
-# timer will succeed on a later tick. The whole point of this test is
-# that recovery DOES happen even when the netlink event sequence is
-# minimal (carrier-only, no addr add/del).
+# Up to 20s: even if the netlink-driven re-add fails, the 3s recovery timer
+# succeeds on a later tick.
 if ! wait_for_log_after "${WORK_DIR}/client.log" "$READD_PATTERN" "$UP_MARK" 20; then
     echo "=== FAIL: Path re-addition not detected within 20s ==="
     echo "--- Client log ---"
@@ -290,15 +273,10 @@ else
 fi
 
 # ─── Recovery-latency assertion: re-add -> ACTIVE within 5s ───
-# Pins the "drive engine after netlink-driven path changes" fix on the
-# carrier path specifically: unlike the admin-down test, the address
-# never leaves the interface here (this is a peer-side carrier flap,
-# not an admin down/addr flush), so the re-add fires right at
-# carrier-restore and validation must complete in milliseconds. Before
-# that fix, the re-added path only reactivated when an unrelated timer
-# happened to fire, taking ~13s here — the loose 20s recovery-timer
-# window above would still pass at that latency, so this tight budget
-# is what actually pins the regression.
+# The address never leaves the interface here, so the re-add fires at
+# carrier restore and must activate within 5s. Without driving the engine
+# right after a netlink-triggered re-add, reactivation waits for an
+# unrelated timer (~13s), which the 20s window above would still accept.
 ts_to_ms() {  # HH:MM:SS.mmm -> ms since midnight
     local h=${1%%:*} rest=${1#*:}
     local m=${rest%%:*} s_ms=${rest#*:}

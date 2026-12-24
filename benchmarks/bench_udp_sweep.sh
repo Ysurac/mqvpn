@@ -23,8 +23,7 @@ LOSSY_TEST=0
 IPERF_SERVER_PID=""
 
 # Packet sizes:
-#   "bulk"  = 1100B — fits within typical TUN MTU (1182).
-#             1100 + 8 (UDP) + 20 (IP) = 1128 < 1182 TUN MTU.
+#   "bulk"  = 1100B — 1128 B with UDP/IP headers, under the auto TUN MTU (~1382).
 #   "voip"  =  160B — G.711 20ms frame size.
 # Rate sweeps per packet size
 RATES_1100=(10 25 50 75 100 125 150 175 200 250 300 350 380)

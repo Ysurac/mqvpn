@@ -14,7 +14,7 @@
  * generated: path_slot_oracle.inc. "Dom item N" refers to the numbered list
  * in formal/README.md.
  *
- * Consumers define the four accessors path_state_machine.c links against and
+ * Consumers define the three accessors path_state_machine.c links against and
  * record what they observe in oracle_obs (see oracle_obs_t). */
 
 #ifndef MQVPN_FORMAL_ORACLE_ABS_H
@@ -26,15 +26,11 @@
 #include <string.h>
 
 /* ─── The FSM's enums, as the model knows them ───
- * A value appended to one of these enums is in neither PathSlotFsm.tla nor
- * the table, so no row or shape would exercise it. Each switch below lists
- * every enumerator and has no default, and -Wswitch is an error here: gcc
- * and clang reject the unit test's compile with an error that names the new
- * value on the line of its switch, with or without -Wall and -Werror. (CBMC
- * does not check -Wswitch.) The existing pins on the last value of
- * path_lifecycle_t and path_event_t (src/path_state_machine.h) catch
- * an insertion or a reorder, not an appended value. The functions are never
- * called. */
+ * A value appended to one of these enums is unknown to the model and the
+ * table. Each switch below lists every enumerator with no default and
+ * -Wswitch is an error here, so the unit test fails to compile on the new
+ * value (CBMC does not check -Wswitch). The pins in src/path_state_machine.h
+ * catch an insertion or a reorder, not an append. Never called. */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic error "-Wswitch"
 
@@ -403,13 +399,10 @@ oracle_conc_now(const path_entry_t *pre, int ev, int ctx)
  * finalises only a CLOSED_DROPPED slot that still owes a release before
  * TRANSPORT_RELEASED. The ctest checks this against the table on every row.
  *
- * The ADD prefix is deliberately not all of add_path's setup. add_path first
- * runs path_entry_init, which zeroes the whole slot (the retry count, the
- * timers and the stamps included) and sets transport_released and
- * CLOSED_FREE, then writes the handle, name, address, net id and flags. The
- * oracle instead starts ADD from every legal CLOSED_FREE slot, a superset of
- * the one path_entry_init leaves, so add_path's slot is covered without
- * modelling those writes: do not add them here. */
+ * The ADD prefix deliberately omits add_path's path_entry_init and its
+ * handle/name/address/net id/flags writes: ADD starts from every legal
+ * CLOSED_FREE slot, a superset of the one path_entry_init leaves, so do not
+ * add them here. */
 static inline int
 oracle_prefix_applies(const oracle_slot_t *pre, int ev)
 {
@@ -535,7 +528,7 @@ oracle_event_ctx(int ctx, uint64_t now, uint64_t new_id)
 
 /* One dispatch of ev on p for the client c. c must not be NULL: every
  * production caller passes its client. The FSM never dereferences c, it only
- * hands it to the four accessors, and both checks stub those, so c is
+ * hands it to the three accessors, and both checks stub those, so c is
  * opaque here. */
 static inline void
 oracle_dispatch(mqvpn_client_t *c, path_entry_t *p, int ev, const path_event_ctx_t *e)

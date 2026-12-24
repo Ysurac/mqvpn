@@ -2,48 +2,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 mp0rta and mqvpn contributors
 #
-# test_e2e_reorder.sh — Netns end-to-end test for the reorder-buffer feature
-# (Phase 1/2) against the real xquic engine.
+# test_e2e_reorder.sh — Netns e2e test for the reorder buffer.
+#   Phase A: with [Reorder] on both ends, both sides log the mqvpn-reorder
+#     negotiation, and the client TUN MTU is 7 bytes (MQVPN_REORDER_HDR_LEN)
+#     below the reorder-OFF run's (checked after Phase C).
+#   Phase B: iperf3 -u on the ReorderRule port over two paths with a 40ms
+#     RTT spread. The engine must fire, hold packets for the slow path, and
+#     deliver an in-order stream to the inner receiver. Without iperf3 the
+#     data check falls back to ping.
+#   Phase B2: a 1.5 s outage on both paths must not stall the flow.
+#   Phase C: Enabled=false negotiates nothing; this run is also the control
+#     that shows the paths reorder without the shim.
+#   Phase D: client on, server off: not negotiated, MTU not reduced.
 #
-# What this verifies:
-#   Phase A (negotiation): with [Reorder] Enabled=true on BOTH ends, the tunnel
-#     establishes and the mqvpn-reorder capability is negotiated. We key on the
-#     real INFO log markers emitted by the implementation:
-#       - server: "client advertised mqvpn-reorder"
-#               (svr_parse_request_headers() in src/mqvpn_server.c, LOG_I, §19.3)
-#       - client: "peer advertised mqvpn-reorder; TX stamping enabled"
-#               (cli_connect_ip_scan_headers() in src/mqvpn_client.c, LOG_I, §19.3)
-#     The reorder shim wire header is 7 bytes (MQVPN_REORDER_HDR_LEN,
-#     src/reorder.h) and the client subtracts it ONCE from the inner TUN MTU
-#     (cli_tun_mtu() in src/mqvpn_client.c, §9). There is NO dedicated "MTU -7" log
-#     marker — the subtraction is silent. We instead verify it behaviorally:
-#     the platform layer logs the final TUN MTU at
-#       "TUN <dev> configured: ... (mtu=<N>)"
-#       (cb_tunnel_config_ready() in src/platform/linux/platform_linux.c, LOG_INF)
-#     so we parse that mtu= from the reorder-ON run and the reorder-OFF run and
-#     assert ON == OFF - 7.
-#
-#   Phase B (data path): an inner UDP workload (iperf3 -u) runs across the
-#     tunnel on the ReorderRule Port, over two paths with an RTT spread applied
-#     by netem so striping produces reordering. We assert the transfer completes
-#     and data is delivered. (If iperf3 is unavailable the data check degrades
-#     to a tunnel ping, like tests/test_e2e_backup_fec.sh.)
-#
-#   Phase C (regression / wire-compat): a second full run with
-#     [Reorder] Enabled=false confirms the tunnel still works unchanged and that
-#     NO reorder negotiation occurs (markers absent), proving the feature is a
-#     no-op when disabled.
-#
-#   Phase D (mixed): client Enabled=true, server Enabled=false. The server does not
-#     echo mqvpn-reorder, so the client never stamps; its TUN MTU must then be
-#     the reorder-OFF MTU, not 7 bytes less.
-#
-# How reorder is enabled: the harness (bench_start_vpn_*) only takes CLI flags,
-# and there is no CLI flag for the [Reorder] section — it is INI/JSON only
-# (src/config.c SEC_REORDER). mqvpn's --config loads the file as a base and CLI
-# flags override per-field (merge_settings() in src/main.c), so we generate a tiny
-# INI containing ONLY [Reorder]/[ReorderRule] and pass it via --config alongside
-# the harness's existing --listen/--server/--path/--auth-key flags.
+# [Reorder] has no CLI flag, so it goes in a small --config INI; the
+# harness's CLI flags override the rest (merge_settings()).
 #
 # Requires: root, netns support, netcat-openbsd, jq, iperf3 (iperf3 optional).
 # Usage:    sudo ./test_e2e_reorder.sh [mqvpn-binary]
@@ -78,20 +51,10 @@ fail=0
 echo "[reorder] N=$N_PATHS binary=$MQVPN inner-udp-port=$INNER_UDP_PORT"
 bench_check_test_deps nc jq
 
-# ── Generate the reorder INI (config mechanism: --config base + CLI override) ──
-# Keys/values cross-checked against src/config.c:
-#   [Reorder] Enabled  true/false -> cfg_keys[] (CFG_BOOL)
-#   [Reorder] MaxWaitMs <ms>     -> cfg_keys[] (SEC_REORDER row)
-#   [ReorderRule] Proto udp      -> parse_reorder_proto
-#   [ReorderRule] Port  <P>      -> handle_kv SEC_REORDER_RULE arm
-#   [ReorderRule] Profile quic_bulk -> parse_reorder_profile
-#
-# MaxWaitMs = 60 is chosen ABOVE the 40ms path-B spread (netem below) on purpose:
-# the late packet from the slow path then arrives WITHIN the reorder wait window,
-# so packets buffered behind it are released by its arrival (~40ms), inside the
-# configured wait. This lets Phase B prove the engine genuinely re-orders
-# packets, not merely that it activates. (The default 30ms wait < 40ms spread is
-# the §24 H5 "wait < RTT spread" regime; Phase B's too-late check rejects it.)
+# ── Reorder INIs ──
+# MaxWaitMs = 60 is above the 40ms path-B spread, so a slow-path packet
+# arrives within the wait and releases what is buffered behind it. With the
+# default 30ms (wait < spread) Phase B's too-late check fails.
 MAX_WAIT_MS=60
 PATH_B_DELAY_MS=40
 cat >"$INI_ON" <<EOF
@@ -113,9 +76,7 @@ EOF
 # ── Topology: 2 paths, RTT spread on path 1 so striping reorders inner pkts ──
 bench_setup_netns_n "$N_PATHS"
 bench_add_server_host_routes "$N_PATHS"
-# Path A (slot 0): low latency. Path B (slot 1): +40ms one-way delay. The RTT
-# asymmetry across the two striped paths is what produces out-of-order arrival
-# at the receiver, which is exactly what the reorder buffer must absorb.
+# Path A (slot 0): 1ms. Path B (slot 1): +40ms one-way, so striping reorders.
 bench_apply_netem "delay 1ms" "delay ${PATH_B_DELAY_MS}ms"
 
 # Helper: run one full server+client lifecycle with a given INI + log files.
@@ -134,25 +95,19 @@ reorder_run() {
     bench_wait_tunnel 25
 }
 
-# Extract the negotiated TUN MTU the client applied, from the platform marker
-# "TUN <dev> configured: ... (mtu=<N>)" (cb_tunnel_config_ready() in platform_linux.c). Echoes the int
-# or empty string if not found.
+# Echo the client TUN MTU from "TUN <dev> configured: ... (mtu=<N>)"
+# (cb_tunnel_config_ready()), or nothing if absent.
 extract_client_mtu() {
     local clog="$1"
     grep -oE 'TUN .* configured:.*\(mtu=[0-9]+\)' "$clog" 2>/dev/null \
         | grep -oE 'mtu=[0-9]+' | tail -1 | cut -d= -f2
 }
 
-# Run an inner UDP workload on the ReorderRule port across the tunnel. iperf3
-# server binds inside NS_SERVER on the tunnel IP; client drives it from
-# NS_CLIENT. Returns 0 if the transfer completed (or fell back to ping OK).
-# Sets WORKLOAD_KIND to "iperf3" (high-rate UDP, reliably exercises the reorder
-# engine) or "ping" (low-rate fallback that may NOT generate enough in-flight
-# packets to arm a reorder period) so the caller can decide whether the
-# "engine fired" (gap_count>0) check is a hard assertion or informational.
-# Under iperf3 it also sets WORKLOAD_OOO / WORKLOAD_PKTS from the iperf3 SERVER's
-# report — what the inner receiver saw, i.e. the ordering the shim exists to fix.
-# (The client's copy of out_of_order is the sender side and always 0.)
+# Run inner UDP on the ReorderRule port; returns 0 if it completed. Sets
+# WORKLOAD_KIND to "iperf3" or "ping" (fallback, too slow to reliably arm a
+# reorder period). Under iperf3 also sets WORKLOAD_OOO / WORKLOAD_PKTS from
+# the iperf3 server's report, i.e. what the inner receiver saw (the client's
+# out_of_order is the sender side and always 0).
 WORKLOAD_KIND=""
 WORKLOAD_OOO=""
 WORKLOAD_PKTS=""
@@ -165,8 +120,7 @@ run_inner_udp_workload() {
             --logfile "$IPERF_SRV_JSON" \
             --pidfile /tmp/iperf3-reorder.pid >/dev/null 2>&1 || true
         sleep 1
-        # -u UDP, modest rate, short run; --cport pins client src port too so the
-        # 4-tuple's dst port matches the ReorderRule. dst port = INNER_UDP_PORT.
+        # dst port INNER_UDP_PORT matches the ReorderRule.
         if ip netns exec "$NS_CLIENT" iperf3 -c "$TUNNEL_SERVER_IP" \
                 -p "$INNER_UDP_PORT" -u -b 20M -l 1200 -t 6 >/dev/null 2>&1; then
             # -1 makes the server exit on its own once it has written the report;
@@ -211,9 +165,8 @@ else
     fail=1
 fi
 
-# Negotiation markers (both ends must log them). EXACT source strings:
-#   svr_parse_request_headers() in src/mqvpn_server.c   -> "client advertised mqvpn-reorder"
-#   cli_connect_ip_scan_headers() in src/mqvpn_client.c -> "peer advertised mqvpn-reorder; TX stamping enabled"
+# Negotiation markers: svr_parse_request_headers() and
+# cli_connect_ip_scan_headers().
 if grep -q "client advertised mqvpn-reorder" "$SERVER_LOG"; then
     echo "PASS: server logged reorder advertisement from client"
 else
@@ -263,18 +216,9 @@ else
     fail=1
 fi
 
-# ── Prove the reorder ENGINE actually fired in-tunnel (not just that the
-#    capability was negotiated). The inner UDP flow is striped across the
-#    1ms vs 40ms paths, so packets MUST arrive out of order at the server's
-#    RX engine; every reorder period it arms increments gap_count. A non-zero
-#    gap_count is therefore the load-bearing evidence that the engine observed
-#    and acted on real in-tunnel reordering.
-#
-#    JSON shape (control_socket.c get_reorder_stats):
-#      {"ok":true,"reorder":{"gap_count":N,"gap_filled_count":N,
-#       "gap_timeout_count":N,...,"ack_demote_count":N,"delivered_count":N}}
-#    The server aggregates RX stats across all live conns (mqvpn_server.c
-#    mqvpn_server_get_reorder_stats), so .reorder.* is the whole-server sum.
+# ── The engine must have fired, not just been negotiated: each reorder
+#    period it arms bumps gap_count. .reorder.* is summed over all
+#    connections (mqvpn_server_get_reorder_stats).
 reorder_stats="$(bench_query_control "$CTRL_PORT" get_reorder_stats)"
 gap_count=$(echo "$reorder_stats"      | jq '.reorder.gap_count // 0'        2>/dev/null || echo 0)
 gap_filled=$(echo "$reorder_stats"     | jq '.reorder.gap_filled_count // 0'  2>/dev/null || echo 0)
@@ -287,17 +231,9 @@ gap_overflow=$(echo "$reorder_stats"  | jq '.reorder.gap_overflow_count // 0'   
 window_slide=$(echo "$reorder_stats"  | jq '.reorder.window_slide_count // -1'     2>/dev/null || echo -1)
 
 echo "INFO: reorder stats — gap_filled=$gap_filled gap_timeout=$gap_timeout delivered=$delivered ack_demote=$ack_demote too_late=$too_late gap_overflow=$gap_overflow window_slide=$window_slide added_latency_max_ms=$lat_max_ms"
-# ack_demote not asserted: the iperf3 -u workload is one-directional (client->
-# server data, all large packets), so there is no small-packet ACK/return
-# direction for the classifier to demote. ACK-direction demotion needs a
-# bidirectional asymmetric inner flow (real inner QUIC = §24 eval-harness
-# scope); its correctness is covered by the unit test test_rx_ack_demote_small_flow.
 
-# The "engine fired" (gap_count>0) check is a HARD assertion only under the
-# high-rate iperf3 workload, which reliably produces concurrent in-flight
-# packets across the 1ms vs 40ms paths. The ping fallback (-c 10 -i 0.2) is
-# too low-rate/serialized to guarantee a reorder period, so there it is
-# informational only (don't fail a host that merely lacks iperf3).
+# Hard assertions only under iperf3; the ping fallback is too slow to
+# guarantee a reorder period.
 if [ "$WORKLOAD_KIND" = "iperf3" ]; then
     if [ "${gap_count:-0}" -gt 0 ]; then
         echo "PASS: reorder engine fired in-tunnel (gap_count=$gap_count)"
@@ -306,24 +242,14 @@ if [ "$WORKLOAD_KIND" = "iperf3" ]; then
         echo "      flow actually striped across the RTT-spread paths? raw=$reorder_stats"
         fail=1
     fi
-    # Stronger evidence: the engine did not just activate, it actually RE-ORDERED.
-    # added_latency_max_ms is the longest any delivered packet sat in the buffer.
-    # Held for path B and released by its arrival, a packet sits about the path
-    # spread (~39ms measured), so "spread/2 <= max" says packets really were
-    # held for the slow path. The upper bound is the algorithm's: the gap timer
-    # follows PDCP t-Reordering (a reordering mark is taken when the timer
-    # starts; a gap that opens during a wait is deferred to the next one), so a
-    # datagram is held nominally at most 2 x MaxWaitMs, plus a few ms of tick
-    # slack. That bound holds whether or not a timeout fired — a packet can be
-    # deferred once by a cohort that then FILLS just before its deadline, so
-    # gap_timeout == 0 does not imply max < MaxWaitMs. "wait < spread" is NOT
-    # caught here (MaxWaitMs=30 measures ~40ms and passes); the too_late check
-    # below is that detector now.
-    #
-    # gap_filled_count is deliberately NOT asserted: a period ends as "filled"
-    # when its cohort (the gaps present when the timer started) is complete, so
-    # under continuous striping gap_count tracks run-time / spread and the
-    # filled/timeout split measures the scheduler's burstiness, not correctness.
+    # added_latency_max_ms (longest hold) must show packets were held for
+    # path B: about the spread (~39ms measured), so >= spread/2. Upper bound:
+    # the gap timer follows PDCP t-Reordering (a gap that opens during a wait
+    # is deferred to the next one), so a hold is at most 2 x MaxWaitMs plus
+    # tick slack, even with gap_timeout == 0. "wait < spread" passes here;
+    # the too_late check below catches it.
+    # gap_filled vs gap_timeout reflects scheduler burstiness, not
+    # correctness, so neither is asserted.
     lat_lo_ms=$((PATH_B_DELAY_MS / 2))
     lat_hi_ms=$((MAX_WAIT_MS * 2 + 5))
     if awk -v v="$lat_max_ms" -v lo="$lat_lo_ms" -v hi="$lat_hi_ms" \
@@ -336,12 +262,9 @@ if [ "$WORKLOAD_KIND" = "iperf3" ]; then
         echo "      raw=$reorder_stats"
         fail=1
     fi
-    # Holding packets must not turn arrivals into loss. A gap present when the
-    # timer starts is never skipped before MaxWaitMs, so on this topology
-    # (spread ~39ms < MaxWaitMs=60) too_late is expected to be ~0 — the old
-    # anchored timer measured ~0.8% here. 0.1% covers start/stop transients.
-    # This is also the "wait < spread" detector: with MaxWaitMs=30 a large share
-    # of path-B packets arrive after their wait expired and fail here.
+    # Holding must not turn arrivals into loss. With spread < MaxWaitMs,
+    # too_late should be ~0; 0.1% covers start/stop transients. With
+    # MaxWaitMs=30 (wait < spread) many path-B packets arrive too late.
     if [ "$((too_late * 1000))" -le "$delivered" ]; then
         echo "PASS: too-late drops within 0.1% of delivered (too_late=$too_late delivered=$delivered)"
     else
@@ -366,25 +289,18 @@ else
     echo "      to guarantee reordering. gap_count=$gap_count added_latency_max_ms=$lat_max_ms (info)."
 fi
 
-# Non-fatal breakdown for the human reading the run. How periods split between
-# gap_filled and gap_timeout depends on how continuously the scheduler uses
-# path B (see the note above), so neither is asserted.
+# Informational only (see the added_latency_max_ms check).
 echo "INFO: reorder breakdown — gap_filled=$gap_filled gap_timeout=$gap_timeout delivered=$delivered"
 
-# ACK demotion is intentionally NOT asserted here. iperf3 -u is a one-directional
-# client→server data flow: there is no small-packet ACK/return direction for the
-# ACK-direction classifier to observe, so ack_demote_count is expected to stay 0
-# in this harness. Demotion requires a bidirectional asymmetric inner flow (a
-# real inner QUIC/TCP session), which is the §24 eval-harness scope; its
-# correctness is covered by the unit test test_rx_ack_demote_small_flow
-# (tests/test_reorder_rx.c). Surface it as INFO only.
+# ACK demotion is not asserted: iperf3 -u has no small-packet return
+# direction. test_rx_ack_demote_small_flow (tests/test_reorder_rx.c) covers it.
 echo "INFO: ack_demote_count=$ack_demote (expected 0 under one-directional iperf3 -u; see comment)"
 
 # ─── Phase B2: a loss burst longer than the window must not stall the flow ──
 # Both paths go dark for 1.5 s under a 6250 pps flow (10M of 200-byte packets:
-# 9000+ sequence numbers lost in a row, cap 1024). The receiver must take the
-# first arrival after the outage; before the window slide it dropped every
-# arrival until idle eviction (IngressIdleSec, 30 s).
+# 9000+ sequence numbers lost in a row, cap 1024). The receiver must slide the
+# window and take the first arrival after the outage rather than drop
+# everything until idle eviction (IngressIdleSec, 30 s).
 if [ "$WORKLOAD_KIND" = "iperf3" ]; then
     echo ""
     echo "=== Phase B2: both paths dark for 1.5 s (reorder ON) ==="
@@ -426,7 +342,6 @@ if [ "$WORKLOAD_KIND" = "iperf3" ]; then
 fi
 
 
-# Tear down the ON run before the OFF regression run (fresh server+client).
 bench_stop_vpn
 
 # ─── Phase C: regression — reorder DISABLED (wire-compat) ──────────────────
@@ -441,7 +356,6 @@ else
     fail=1
 fi
 
-# With reorder OFF, the capability must NOT be negotiated (no header advertised).
 if grep -q "mqvpn-reorder" "$SERVER_LOG_OFF" "$CLIENT_LOG_OFF"; then
     echo "FAIL: reorder negotiation occurred despite Enabled=false"
     fail=1
@@ -449,7 +363,6 @@ else
     echo "PASS: no reorder negotiation with Enabled=false (no-op confirmed)"
 fi
 
-# Inner data still flows with reorder OFF.
 if run_inner_udp_workload; then
     echo "PASS: inner UDP workload completed with reorder OFF"
 else
@@ -459,10 +372,8 @@ fi
 ooo_off="$WORKLOAD_OOO"
 pkts_off="$WORKLOAD_PKTS"
 
-# The end-to-end point of the feature: what ordering does the INNER receiver
-# see? Same topology and workload in both runs, so the OFF run is the control —
-# it must show reordering (otherwise the paths did not reorder and the ON
-# result proves nothing), and the ON run must have removed it.
+# Inner receiver ordering: the OFF run is the control and must show
+# reordering; the ON run must show none.
 echo "INFO: inner receiver out-of-order — ON=${ooo_on:-?}/${pkts_on:-?} OFF=${ooo_off:-?}/${pkts_off:-?}"
 if [ -n "$ooo_on" ] && [ -n "$ooo_off" ]; then
     if [ "$ooo_off" -gt 0 ]; then
@@ -485,11 +396,8 @@ else
     echo "SKIP: in-order check needs iperf3; ping fallback reports no ordering."
 fi
 
-# Behavioral MTU check: reorder ON inner MTU should be exactly 7 (the wire
-# header, MQVPN_REORDER_HDR_LEN) less than the reorder-OFF inner MTU. Only
-# checked when both values parsed and the OFF MTU stayed above the IPv6 floor
-# (the -7 is clamped to IPV6_MIN_MTU=1280 for v6, cli_tun_mtu() in mqvpn_client.c; this
-# topology is v4-only so no clamp is expected).
+# Reorder ON MTU = OFF MTU - MQVPN_REORDER_HDR_LEN (7). cli_tun_mtu() clamps
+# to IPV6_MIN_MTU only with an IPv6 address; this topology is v4-only.
 mtu_off="$(extract_client_mtu "$CLIENT_LOG_OFF")"
 if [ -n "$mtu_on" ] && [ -n "$mtu_off" ]; then
     if [ "$mtu_on" -eq "$((mtu_off - 7))" ]; then

@@ -19,7 +19,7 @@
 #   3. Restart server, wait for client to reconnect
 #   4. Verify tunnel ping works again
 #
-# Usage: sudo ./scripts/run_reconnect_test.sh [path-to-mqvpn-binary]
+# Usage: sudo ./scripts/ci_e2e/run_reconnect_test.sh [path-to-mqvpn-binary]
 
 set -e
 

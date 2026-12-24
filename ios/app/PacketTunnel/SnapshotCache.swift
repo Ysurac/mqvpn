@@ -5,13 +5,10 @@ import Foundation
 
 /// Tick-thread producer of the app-facing `TunnelSnapshot`.
 ///
-/// THREADING (single-direction hand-off): the ONLY writer of `latest` is
-/// `collect()`, which runs on the tick thread (a periodic of the engine's loop
-/// registered in `start()`, the same pattern GateMetrics uses). The ONLY reader
-/// is `read()`, called from `handleAppMessage`'s arbitrary NE thread. `lock`
-/// guards just that one hand-off cell; nothing else is shared. The engine's
-/// `state()`/`paths()` accessors are tick-thread-confined, so they are touched
-/// only inside `collect()`, never from the reader.
+/// Threads: `collect()` (a tick-thread periodic) is the only writer of
+/// `latest`; `read()` (any NE thread, from handleAppMessage) the only reader.
+/// `lock` guards just that cell. The engine accessors are called only from
+/// `collect()`.
 final class SnapshotCache {
     private let engine: MqvpnEngine
     private let binder: PathBinder

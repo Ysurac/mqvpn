@@ -50,13 +50,6 @@ IPERF_PARALLEL=4
 TUNNEL_WAIT=5
 SCHEDULERS=(minrtt wlb backup backup_fec rap)
 
-# Per-stream UDP target bandwidth (-b).  Total = value × IPERF_PARALLEL.
-# Set to ~1.2× combined link capacity / P to mildly oversubscribe
-# without flooding the TUN queue (which masks scheduler differences).
-#   100Mbps links → 30M × 4 = 120M (1.2×)
-#   150Mbps links → 45M × 4 = 180M (1.2×)
-#   110Mbps links → 33M × 4 = 132M (1.2×)
-
 # Result storage
 declare -A R_BW        # throughput Mbps
 declare -A R_JITTER    # jitter ms

@@ -262,10 +262,7 @@ def recommended_default(env_points, env, knee_frac=KNEE_FRAC_DEFAULT):
     cell, and (unlike the old rule) needs no rtt_spread, so it also works on the
     spread-0 jitter/loss/bw axes. Returns (point|None, note_str).
     """
-    # Skip the OFF-baseline sentinel rows (max_wait_ms / cap_pkts == "off"): the
-    # downstream tie-break does int(...) on those columns, so any non-numeric
-    # value would raise ValueError mid-report. This catches both the legitimate
-    # OFF sentinel and any other corruption that would crash the tie-break.
+    # Skip non-numeric wait/cap (the "off" sentinel rows): the tie-break int()s them.
     def _intlike(s):
         if not isinstance(s, str):
             return False
@@ -338,13 +335,8 @@ def build_report(rows, all_envs, knee_frac=KNEE_FRAC_DEFAULT, on_points=None):
         if rec is not None:
             recommended_count += 1
 
-        # rec is searched over ALL env_points (recommended_default), not just the
-        # frontier — so the knee CAN be Pareto-dominated by another cell (a
-        # higher-wait config can beat the knee on both goodput and p99). When
-        # that happens, render the rec as a separate "off-frontier" row so the
-        # table and TSV both surface it; otherwise the marker would only live
-        # in the trailing prose and downstream consumers joining TSV
-        # `recommended==1` to the table would lose the entry.
+        # rec is picked from all env_points, so the knee can be off the Pareto
+        # frontier; then it gets its own "off-frontier" row in the table and TSV.
         rec_on_frontier = rec is not None and any(p is rec for p in frontier)
         md.append(f"- {len(env_points)} cell(s); {len(frontier)} on frontier"
                   + ("" if rec is None or rec_on_frontier
@@ -450,8 +442,7 @@ def build_off_comparison(rows_on, off_rows, knee_frac=KNEE_FRAC_DEFAULT,
     ceiling and should not by itself decide whether reorder helps. rec-ON stays
     in the table to show the shipping config's net effect and latency.
     """
-    # Median OFF goodput per env (grouped on env_name only — the off/off
-    # sentinel wait/cap are irrelevant under RAW pass-through).
+    # Median OFF goodput per env.
     off_groups = defaultdict(list)
     for r in off_rows:
         off_groups[r["env_name"]].append(r["goodput_mbps"])
@@ -574,11 +565,8 @@ def per_leg_median(single_rows):
     return out
 
 
-# Tolerance for the recommendation tie-break: a config is considered "tied" with
-# the winner if its goodput is within this fraction. Within ties we prefer the
-# SIMPLEST option (single path > multipath OFF > multipath + reorder ON) — a
-# user-facing recommendation should not push the more complex stack unless it
-# meaningfully beats the simpler one.
+# Goodput within this fraction of the winner counts as a tie; ties go to the
+# simplest option (single path > multipath OFF > multipath + reorder ON).
 RECOMMEND_TOL = 0.05
 
 
@@ -775,11 +763,7 @@ def main(argv=None):
     except (ValueError, OSError) as exc:
         parser.error(f"failed to read CSV: {exc}")
 
-    # Aggregate the ON sweep once and thread it into every builder. The three
-    # report sections all derive per-env best-ON / frontier from the same input,
-    # so a single aggregation pass eliminates ~50-100 ms of repeated work AND
-    # closes the silent-drift vector where a future change to aggregate_median
-    # could leave three independently-computed copies disagreeing.
+    # Aggregate the ON sweep once so all three sections use the same numbers.
     on_points = aggregate_median(rows)
 
     md_text, tsv_text, summary = build_report(
@@ -829,9 +813,8 @@ def main(argv=None):
     return 0
 
 
-# ─── Inline self-asserts (REQUIRED — restore the de-risk of the cut unit test) ─
-# These run on EVERY invocation and fail loudly if a Pareto comparison is
-# flipped. Tuples are (goodput, p99): high goodput + low p99 wins.
+# ─── Inline self-asserts (run on every invocation) ────────────────────────────
+# Tuples are (goodput, p99): high goodput + low p99 wins.
 assert pareto_frontier([(10, 5), (10, 9), (8, 5)]) == {(10, 5)}   # (10,9),(8,5) dominated
 assert pareto_frontier([(10, 5), (8, 3)]) == {(10, 5), (8, 3)}    # trade-off: both survive
 assert pareto_frontier([]) == set()                               # empty in -> empty out
@@ -843,10 +826,9 @@ assert _pct_delta(90.0, 100.0) == -10.0      # ON 10% below OFF
 assert _pct_delta(50.0, 0.0) is None         # OFF collapsed -> no ratio
 assert _pct_delta(None, 100.0) is None       # missing ON -> None
 
-# Knee picker: NEVER selects the collapsed low-wait cell (the whole point of
-# replacing the latency-gated rule). With a peak at wait=200 (49 Mbps) and a
-# collapsed wait=10 (1 Mbps), the knee is the smallest wait reaching >=90% of
-# peak — here wait=50 (45.7), not wait=10.
+# Knee picker never selects a collapsed low-wait cell: peak at wait=200
+# (49 Mbps), collapsed wait=10 (1 Mbps); the knee is the smallest wait reaching
+# >=90% of peak, wait=50 (45.7).
 def _pt(w, g, c="1024"):
     return {"max_wait_ms": w, "cap_pkts": c, "goodput": g, "p99": 0.0}
 _knee_pts = [_pt("10", 1.0), _pt("20", 42.0), _pt("50", 45.7), _pt("200", 49.0)]

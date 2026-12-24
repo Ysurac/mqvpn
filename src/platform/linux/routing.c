@@ -79,16 +79,12 @@ discover_route(const char *server_ip, sa_family_t af, const char *oif, char *gat
         return -1;
     }
 
-    /* Read until EOF, as the Darwin twin (route_get_and_parse) does. `ip -4
-     * route get` prints two lines (the route, then "    cache"), and a
-     * musl-linked iproute2 (Alpine, OpenWrt) writes them with two separate
-     * write()s: musl's stdout is line-buffered until its first flush. A
-     * single read() can therefore return only the first line; closing the
-     * pipe then fails `ip` on its second write (EPIPE, as `ip` inherits the
-     * client's ignored SIGPIPE; SIGPIPE under the default disposition), and
-     * the exit-status check below discards an answer that was already complete,
-     * aborting the tunnel with "could not determine original iface".
-     * Retry EINTR; treat buffer-full-before-EOF as a failed capture. */
+    /* Read until EOF (as Darwin's route_get_and_parse): a musl iproute2
+     * (Alpine, OpenWrt) writes the two lines of `ip route get` with two
+     * write()s, so one read() may return only the first. Closing the pipe
+     * then makes ip exit with EPIPE, and the exit-status check below would
+     * discard a complete answer. A full buffer before EOF is a failed
+     * capture. */
     char out[1024];
     size_t used = 0;
     int read_failed = 0, overflowed = 0;

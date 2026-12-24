@@ -2,17 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 mp0rta and mqvpn contributors
 # run_route_gate_test.sh — E2E test for the FIB route-reachability gate
-# on path re-add (route_check.c / platform_linux.c).
+# on path re-add (iface_has_route_to_server(), route_check.c).
 #
-# Regression for the "addr present, route absent" blackhole: a link
-# down/up on a path whose ONLY route to the server is a manually-added
-# via-route (not the auto-restored on-link prefix) leaves the interface
-# with a usable source address but no FIB route to the server. Without
-# the gate, re-add fires anyway, SO_BINDTODEVICE sends the PATH_CHALLENGE
-# into the kernel's assume-on-link ARP fallback, and the path is stuck in
-# PENDING forever (see docs/impl-notes/2026-07-06-dellink-blackhole-
-# verification.md for the mechanism). With the gate, re-add is deferred
-# until the route actually reappears.
+# After a link down/up, a path whose only route to the server was a manual
+# via-route keeps its address but has no route to the server. Re-adding it
+# anyway sends PATH_CHALLENGE into the kernel's assume-on-link fallback (see
+# route_check.c) and the path sits in PENDING forever. The gate defers the
+# re-add until the route reappears.
 #
 # Topology (dual-path multipath):
 #   vpn-client-rg                 vpn-server-rg
@@ -211,13 +207,10 @@ echo "OK: dual-path active"
 #  Test 1: local admin down on Path B (route disappears, address stays)
 # =================================================================
 #
-# `ip link set <iface> down` clears IFF_UP and flushes routes through
-# the link (including our manually-added via-route to the server), but
-# does NOT flush the address we configured. This is the fault this
-# test exists to catch: on `up`, the kernel auto-restores the on-link
-# prefix route but never the via-route, leaving "usable address, no
-# route to server" — exactly the ANK on-link-fallback blackhole
-# precondition described in route_check.c.
+# Link down flushes routes through the link (including the via-route) but
+# not the address. On up, the kernel restores the on-link prefix route but
+# not the via-route: "usable address, no route to server" (see
+# route_check.c).
 
 echo ""
 echo "=== Test 1: Local admin down on Path B — route disappears ==="
@@ -253,10 +246,8 @@ echo "=== Test 2: Admin up on Path B (route missing) — gate must block re-add 
 UP_MARK=$(wc -l <"${WORK_DIR}/client.log")
 
 ip netns exec "$NS_CLIENT" ip link set "$VETH_B0" up
-# Address was never flushed — it is present immediately. The kernel
-# restores 10.200.0.0/24 as an on-link prefix route (derived from the
-# interface's own address) but the manually-added via-route to the
-# server's /24 is gone and stays gone until we add it back below.
+# The address is present immediately; the via-route to the server stays
+# gone until it is added back below.
 
 READD_PATTERN="path ${VETH_B0} re-added|timer re-added path ${VETH_B0}"
 GATE_PATTERN="netlink: ${VETH_B0} has a usable address but no route to the server — re-add deferred until a route appears"

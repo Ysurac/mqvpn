@@ -2,26 +2,14 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 /*
- * path_state_machine.h — Path lifecycle internal state machine.
+ * path_state_machine.h — internal path lifecycle state machine.
  *
- * This header includes path_entry_internal.h, re-exporting path_entry_t, so
- * the same include policy applies to it: only mqvpn_client.c,
- * path_state_machine.c, tests/test_path_state_machine.c and
- * formal/oracle/oracle_abs.h (the formal-verification harnesses' single
- * entry point) may include it (enforced by
- * scripts/lint/check_lifecycle_field_writes.sh).
+ * Re-exports path_entry_t, so only mqvpn_client.c, path_state_machine.c,
+ * tests/test_path_state_machine.c and formal/oracle/oracle_abs.h may include
+ * it (scripts/lint/check_lifecycle_field_writes.sh).
  *
- * PR1 (Phase 1) introduced invariant checks, transition logging, and
- * state-residence timers against the legacy 5-value `mqvpn_path_status_t`.
- * PR2 added the internal 7-value `path_lifecycle_t` (defined in
- * `path_entry_internal.h`) that splits MQVPN_PATH_CLOSED into
- * RECOVERABLE / DROPPED / FREE, with `path_invariant_check()` enforcing
- * the per-state field constraints + the denormalization invariant
- * `status == path_public_status_from_lifecycle(state)`.
- *
- * PR3 will further split PENDING into PENDING / CREATE_WAIT / VALIDATING.
- * PR4 will consolidate transitions through a single `path_on_event()`
- * aggregator and forbid direct field assignment via CI lint.
+ * Transitions go through path_on_event(); path_invariant_check() enforces the
+ * per-state field constraints and status == path_public_status_from_lifecycle(state).
  */
 
 #ifndef MQVPN_PATH_STATE_MACHINE_H
@@ -31,13 +19,10 @@
 #include "path_entry_internal.h"
 #include <stdint.h>
 
-/* PR4: Event-driven transition API.
- *
- * Caller passes (path_entry_t*, event, ctx); path_on_event() resolves the
- * next state per spec §5.1/§5.1.1, mutates all lifecycle fields atomically,
- * fires residence-timer hooks, logs the transition, and emits the public
- * path_event callback. Direct field assignment from outside
- * path_state_machine.c is forbidden (lint enforced — spec §7.1).
+/* path_on_event() picks the next state, updates the
+ * lifecycle fields, logs the transition and fires the public path_event
+ * callback. Lifecycle fields are not assigned outside path_state_machine.c
+ * (lint-enforced).
  */
 typedef enum {
     PATH_EVENT_ACTIVATE_REQUESTED = 0,
@@ -52,7 +37,7 @@ typedef enum {
     PATH_EVENT_TRANSPORT_RELEASED, /* platform stopped I/O; ctx finalised by the caller */
 } path_event_t;
 
-/* Activation attempt classification (spec §6.6). */
+/* Activation attempt classification. */
 typedef enum {
     ACTIVATE_OK = 0,
     ACTIVATE_TRANSIENT_FAIL, /* retry counter consumed */
@@ -80,18 +65,13 @@ typedef struct {
 
 struct mqvpn_client_s; /* forward decl - full type lives in mqvpn_client.c */
 
-/* PR4 - Event-driven transition aggregator. Spec §5.0-§5.3, §6. */
 MQVPN_INTERNAL void path_on_event(struct mqvpn_client_s *c, path_entry_t *p,
                                   path_event_t ev, const path_event_ctx_t *ctx);
 
 MQVPN_INTERNAL const char *path_event_name(path_event_t ev);
 
-/* PR4 - Compile-time pin for FSM design shape (rev5 / bc1fa8d pattern).
- * If path_lifecycle_t grows a new state, or CLOSED_FREE is reordered, this
- * assert breaks so the author must revisit every switch-on-lifecycle site
- * (add_path_outcome_from_state, path_on_event handlers, etc.). Same logic
- * pins path_event_t to catch unannounced event-list expansion.
- * ASCII-only message for MSVC compatibility. */
+/* Break the build when a state or event is added, so every switch on them
+ * gets revisited. ASCII-only messages for MSVC. */
 _Static_assert(PATH_LC_CLOSED_FREE == 8,
                "path_lifecycle_t shape changed - review all FSM switches");
 _Static_assert(PATH_EVENT_CONN_RESET == 8,
@@ -100,7 +80,7 @@ _Static_assert(PATH_EVENT_TRANSPORT_RELEASED == 9,
                "path_event_t shape changed - review path_on_event dispatch + "
                "path_on_transport_released handler");
 
-/* Reason tag for transition logs. Phase 4 will extend this. */
+/* Reason tag for transition logs. */
 typedef enum {
     PATH_REASON_ADD = 0,
     PATH_REASON_ACTIVATE_OK,
@@ -114,25 +94,17 @@ typedef enum {
     PATH_REASON_TRANSPORT_RELEASED, /* symmetric with PATH_REASON_XQUIC_REMOVED */
 } path_transition_reason_t;
 
-/* Phase 2 (PR2): internal 9-state lifecycle helpers.
- * The enum `path_lifecycle_t` is defined in path_entry_internal.h to avoid
- * a circular include (path_state_machine.h includes path_entry_internal.h
- * for path_entry_t, which contains a path_lifecycle_t field).
- *
- * PR3 split PENDING into PENDING / CREATE_WAIT / VALIDATING, which is how
- * the enum reaches its 9 states. */
+/* Lifecycle helpers. path_lifecycle_t lives in path_entry_internal.h because
+ * path_entry_t holds one. */
 
-/* Map internal lifecycle → public 5-state. Pure function. */
+/* Map the 9-state lifecycle to the public 5-state status. */
 MQVPN_INTERNAL mqvpn_path_status_t path_public_status_from_lifecycle(path_lifecycle_t s);
 
 /* Human-readable name (for logs). */
 MQVPN_INTERNAL const char *path_lifecycle_name(path_lifecycle_t s);
 
-/* Debug-build 9-state invariant check. Asserts the (state, transport_attached,
- * transport_released, transport_ctx, xquic_path_live, xqc_path_id,
- * recreate_after_us, path_stable_since_us) tuple is legal AND that p->status ==
- * path_public_status_from_lifecycle(p->state) (denormalization invariant).
- * No-op in release builds. */
+/* Debug builds: assert the slot's lifecycle fields are legal for its state and
+ * status matches state. No-op in release builds. */
 MQVPN_INTERNAL void path_invariant_check(const path_entry_t *p);
 
 /* Human-readable name of an mqvpn_path_status_t value. */
@@ -141,50 +113,33 @@ MQVPN_INTERNAL const char *mqvpn_path_status_name(mqvpn_path_status_t s);
 /* Reason tag → string. */
 MQVPN_INTERNAL const char *mqvpn_path_transition_reason_name(path_transition_reason_t r);
 
-/* Debug-build invariant check for the legacy 5-state model.
- * Asserts that the (status, transport_attached, transport_released,
- * xquic_path_live, xqc_path_id, recreate_after_us, path_stable_since_us)
- * tuple is in a known-legal combination. No-op in release builds
- * (uses assert()). MUST be called only after all coupled field
- * updates of a transition are complete — never mid-mutation. */
+/* The same check keyed on the public 5-state status (used by tests). Call
+ * only after a transition is complete. No-op in release builds. */
 MQVPN_INTERNAL void path_invariant_check_legacy(const path_entry_t *p);
 
-/* Set state_entered_at_us = now_us; reset last_residence_warn_at_us = 0.
- * Call after every transition that changes status. */
+/* Restart the residence timer; call after every real transition. */
 MQVPN_INTERNAL void path_mark_state_entry(path_entry_t *p, uint64_t now_us);
 
-/* Pure boolean: should the residence-warn fire for `p` at `now_us`?
- * No logging side effect, no field mutation. Wrapper in mqvpn_client.c
- * combines this with LOG_W. Exposed for unit testing without a
- * mqvpn_client_t. */
+/* Should the residence warning fire for `p` now? No side effects; the caller
+ * in mqvpn_client.c logs it. */
 MQVPN_INTERNAL int path_should_warn_residence(const path_entry_t *p, uint64_t now_us);
 
-/* Pure boolean: is a status assignment from `old` to `new_status` a real
- * transition (1) or a self-loop to suppress (0)?
- *
- * Self-loops are only suppressed when state_entered_at_us has already been
- * recorded — first entry to a fresh slot (memset zero-init leaves both
- * status==PENDING==0 and state_entered_at_us==0) MUST be treated as a real
- * transition so path_mark_state_entry runs and the residence-warn timer
- * starts ticking.
- *
- * Pure helper used by mqvpn_client.c's set_path_status_with_log wrapper —
- * extracted so the decision can be unit-tested without a mqvpn_client_t. */
+/* 1 if `old` -> `new_status` is a real transition, 0 for a self-loop to
+ * suppress. A slot whose state_entered_at_us is still 0 has never been entered,
+ * so its first entry counts as real. set_path_state_with_log applies the same
+ * rule to the lifecycle pair; this status form is unit-tested. */
 MQVPN_INTERNAL int path_is_real_transition(mqvpn_path_status_t old,
                                            mqvpn_path_status_t new_status,
                                            uint64_t state_entered_at_us);
 
-/* PR4 - Path retry/stability constants (relocated from mqvpn_client.c).
- * Both mqvpn_client.c (for logging) and path_state_machine.c (for retry
- * helper + stable timer) need these. */
+/* Path retry and stability timing. */
 #define PATH_RECREATE_DELAY_US     (5ULL * 1000000)  /* 5 sec initial */
 #define PATH_RECREATE_MAX_DELAY_US (60ULL * 1000000) /* 60 sec max backoff */
 #define PATH_RECREATE_MAX_RETRIES  6                 /* max consecutive failures */
 #define PATH_STABLE_THRESHOLD_US   (30ULL * 1000000) /* 30 sec to confirm stable */
 
-/* PR4 - Relocated from mqvpn_client.c (originally static). path_on_event()
- * body and the residual callsites that still emit explicit reason tags
- * share these entries. */
+/* Shared by path_on_event() and the client call sites that log their own
+ * reason tags. */
 MQVPN_INTERNAL void set_path_state_with_log(struct mqvpn_client_s *c, path_entry_t *p,
                                             path_lifecycle_t new_state,
                                             path_transition_reason_t reason);
@@ -198,19 +153,16 @@ MQVPN_INTERNAL void path_entry_init(path_entry_t *p);
 #define PATH_RESIDENCE_PENDING_WARN_US   ((uint64_t)30 * 1000 * 1000)
 #define PATH_RESIDENCE_DEGRADED_GRACE_US ((uint64_t)60 * 1000 * 1000)
 
-/* PR4 - Accessors used by path_on_event() in path_state_machine.c to talk
- * back to the owning mqvpn_client_t. Implementations live in mqvpn_client.c
- * with __attribute__((visibility("hidden"))) so libmqvpn.so does not export
- * them. */
+/* Client accessors the FSM calls back into; defined in mqvpn_client.c and
+ * hidden from the shared library's exports (MQVPN_INTERNAL). */
 MQVPN_INTERNAL uint64_t client_now_us(const struct mqvpn_client_s *c);
 MQVPN_INTERNAL void client_log(struct mqvpn_client_s *c, mqvpn_log_level_t level,
                                const char *fmt, ...);
 MQVPN_INTERNAL void path_fsm_fire_path_event(struct mqvpn_client_s *c,
                                              const path_entry_t *p);
 
-/* PR4 - Per-tick stable-budget reset (relocated from mqvpn_client.c for
- * §7.1 file-scope allow on path_stable_since_us / recreate_retries writes).
- * Called per path slot from tick_path_recovery. */
+/* Per-tick retry-budget reset for a stable path, called per slot from
+ * tick_path_recovery. Lives here because it writes lifecycle fields. */
 MQVPN_INTERNAL void path_fsm_tick_confirm_stable(struct mqvpn_client_s *c,
                                                  path_entry_t *p, uint64_t now_us);
 

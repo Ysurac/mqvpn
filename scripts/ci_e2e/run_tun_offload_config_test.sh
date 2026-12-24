@@ -8,7 +8,8 @@
 # Both keys have no CLI flag; the INI passed with -C is their only input, as
 # for UdpGso / UdpGro (run_udp_gso_config_test.sh, whose shape this follows).
 #
-# G13 note: the arms assert on the TUN creation line in src/platform/linux/tun.c:
+# Log wording is pinned: the arms assert on these lines in
+# src/platform/linux/tun.c:
 #     "TUN device %s created (fd=%d, offloads: csum tso4 tso6[ uso4 uso6][ gro])"
 #     "TUN device %s created (fd=%d)"                   /* plain TUN */
 #     "TUN %s: MTU=%d"
@@ -125,7 +126,7 @@ finish_arm() {
 }
 
 # check_marker <pattern> <expect_present:0|1> <server_log> <client_log>
-# Greps the files directly (G19: no writer | grep -q under pipefail).
+# Greps the files directly: `writer | grep -q` can SIGPIPE under pipefail.
 check_marker() {
     local pattern="$1" expect_present="$2" server_log="$3" client_log="$4"
     local server_hits client_hits

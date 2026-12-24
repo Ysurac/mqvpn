@@ -14,23 +14,19 @@ import androidx.core.content.getSystemService
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Monitors WiFi / Cellular / Ethernet / Bluetooth availability via
- * ConnectivityManager.
+ * Monitors Wi-Fi / cellular / Ethernet / Bluetooth networks via
+ * ConnectivityManager. Only NET_CAPABILITY_VALIDATED networks become paths,
+ * which skips captive portals.
  *
- * Uses NET_CAPABILITY_VALIDATED to filter out captive portals and
- * unvalidated networks that would cause packet loss if used as VPN paths.
- *
- * Android keeps a network connected only while a request is served by it,
- * and the default request is served by one network at a time. The monitor
- * therefore holds one request per transport the [policy] allows while it
- * runs: without them an Ethernet adapter takes Wi-Fi down, and a Bluetooth
- * tether never comes up next to Wi-Fi. The holds only keep networks
- * connected; paths still come from the listening callback.
+ * Android keeps a network up only while some request is served by it, and
+ * the default request uses one network at a time. So while running, the
+ * monitor holds one request per allowed transport: otherwise Ethernet takes
+ * Wi-Fi down and a Bluetooth tether never comes up next to Wi-Fi. Paths still
+ * come from the listening callback.
  *
  * @param policy Transports that may carry paths. A disallowed transport is
- *   not held and a network of that type is never announced, Bluetooth
- *   included: with `bluetooth = false` a tether Android connects on its own
- *   is ignored too.
+ *   neither held nor announced, even a Bluetooth tether Android connects on
+ *   its own.
  */
 class NetworkMonitor(
     private val context: Context,

@@ -2,23 +2,14 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 /*
- * tcp_lane_uplink.c — client-side TCP-lane uplink relay: lwIP recv -> H3
- * send_body, extracted from tcp_lane.c once that file crossed the ~800-line
- * extraction trigger.
- *
- * This is the uplink QUEUE + SEND + FLUSH + FIN machinery only. tcp_lane.c
- * keeps: the flow table itself, the lwIP accept callback, the downlink
- * relay (H3 recv_body -> lwIP tcp_write), and the close/error
- * mapping + flow removal — including on_lwip_recv, which stays a
- * thin dispatcher onto tcp_lane_uplink_flush/_deliver below. The two files
- * are one logical module; see tcp_lane_internal.h for the shared struct
- * layouts, the compile-time test-double hooks, and the small cross-TU
- * function seam (this file <-> tcp_lane.c).
+ * Client-side TCP-lane uplink relay (lwIP recv -> H3 send_body): queue,
+ * send, flush and FIN. The rest of the lane is in tcp_lane.c; shared types
+ * are in tcp_lane_internal.h.
  */
 
 #include "hybrid/tcp_lane_internal.h"
 
-#include <stdlib.h> /* malloc/free (queue nodes) */
+#include <stdlib.h>
 
 /* tcp_recved takes a u16_t; the deferred resume total can exceed 65535
  * (bounded by TCP_WND, 512 KiB on the non-iOS profile), so re-open the
@@ -97,7 +88,7 @@ tcp_lane_uplink_send_from(mqvpn_tcp_flow_t *f, struct pbuf *p, uint16_t offset)
             }
             chunk = pbuf_copy_partial(p, slice, want, offset);
             if (chunk == 0) {
-                return -1; /* offset out of range — internal invariant broken */
+                return -1; /* offset out of range: a bug */
             }
             ptr = slice;
         }
@@ -113,7 +104,7 @@ tcp_lane_uplink_send_from(mqvpn_tcp_flow_t *f, struct pbuf *p, uint16_t offset)
         }
         offset = (uint16_t)(offset + (uint16_t)sent);
         if ((size_t)sent < (size_t)chunk) {
-            break; /* partial accept == backpressure; resume from offset */
+            break; /* partial accept: backpressure */
         }
     }
     return (int32_t)offset;
@@ -175,37 +166,11 @@ tcp_lane_uplink_stash(mqvpn_tcp_flow_t *f, struct pbuf *p, uint16_t offset)
     return 0;
 }
 
-/* Close mapping, uplink direction: lwIP recv(NULL) == peer FIN ->
- * half-close the H3 stream (zero-length body with fin=1) once every queued
- * uplink byte has drained. FIN-after-EAGAIN needs no dedicated retry entry:
- * tcp_fin_seen && !fin_sent_to_h3 IS the pending state, re-checked at the
- * end of every flush (writable notifies keep arriving while the stream has
- * anything pending).
- *
- * Retry necessity (verified against the vendored xquic source): a
- * fin-only xqc_h3_request_send_body is NOT a one-shot latch
- * inside xquic. Tracing xqc_h3_request_send_body -> xqc_h3_stream_send_data
- * -> xqc_h3_stream_send_data_frame -> xqc_stream_send: on the normal
- * post-handshake 1-RTT path (pkt_type == XQC_PTYPE_SHORT_HEADER, i.e. not
- * 0-RTT), every -XQC_EAGAIN return point `goto do_buff` and fall straight
- * through — xqc_stream_buff_data (the only place a send gets remembered
- * across calls) only runs `if (pkt_type == XQC_PTYPE_0RTT)`. An EAGAIN
- * fin-only send therefore leaves NOTHING queued inside xquic: the FIN frame
- * bytes were never handed to the connection's send state, so nothing will
- * flush automatically. This retry (re-attempted on every subsequent flush,
- * driven by the writable notify) is what actually gets the FIN out — not a
- * harmless-redundant duplicate of xquic's own bookkeeping.
- *
- * Return (tcp_lane_flow_status_t): LIVE if the flow survives (AGAIN-pending
- * or fully done with nothing further to do here); non-LIVE if `f` was torn
- * down inside this call — ABORTED for a fatal send error
- * (mqvpn_tcp_lane_on_relay_error tcp_abort()ed the pcb; the lwIP frame at
- * the top of the chain must return ERR_ABRT) or GONE when both directions
- * just completed cleanly (tcp_lane_finish_clean_close — pcb gracefully
- * tcp_close()d, not freed, so ERR_OK stays correct). On any non-LIVE
- * status `f` must not be touched again by the caller (see
- * tcp_lane_uplink_flush below, which is exactly why this needs a return
- * value instead of the original void). */
+/* Inner FIN: once the queue is empty, send an empty H3 body with fin=1.
+ * tcp_fin_seen && !fin_sent_to_h3 is the pending state, retried by every
+ * flush; the retry is needed because xquic keeps nothing from a 1-RTT send
+ * that returned EAGAIN. Returns LIVE, ABORTED on a fatal error, or GONE if
+ * this completed a clean two-way close; on non-LIVE do not touch f. */
 static tcp_lane_flow_status_t
 tcp_lane_uplink_maybe_fin(mqvpn_tcp_flow_t *f)
 {
@@ -219,37 +184,23 @@ tcp_lane_uplink_maybe_fin(mqvpn_tcp_flow_t *f)
         return tcp_lane_gone_status(f);
     }
     if (r == MQVPN_TCP_LANE_H3_SEND_ERR) {
-        /* Fatal — mirror the general relay-error contract (full teardown,
-         * not just a state flip) rather than leaving the flow ACTIVE with a
-         * FIN that can now never be sent. */
         return mqvpn_tcp_lane_on_relay_error(f);
     }
     if (r >= 0) {
         f->fin_sent_to_h3 = 1;
         if (f->fin_received_from_h3) {
-            /* The downlink direction already forwarded
-             * its FIN to the pcb (tcp_shutdown succeeded) before this one
-             * completed — both directions are now cleanly closed. */
+            /* Downlink FIN already given to the pcb: both directions closed. */
             tcp_lane_finish_clean_close(f);
             return TCP_LANE_FLOW_GONE;
         }
     }
-    /* AGAIN: stays pending, retried on the next writable notify / flush. */
+    /* AGAIN: retried by the next flush. */
     return TCP_LANE_FLOW_LIVE;
 }
 
-/* Drain the uplink queue FIFO, stopping at the first EAGAIN/partial (later
- * entries MUST wait — ordering). Idempotent under repeated all-EAGAIN
- * writable notifies: nothing is popped until fully accepted, offsets only
- * advance. After a full drain, sends the pending H3 FIN (see above); then,
- * once the unsent backlog is below low-water, re-opens the lwIP receive
- * window withheld under backpressure.
- *
- * Return: LIVE if the flow survives; the teardown status otherwise (`f` is
- * freed — hands off). tcp_lane.c's on_lwip_recv (the peer-FIN branch) is
- * the one lwIP-invoked caller and translates ABORTED to ERR_ABRT; the
- * xquic-context callers (on_stream_established, on_h3_writable) ignore
- * the status. */
+/* Drain the uplink queue in order, stopping at the first backpressure.
+ * Then send a pending FIN, and below low-water re-open the withheld lwIP
+ * receive window. Returns LIVE, or a teardown status (do not touch f). */
 tcp_lane_flow_status_t
 tcp_lane_uplink_flush(mqvpn_tcp_flow_t *f)
 {
@@ -268,7 +219,7 @@ tcp_lane_uplink_flush(mqvpn_tcp_flow_t *f)
         f->uplink_queued_bytes -= ((uint32_t)off - n->offset);
         n->offset = (uint16_t)off;
         if (n->offset < n->p->tot_len) {
-            break; /* backpressure — retry from here on the next notify */
+            break; /* backpressure: resume here next time */
         }
         f->uplink_q_head = n->next;
         if (!f->uplink_q_head) {
@@ -295,18 +246,10 @@ tcp_lane_uplink_flush(mqvpn_tcp_flow_t *f)
     return tcp_lane_uplink_maybe_fin(f); /* LIVE, or torn down / clean-closed */
 }
 
-/* One lwIP data-arrival delivery (tcp_lane.c's on_lwip_recv dispatches here
- * for the p != NULL case, after confirming the flow is ACTIVE or
- * PENDING_STREAM). Takes ownership of p — including on the ABORTED paths
- * (freed before the teardown; on_lwip_recv's ERR_ABRT return is correct
- * despite the consumed pbuf, matching lwIP convention). Fast path: ACTIVE
- * with an empty queue -> hand straight to xquic. A non-empty queue forces
- * the stash path even when ACTIVE (FIFO ordering: new bytes must ride
- * behind the backlog). PENDING_STREAM always stashes (pre-2xx: nothing may
- * be sent yet).
- *
- * Return: LIVE, or ABORTED when a fatal send / queue-node alloc failure
- * tore the flow down (never GONE — no clean-close path runs here). */
+/* Relay one data pbuf from lwIP (flow is ACTIVE or PENDING_STREAM); takes
+ * ownership of p in all cases. Sends directly only when ACTIVE with an
+ * empty queue; otherwise queues behind the backlog (before the 2xx nothing
+ * may be sent). Returns LIVE, or ABORTED on a fatal error. */
 tcp_lane_flow_status_t
 tcp_lane_uplink_deliver(mqvpn_tcp_flow_t *f, struct pbuf *p)
 {
@@ -328,7 +271,7 @@ tcp_lane_uplink_deliver(mqvpn_tcp_flow_t *f, struct pbuf *p)
 
     if (off == tot) {
         pbuf_free(p);
-        tcp_lane_recved(f->pcb, tot); /* fully accepted — window re-opens */
+        tcp_lane_recved(f->pcb, tot);
         return TCP_LANE_FLOW_LIVE;
     }
 
@@ -344,13 +287,8 @@ tcp_lane_uplink_deliver(mqvpn_tcp_flow_t *f, struct pbuf *p)
         return mqvpn_tcp_lane_on_relay_error(f);
     }
 
-    /* recved-withholding policy (tcp_lane.h watermark comment):
-     *  - ACTIVE + anything queued  = xquic said EAGAIN/partial -> withhold
-     *    immediately (backpressure signal, no threshold);
-     *  - PENDING_STREAM            = no xquic signal exists yet -> buffer
-     *    freely up to high-water, withhold beyond it.
-     * Withheld deliveries accumulate in uplink_withheld_recved and are
-     * recved in one batch at the low-water resume in flush(). */
+    /* Withhold tcp_recved when ACTIVE (xquic pushed back) or, before the
+     * 2xx, above high-water. flush() releases it below low-water. */
     if (f->state == TCP_FLOW_ACTIVE ||
         tcp_lane_uplink_backlog(f) >= MQVPN_TCP_LANE_BP_HIGH_WATER) {
         f->uplink_withheld = 1;

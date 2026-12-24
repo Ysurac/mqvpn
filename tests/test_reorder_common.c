@@ -2,10 +2,9 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 /*
- * test_reorder_common.c — unit tests for the reorder foundation header:
- *   wire header codec (§8.2/§8.3, §7)
- *
- * Build: see CMakeLists.txt (test_reorder_common target)
+ * test_reorder_common.c — unit tests for reorder.h: the wire header codec,
+ * the 5-tuple flow key and parser, the config struct,
+ * mqvpn_parse_l3l4() and the advertise decision.
  */
 #include "reorder.h"
 #include "dgram_ctx.h"
@@ -46,7 +45,7 @@ static int g_pass = 0, g_fail = 0;
         }                                        \
     } while (0)
 
-/* ─────────────────────────── Task 1.1: wire codec ─────────────────────────── */
+/* ─────────────────────────── wire codec ─────────────────────────── */
 
 static void
 test_wire_roundtrip(void)
@@ -106,7 +105,7 @@ test_wire_decode_short(void)
     ASSERT_EQ_INT(rc, -1, "wire_decode_short rc");
 }
 
-/* ─────────────────────── Task 1.2: 5-tuple flow key ───────────────────────── */
+/* ─────────────────────── 5-tuple flow key ───────────────────────── */
 
 static mqvpn_flow_key_t
 make_v4_key(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t dport)
@@ -176,7 +175,7 @@ test_flowkey_hash_distinct(void)
                 "flowkey_hash same key different seeds differ");
 }
 
-/* ─────────────────────── Task 1.3: config struct ──────────────────────────── */
+/* ─────────────────────── config struct ──────────────────────────── */
 
 static void
 test_cfg_defaults(void)
@@ -227,7 +226,7 @@ test_cfg_validate_ok(void)
     ASSERT_EQ_INT(mqvpn_reorder_config_validate(&c), 0, "cfg validate default ok");
 }
 
-/* ──────────────── Task 2 (shared): inner-IP 5-tuple parser ─────────────────
+/* ──────────────── inner-IP 5-tuple parser ─────────────────
  *
  * mqvpn_reorder_parse_5tuple() lives in reorder.h and is used by both tx and rx,
  * so its unit tests live here with the other reorder.h coverage.
@@ -391,11 +390,10 @@ test_parse_v6_truncated_fails(void)
                   "parse v6 too short fails");
 }
 
-/* ──────────────── H1 Task 6: generalized L3/L4 parse verdict ────────────────
+/* ──────────────── generalized L3/L4 parse verdict ────────────────
  *
- * mqvpn_parse_l3l4() is the generalized walk behind mqvpn_reorder_parse_5tuple()
- * (which stays a contract-identical wrapper). The hybrid classifier consumes the
- * verdict directly.
+ * mqvpn_parse_l3l4() is the walk behind mqvpn_reorder_parse_5tuple() (a
+ * wrapper with the same contract); the hybrid classifier uses its verdict.
  */
 
 /* Build a minimal IPv4 TCP packet (20 IP + 20 TCP = 40 bytes). Distinct shape
@@ -551,7 +549,7 @@ test_parse_5tuple_wrapper_regression(void)
     ASSERT_EQ_INT(memcmp(&k, &direct, sizeof(k)), 0, "wrapper key byte-identical");
 }
 
-/* ─────────────────── §19: mqvpn-reorder header match ─────────────────── */
+/* ─────────────────── mqvpn-reorder header match ──────────────────────── */
 
 static void
 test_header_match_ok(void)
@@ -591,7 +589,7 @@ test_header_match_rejects(void)
     /* Wrong name. */
     ASSERT_EQ_INT(mqvpn_reorder_header_match("mqvpn-reordr", 12, "v2", 2), 0,
                   "header reject wrong name");
-    /* Uppercase name must NOT match (wire name is lowercase, §19.2). */
+    /* Uppercase name must NOT match (wire name is lowercase). */
     ASSERT_EQ_INT(mqvpn_reorder_header_match("MQVPN-REORDER", 13, "v2", 2), 0,
                   "header reject uppercase name");
     /* Length mismatch (prefix of value). */
@@ -602,9 +600,9 @@ test_header_match_rejects(void)
                   "header reject long name");
 }
 
-/* Codex review fix: a side must advertise mqvpn-reorder only when it can actually
- * RECEIVE reordered packets — reorder enabled AND the rx engine allocated. A NULL
- * engine that still advertised would make the peer stamp into a drop (blackhole). */
+/* Advertise mqvpn-reorder only when this side can receive reordered packets
+ * (reorder on and the rx engine allocated); otherwise the peer's stamped
+ * packets would all be dropped. */
 static void
 test_should_advertise(void)
 {

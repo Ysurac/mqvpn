@@ -197,7 +197,7 @@ make_dir_plain(const wchar_t *d, SECURITY_ATTRIBUTES *sa)
     return GetLastError() == ERROR_ALREADY_EXISTS ? 0 : -1;
 }
 
-/* D17: owner SYSTEM/Administrators, and every ACE an allow-full-control for
+/* Owner SYSTEM/Administrators, and every ACE an allow-full-control for
  * SYSTEM or Administrators. */
 static int
 dir_acl_ok(const wchar_t *dir)
@@ -301,7 +301,7 @@ ensure_parents(const wchar_t *wpath, char *errbuf, size_t errlen)
         free(dir);
         return 0;
     }
-    /* D10: only the default directory is DACL-managed. */
+    /* Only the default directory is DACL-managed. */
     if (cmp_endpoint_default(defu8, sizeof(defu8)) == 0 && (def = utf8_to_w(defu8))) {
         norm_slashes(def);
         if (strip_last(def)) is_default = _wcsicmp(def, dir) == 0;

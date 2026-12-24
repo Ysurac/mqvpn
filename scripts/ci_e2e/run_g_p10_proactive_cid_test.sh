@@ -181,13 +181,10 @@ run_one_scheduler() {
     # Allow ~2s for post-handshake proactive issuance + alt-path propagation.
     sleep 2
 
-    # Server emits MP NEW_CID per UNUSED path_id (G-P10). The server-side
-    # emission log in xqc_write_mp_new_conn_id_frame_to_packet
-    # (xqc_packet_out.c) format is:
-    #   |path_id:N|cid:<cid>|sr_token:<token>|seq_num:M
-    # path_id=0 is always issued (pre-G-P10 behaviour); G-P10 adds path_id>=1.
-    # Note: the client-side receipt log "|new_conn_id|<cid>|sr_token:..."
-    # does NOT carry path_id, so we must check server.log for emission.
+    # The server's MP NEW_CID log (xqc_write_mp_new_conn_id_frame_to_packet,
+    # xqc_packet_out.c) is "|path_id:N|cid:<cid>|sr_token:<token>|seq_num:M".
+    # path_id 0 is always issued; G-P10 adds path_id >= 1. The client's
+    # receipt log carries no path_id, so check server.log.
     local count
     count=$(grep -cE '\|path_id:[1-9][0-9]*\|cid:[0-9a-f]+\|sr_token:' "${WORK_DIR}/server.log" || true)
     echo "  observed server emissions for path_id>=1: ${count}"

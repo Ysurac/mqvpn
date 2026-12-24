@@ -6,13 +6,9 @@
  * bridge (mqvpn_platform_apply_client_config, src/platform/
  * client_config_bridge.c).
  *
- * The bridge replaced three per-platform copies of the same setter block.
- * This test pins the forwarding of every common field, so a knob added to
- * mqvpn_client_cfg_t but not to the bridge fails here instead of shipping
- * as a silently-dropped option (the Windows InitMaxPathId regression this
- * refactor descends from). Reaches the built config through
- * mqvpn_internal.h (links src/mqvpn_config.c, so the opaque struct is
- * visible) — same idiom as test_reorder_config.c.
+ * Pins the forwarding of every common field, so a knob added to
+ * mqvpn_client_cfg_t but not to the bridge fails here instead of being
+ * dropped silently. Reads the built config through mqvpn_internal.h.
  */
 #include "libmqvpn.h"
 #include "mqvpn_internal.h"

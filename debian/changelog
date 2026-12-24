@@ -1,3 +1,18 @@
+mqvpn (0.25.0+20261224-1) UNRELEASED; urgency=medium
+
+  * Merge upstream v0.25.0.
+  * feat(server): a server listening on [::] also takes IPv4 clients.
+  * fix: the datagram queue is limited by how long a packet waits (40 ms),
+    not by 256 KiB, so fast paths no longer drop a TCP flow's bursts.
+  * fix(conn): a connection can use path IDs up to 255 (was 128).
+  * fix(bind): a datagram the kernel drops on its way out (firewall, no
+    buffer) counts as lost instead of closing the connection.
+  * fix(server): an oversized CONNECT-IP capsule closes the connection, and
+    capsules of an unknown type are skipped whatever their length.
+  * fix(packaging): stop the mqvpn-client@ instances when mqvpn is removed.
+
+ -- mqvpn maintainers <maintainers@example.com>  Thu, 24 Dec 2026 08:11:36 +0100
+
 mqvpn (0.24.0+20261222-1) UNRELEASED; urgency=medium
 
   * feat(server): routed mode. "user_routes" (JSON) routes a router's

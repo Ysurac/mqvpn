@@ -14,10 +14,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DEST="${REPO_ROOT}/third_party/picoquic"
 PICOQUIC_URL="https://github.com/private-octopus/picoquic.git"
-# Pinned for reproducibility: picoquic e652e454 (v1.1.50.0), verified to build
-# picoquicdemo with BBR (-G bbr; -h lists bbr among the supported CCs and it is
-# the build default). BBR is a hard comparability invariant for the sweep — if a
-# future bump drops it, do NOT fall back to another congestion-control algorithm.
+# Pinned: picoquic e652e454 (v1.1.50.0), whose picoquicdemo has BBR (-G bbr).
+# The sweep's results depend on BBR: if a bump drops it, do not switch CCs.
 PICOQUIC_PIN="${PICOQUIC_PIN:-e652e454b40ff94d7a0372d537fdf176d55b61f1}"
 
 command -v cmake >/dev/null || { echo "cmake required" >&2; exit 1; }
@@ -29,10 +27,8 @@ fi
 git -C "${DEST}" fetch --tags origin
 git -C "${DEST}" checkout "${PICOQUIC_PIN}"
 
-# picoquic depends on picotls being BUILT as a sibling (../picotls); its CMake
-# FindPTLS looks for the libpicotls-* libraries there. picoquic ships
-# ci/build_picotls.sh which clones h2o/picotls into ../picotls and builds it.
-# Build picotls first (skip if already built), then build the picoquicdemo target.
+# picoquic's FindPTLS needs picotls built in ../picotls; picoquic's
+# ci/build_picotls.sh clones and builds it (skipped if already built).
 PICOTLS_DIR="${REPO_ROOT}/third_party/picotls"
 if [ ! -f "${PICOTLS_DIR}/libpicotls-core.a" ]; then
     ( cd "${DEST}" && ./ci/build_picotls.sh )

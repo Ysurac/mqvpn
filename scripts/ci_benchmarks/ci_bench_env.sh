@@ -118,19 +118,10 @@ ci_bench_cleanup_stale() {
 
 # ── Path B route to the server ──
 
-# Backup route on the client so Path B can carry traffic to the server
-# address even when Path A is down. metric 200 keeps it as a fallback under
-# normal conditions. It is also what the client's path re-add gate
-# (route_check.c, RTM_F_FIB_MATCH) requires: without a FIB route via B the
-# gate defers the re-add forever, even though a SO_BINDTODEVICE socket would
-# still send through the kernel's on-link fallback. A benchmark that faults
-# Path B must call this again on recovery.
-#
-# `replace`, not `add`: an admin down flushes every route through the link
-# while a carrier loss keeps them and only flags them linkdown, so `add`
-# would succeed in one case and fail with EEXIST in the other. `replace`
-# states the intent ("this route must exist now") for both, which is what
-# lets callers drop the `|| true` that would otherwise hide a real failure.
+# Route to the server address via Path B (metric 200, a fallback). The
+# client's re-add gate (route_check.c, RTM_F_FIB_MATCH) needs it, or Path B
+# never comes back after a fault. Call again on recovery. `replace`, not
+# `add`: admin down flushes the route but carrier loss keeps it.
 ci_bench_add_path_b_route() {
     ip netns exec "$NS_CLIENT" ip route replace "$IP_A_SUBNET" via "$IP_B_SERVER_ADDR" \
         dev "$VETH_B0" metric 200
@@ -168,13 +159,8 @@ ci_bench_setup_netns() {
     ip netns exec "$NS_CLIENT" ip link set lo up
     ip netns exec "$NS_SERVER" ip link set lo up
 
-    # IP forwarding + relax rp_filter so Path B can deliver packets destined
-    # to IP_A_SERVER_ADDR (which is owned by veth-a1) when they arrive on
-    # veth-b1. Without rp_filter=0, strict reverse-path checking drops them.
-    # Linux uses MAX(all, <iface>), so all/default alone don't lower the
-    # value of already-existing interfaces (default only applies to NEW
-    # interfaces). Set per-interface rp_filter=0 explicitly on every veth
-    # in both namespaces.
+    # rp_filter=0 so packets for IP_A_SERVER_ADDR may arrive on veth-b1. The
+    # kernel uses MAX(all, <iface>), so set it on every veth too.
     ip netns exec "$NS_SERVER" sysctl -w net.ipv4.ip_forward=1 >/dev/null
     for iface in all default lo "$VETH_A1" "$VETH_B1"; do
         ip netns exec "$NS_SERVER" \
@@ -185,11 +171,8 @@ ci_bench_setup_netns() {
             sysctl -w "net.ipv4.conf.${iface}.rp_filter=0" >/dev/null
     done
 
-    # Server address as /32 on lo, so the server accepts traffic for
-    # IP_A_SERVER_ADDR no matter which veth it arrives on (Path A or Path B).
-    # This is required for any scheduler that drives traffic out Path B
-    # toward the same server address (WLB cross-path packets, backup_fec
-    # repair symbols on STANDBY, failover after Path A loss).
+    # Server address as /32 on lo, so it is accepted on either veth (Path B
+    # traffic to the same server address).
     ip netns exec "$NS_SERVER" ip addr add "${IP_A_SERVER_ADDR}/32" dev lo
 
     ci_bench_add_path_b_route
@@ -197,9 +180,8 @@ ci_bench_setup_netns() {
     # Verify
     ip netns exec "$NS_CLIENT" ping -c 1 -W 1 "$IP_A_SERVER_ADDR" >/dev/null
     ip netns exec "$NS_CLIENT" ping -c 1 -W 1 "$IP_B_SERVER_ADDR" >/dev/null
-    # The exact FIB query the client's path re-add gate performs
-    # (src/platform/linux/route_check.c). A ping via B cannot tell the
-    # difference (the kernel's on-link fallback also answers), this can.
+    # The FIB query the re-add gate makes (src/platform/linux/route_check.c);
+    # a ping cannot tell, since the on-link fallback also answers.
     ip netns exec "$NS_CLIENT" ip route get "$IP_A_SERVER_ADDR" oif "$VETH_B0" fibmatch >/dev/null
 
     echo "OK: netns created"

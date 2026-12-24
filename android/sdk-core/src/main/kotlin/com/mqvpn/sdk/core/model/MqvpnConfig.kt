@@ -14,10 +14,9 @@ data class MqvpnConfig(
     /**
      * Bare host: a DNS name or an IP literal, no brackets, characters
      * 0x21-0x7E only, at most 253 characters after one trailing dot is
-     * stripped. No trailing dot on a literal (enforced by the verifier, not
-     * here). Anything the verifier rejects fails the TLS handshake as
-     * "invalid host"; [hostIdentifierError] catches the structural cases up
-     * front.
+     * stripped; no trailing dot on a literal. A name the certificate verifier
+     * rejects fails the TLS handshake as "invalid host"; [hostIdentifierError]
+     * catches the structural cases up front.
      */
     val serverAddress: String,
     val serverPort: Int = 443,
@@ -28,9 +27,8 @@ data class MqvpnConfig(
      * Skip server certificate verification (self-signed test servers only).
      * With `false` the certificate is verified against the device CA store and
      * the app's network security config, and must match [tlsServerName] (or
-     * [serverAddress]). With `true` the library logs
-     * "insecure=1 overrides the configured certificate verifier" once at
-     * client creation: expected, it means verification is off.
+     * [serverAddress]). With `true` the library logs "insecure=1 overrides the
+     * configured certificate verifier" once at client creation.
      */
     val insecure: Boolean = false,
     val multipathEnabled: Boolean = true,
@@ -40,11 +38,10 @@ data class MqvpnConfig(
     /** Congestion control for what this client sends; the server keeps its own for downloads. */
     val cc: CongestionControl = CongestionControl.BBR2,
     /**
-     * Minimum level of the library's log lines: this tunnel's own lines,
-     * delivered to `MqvpnVpnService.onLog`, and the lines the library writes
-     * process-wide, such as the UDP transport's and the reactor's, to logcat
-     * under the tag `mqvpn`. The process-wide threshold is set when a tunnel is
-     * created, so the tunnel created last decides it.
+     * Minimum level of the library's log lines: this tunnel's own (delivered
+     * to `MqvpnVpnService.onLog`) and the process-wide ones (the UDP transport,
+     * the reactor) in logcat under tag `mqvpn`. The process-wide level follows
+     * the tunnel created last.
      */
     val logLevel: LogLevel = LogLevel.INFO,
     val reconnect: Boolean = true,
@@ -72,13 +69,11 @@ data class MqvpnConfig(
      */
     val pathMtu: Int = 0,
     /**
-     * Discover the path MTU: packets start at a size every path carries and
-     * grow while larger probes get through, and go back down if the path
-     * gets smaller. The server must enable it too. Android sets the TUN MTU
-     * once, when the tunnel comes up, and keeps that value: normally 1280
-     * with this on (less on an IPv4-only tunnel over a path that carries
-     * less), below the roughly 1382 it gets with this off. The tunnel
-     * survives a path that gets smaller, but uploads do not use a larger
+     * Discover the path MTU: packets start at a size every path carries, grow
+     * while larger probes get through, and shrink if the path does. The server
+     * must enable it too. Android fixes the TUN MTU when the tunnel comes up:
+     * normally 1280 with this on (less on an IPv4-only tunnel over a smaller
+     * path), against roughly 1382 with it off. So uploads do not use a larger
      * discovered size.
      */
     val pmtud: Boolean = false,
@@ -157,10 +152,9 @@ data class MqvpnConfig(
     }
 
     /**
-     * Cheap pre-flight subset of the certificate verifier's host grammar (the
-     * full grammar lives in sdk-native and is not reachable from here). Null
-     * when both fields are non-empty, contain only characters 0x21-0x7E (no
-     * spaces), have no brackets, and are at most 253 characters after one
+     * Pre-flight subset of the certificate verifier's host grammar (the full
+     * one is in sdk-native). Null when both fields are non-empty, use only
+     * 0x21-0x7E, have no brackets, and are at most 253 characters after one
      * trailing dot; null does not guarantee the verifier accepts the name.
      */
     fun hostIdentifierError(): String? =

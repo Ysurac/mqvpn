@@ -6,62 +6,27 @@
 # Two checks guard the path_entry_t lifecycle fields; both always run.
 #
 # Check 1 - field writes.
-# Enforce spec §3.3 / §7.1: direct assignment to path_entry_t lifecycle
-# fields is only allowed inside src/path_state_machine.c (path_on_event
-# body + helpers) and at lines tagged with a trailing /* LINT-ALLOW */
-# comment. It scans the tracked .c and .h files under src/ and tests/ only.
-# formal/ is outside its scope on purpose: the oracle and the CBMC harness
-# build the concrete slots they feed to the FSM (oracle_abs.h's oracle_conc
-# assigns the lifecycle fields; the harness makes every field arbitrary),
-# which is not a way around the FSM. Check 2 still covers formal/.
-#
-# Fields (spec §3.3, also see path_entry_internal.h):
-#   state | transport_attached | transport_released | xquic_path_live
-#   xqc_path_id | recreate_after_us | recreate_retries | path_stable_since_us
-#
-# Pointer-name anchor (avoids `c->state` collision with mqvpn_client_t
-# connection state):
-#   p | pp | entry | path | primary
+# The path_entry_t lifecycle fields (FIELDS below, see path_entry_internal.h)
+# are assigned only in src/path_state_machine.c or on a line tagged
+# /* LINT-ALLOW */. Scans tracked .c/.h under src/ and tests/. formal/ is out
+# of scope: the oracle and the CBMC harness build concrete slots to feed the
+# FSM, which is not a way around it (Check 2 still covers formal/). The
+# pointer names (POINTERS) keep `c->state` of mqvpn_client_t out.
 #
 # Check 2 - include policy.
-# path_entry_t is defined only in src/path_entry_internal.h, and
-# src/path_state_machine.h includes that header, re-exporting it. A file
-# that cannot see path_entry_t cannot write its fields under any pointer
-# name, so only these files may #include the two headers directly
-# (INCLUDE_ALLOWLIST below):
-#   path_entry_internal.h  src/mqvpn_client.c, src/path_state_machine.h,
-#                          tests/test_path_state_machine.c
-#   path_state_machine.h   src/mqvpn_client.c, src/path_state_machine.c,
-#                          tests/test_path_state_machine.c,
-#                          formal/oracle/oracle_abs.h
-#   oracle_abs.h           tests/test_path_slot_oracle.c,
-#                          tests/test_path_slot_mbt.c,
-#                          formal/cbmc/harness_path_on_event.c
-#                          (the formal-verification harnesses reach the FSM
-#                          through oracle_abs.h only)
-#   mqvpn_client.c         tests/mbt_client_tu.c (the model-based test's
-#                          private copy of the client, against a fake xquic)
-# Every file the table names is guarded the same way, by basename, and may
-# be #included only where the table allows it. So #including any of those
-# .c files as a translation unit, which would smuggle the definition in, is
-# allowed nowhere but in the one row above, and a header added as an
-# includer needs rows of its own.
-# An allowlist entry that is not a tracked file is itself a violation: the
-# allowlist has to describe the tree. So is a guarded basename that no
-# tracked file bears, or renaming a guarded file would switch its guard off
-# without a word.
+# path_entry_t is defined in src/path_entry_internal.h and re-exported by
+# src/path_state_machine.h. A file that cannot see it cannot write its
+# fields, so INCLUDE_ALLOWLIST names the only files that may #include each
+# guarded file (the harnesses reach the FSM through oracle_abs.h;
+# tests/mbt_client_tu.c is the mbt test's copy of the client). Every name in
+# the table is guarded by basename, so the listed .c files cannot be
+# #included elsewhere. An allowlist entry that is not tracked, or a guarded
+# basename no tracked file bears (a rename), is also a violation.
 #
-# Scanned: every tracked *.c *.h *.cc *.cpp *.m *.mm file. An include is a
-# line starting with #include, #include_next or #import (blanks allowed
-# around the `#`) that names a guarded basename in "..." or <...>, with or
-# without a directory prefix such as ../src/. A comment line such as
-# ` * #include "x.h"` does not start with `#`, so it is not one. The check
-# is line-based, not a preprocessor: an include spelled through a macro, a
-# compiler -include flag, a copied struct definition, a backslash-separated
-# path ("..\src\path_entry_internal.h") or a case-variant spelling - the
-# last two compile only on Windows or a case-insensitive filesystem - gets
-# past it, and an include line inside #if 0 or a block comment still
-# counts.
+# Scans every tracked *.c *.h *.cc *.cpp *.m *.mm for lines starting with
+# #include, #include_next or #import naming a guarded basename. Line-based:
+# a macro include, -include flag, copied struct, backslash path or case
+# variant gets past it, and a line inside #if 0 still counts.
 #
 # Rollout (the combined result of both checks):
 #   LINT_MODE=warning (default) - exit 0 with the report on stdout
@@ -77,20 +42,16 @@ POINTERS='p|pp|entry|path|primary'
 # Match `PTR->FIELD <optional ws> = <NOT another =>` - rejects `==` comparisons.
 PATTERN="($POINTERS)->($FIELDS)[[:space:]]*=[^=]"
 
-# Files / scopes exempt because they are the FSM module itself or use a
-# different struct (xqc_path_metrics_t in server). The platform layers are
-# scanned: their path slot (platform_path_t) has no field named like a
-# lifecycle field.
+# The FSM module itself, and the server, whose path struct is different. The
+# platform layers are scanned (platform_path_t has no such field names).
 EXCLUDED_FILES='
 src/path_state_machine.c
 src/path_entry_internal.h
 src/mqvpn_server.c
 '
 
-# Check 2: a guarded header, then one file allowed to #include it directly,
-# per line. This table is the only source: every file it names is guarded,
-# by basename (column 1 is only ever read as a basename, however it is
-# written), so the .c files (never listed first) may be #included nowhere.
+# Check 2: per line, a guarded file and one file allowed to #include it. The
+# only source of the guarded set (every name, by basename).
 INCLUDE_ALLOWLIST='
 path_entry_internal.h src/mqvpn_client.c
 path_entry_internal.h src/path_state_machine.h
@@ -113,9 +74,7 @@ INCLUDE_PATTERN="^[[:space:]]*#[[:space:]]*(include|include_next|import)[[:space
 
 cd "$REPO_ROOT"
 
-# Build the list of candidate files via `git ls-files`. Need BOTH top-level
-# (`src/*.c`) AND subtree (`src/**/*.c`) globs - git ls-files does not
-# expand `**` to match the parent directory itself.
+# Both `src/*.c` and `src/**/*.c`: `**` does not match the top directory.
 files=$(git ls-files \
         'src/*.c' 'src/*.h' 'src/**/*.c' 'src/**/*.h' \
         'tests/*.c' 'tests/*.h' 'tests/**/*.c' 'tests/**/*.h' \
@@ -126,10 +85,8 @@ violations=$(printf '%s\n' "$files" \
     | grep -vF "LINT-ALLOW" \
     || true)
 
-# Check 2. -o prints just the matched `#include "dir/name"`, so the guarded
-# basename is what follows the last /, " or < once the closing delimiter is
-# dropped. The allowed list a report prints is the list the file is checked
-# against; column 1 is compared by basename, as GUARDED reads it.
+# Check 2. -o prints just `#include "dir/name"`: the basename follows the last
+# /, " or < once the closing delimiter is dropped.
 include_violations=
 hits=$(git ls-files -z '*.c' '*.h' '*.cc' '*.cpp' '*.m' '*.mm' \
     | xargs -0 -r grep -nHoE "$INCLUDE_PATTERN" \

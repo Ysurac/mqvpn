@@ -8,11 +8,10 @@ plugins {
 android {
     namespace = "com.mqvpn.sdk.native_"
     compileSdk = 37
-    // Pin the NDK used for the JNI wrapper build. Without this, AGP falls
-    // back to its bundled default, which breaks environments that provision
-    // a specific NDK via ndk.dir (e.g. the F-Droid buildserver). Keep in
-    // sync with the app and sdk-core modules' ndkVersion and with `ndk:` in
-    // fdroiddata's metadata/org.mqvpn.app.yml (named after the application ID).
+    // Pinned: AGP's bundled default breaks builds that provision one NDK via
+    // ndk.dir (the F-Droid buildserver). Keep in sync with the app and
+    // sdk-core ndkVersion and with `ndk:` in fdroiddata's
+    // metadata/org.mqvpn.app.yml.
     ndkVersion = "30.0.16248370"
 
     defaultConfig {
@@ -22,23 +21,18 @@ android {
 
         externalNativeBuild {
             cmake {
-                // Reproducible-build hygiene for the JNI wrapper: strip the
-                // checkout path from __FILE__/debug info, and drop the linker
-                // build-id (it hashes pre-strip debug info, which embeds
-                // paths). Together with the -ffile-prefix-map flags in
-                // scripts/build_android.sh this makes the APK byte-identical
-                // across build directories.
+                // Reproducible build: strip the checkout path, and drop the
+                // build-id (it hashes path-bearing debug info). With
+                // scripts/build_android.sh's prefix maps the APK is
+                // byte-identical across build directories.
                 cFlags("-ffile-prefix-map=${rootProject.projectDir.parentFile}=/mqvpn")
                 arguments("-DCMAKE_SHARED_LINKER_FLAGS=-Wl,--build-id=none")
             }
         }
 
         ndk {
-            // Only ABIs with prebuilt .a files (build_android.sh output).
-            // Default stays arm64-v8a (release / F-Droid unchanged). The
-            // emulator CI job overrides with -PmqvpnAbiFilters=x86_64 after
-            // building x86_64 prebuilts, so connectedAndroidTest can run on
-            // a GitHub-hosted x86_64 emulator.
+            // Only ABIs with prebuilt .a files (build_android.sh). Default
+            // arm64-v8a; the emulator CI job passes -PmqvpnAbiFilters=x86_64.
             val abis = (project.findProperty("mqvpnAbiFilters") as String?)
                 ?.split(',')?.map { it.trim() } ?: listOf("arm64-v8a")
             abiFilters += abis
@@ -87,11 +81,8 @@ val certFixturesForUnitTest = layout.buildDirectory.dir("generated/certFixtures/
 val certFixturesForAndroidTest = layout.buildDirectory.dir("generated/certFixtures/androidTest")
 val certRootResForAndroidTest = layout.buildDirectory.dir("generated/certFixtures/androidTestRes")
 
-// AGP 9's source-set decorator (DefaultAndroidLibrarySourceSet_Decorated)
-// cannot be cast back to AndroidLibrarySourceSet when a generated directory
-// is attached via `android.sourceSets…srcDir(...)` — that form throws a
-// ClassCastException at configuration time. Use the variant API instead: a
-// task with a DirectoryProperty output, wired via addGeneratedSourceDirectory.
+// Wired through the variant API: on AGP 9 `android.sourceSets…srcDir(...)`
+// with a generated directory throws ClassCastException at configuration time.
 abstract class CopyCertFixtures @javax.inject.Inject constructor(private val fs: FileSystemOperations) : DefaultTask() {
     @get:InputFiles abstract val sources: ConfigurableFileCollection
     /** Single-file sources only: rename applies to every copied file. */

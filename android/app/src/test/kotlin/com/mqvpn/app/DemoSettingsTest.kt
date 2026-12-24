@@ -248,6 +248,21 @@ class DemoSettingsTest {
     fun `toMqvpnConfig leaves dnsServers at the MqvpnConfig default`() {
         val settings = DemoSettings()
         assertEquals(MqvpnConfig(serverAddress = "x", authKey = "y").dnsServers, settings.toMqvpnConfig().dnsServers)
+        assertEquals(settings.toMqvpnConfig().dnsServers, DemoSettings(dnsServers = " , ").toMqvpnConfig().dnsServers)
+    }
+
+    @Test
+    fun `dnsServers reach the config in order`() {
+        val s = DemoSettings(serverAddress = "h", dnsServers = " 2620:fe::fe,9.9.9.9 ")
+        assertTrue(s.isValid())
+        assertEquals(listOf("2620:fe::fe", "9.9.9.9"), s.toMqvpnConfig().dnsServers)
+    }
+
+    @Test
+    fun `invalid dnsServers never fall back to the default`() {
+        val s = DemoSettings(serverAddress = "h", dnsServers = "9.9.9.9, dns.example")
+        assertFalse(s.isValid())
+        assertThrows(IllegalArgumentException::class.java) { s.toMqvpnConfig() }
     }
 
     @Test

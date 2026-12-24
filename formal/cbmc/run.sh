@@ -13,9 +13,7 @@
 # PATH=<dir>/usr/bin:$PATH). CBMC 6 enables more checks by default, so its
 # property count differs.
 #
-# NDEBUG must NOT be defined: it removes every assert(), those of
-# path_invariant_check() and the harnesses' own, and they are the proof
-# obligations here.
+# NDEBUG must NOT be defined (see the canary below).
 # The unwind bound covers the longest loop, the PRE_SET membership scan
 # (PATH_SLOT_ORACLE_N_PRE iterations, 196 today); --unwinding-assertions
 # proves it is enough. When the table grows, raise --unwind above

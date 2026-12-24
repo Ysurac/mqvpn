@@ -92,9 +92,8 @@ main(void)
     CHECK(mgmt_win_utf8_to_wide("\xe6\x97", w, IF_MAX_STRING_SIZE + 1) == -1);
     CHECK(mgmt_win_utf8_to_wide("Ethernet", w, 0) == -1);
 
-    /* An 11-character name is 33 bytes of UTF-8; it once fitted the 32-byte
-     * name buffers only after conversion to CP932. It is now taken as UTF-8 on
-     * any code page: 11 characters and the NUL, not one unit less. */
+    /* An 11-character name is 33 bytes of UTF-8, more than a 32-byte name
+     * buffer: converted straight from UTF-8 it needs 11 units plus the NUL. */
     const char *name =
         "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\xe3\x81\xae"
         "\xe3\x83\x8d\xe3\x83\x83\xe3\x83\x88\xe3\x83\xaf"

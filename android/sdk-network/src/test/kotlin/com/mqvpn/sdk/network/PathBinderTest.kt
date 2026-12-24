@@ -16,12 +16,9 @@ import org.robolectric.Shadows
 import org.robolectric.shadows.ShadowConnectivityManager
 
 /**
- * NetworkSelector unit tests + PathBinder structural validation.
- *
- * PathBinder.bindAndDetachUdp() uses Android-internal
- * DatagramSocket.getFileDescriptor$() via ParcelFileDescriptor.fromDatagramSocket().
- * This API is not available in Robolectric JVM, so FD-level tests
- * (bind, dup, detach, leak detection) require instrumented androidTest.
+ * NetworkSelector unit tests + PathBinder structural checks. fd-level
+ * PathBinder tests need a device: ParcelFileDescriptor.fromDatagramSocket()
+ * is not available under Robolectric.
  */
 @RunWith(RobolectricTestRunner::class)
 class PathBinderTest {

@@ -7,12 +7,7 @@ import com.mqvpn.sdk.core.model.MqvpnConfig
 import com.mqvpn.sdk.core.model.MqvpnLink
 import com.mqvpn.sdk.network.PathType
 
-/**
- * Plain, persistable settings model backing the demo app's settings screen.
- * No Android imports: defaults, tolerant enum decode, port-text parsing,
- * and validation are all pure functions so they can be unit tested without
- * an Android runtime.
- */
+/** Persisted settings of the demo app. No Android imports, so defaults and validation are JVM-testable. */
 data class DemoSettings(
     val serverAddress: String = "",
     val serverPort: Int = 443,
@@ -43,6 +38,8 @@ data class DemoSettings(
     val serverPin: String = "",
     /** Find the packet size each connection carries; the server must enable it too. */
     val pmtud: Boolean = false,
+    /** The tunnel's DNS servers as typed, comma-separated; blank = the [MqvpnConfig] default. */
+    val dnsServers: String = "",
 ) {
     enum class SchedulerChoice { DEFAULT, MIN_RTT, WLB, FAILOVER }
 
@@ -92,7 +89,8 @@ data class DemoSettings(
             "Redundant Ports is not a valid port list"
         }
         require(serverPin.isEmpty() || !insecure) { "A pinned server cannot also trust any certificate" }
-        return MqvpnConfig(
+        val dns = requireNotNull(DnsServersField.parse(dnsServers)) { "DNS servers is not a valid address list" }
+        val config = MqvpnConfig(
             serverAddress = serverAddress.trim(),
             serverPort = serverPort,
             tlsServerName = tlsServerName.trim().ifEmpty { null },
@@ -126,6 +124,7 @@ data class DemoSettings(
             // bbr2 slows a path down after random losses, which can leave it too slow for its full copy.
             cc = if (redundantEnabled) MqvpnConfig.CongestionControl.BBR else MqvpnConfig.CongestionControl.BBR2,
         )
+        return if (dns.isEmpty()) config else config.copy(dnsServers = dns)
     }
 
     fun hostValid(): Boolean = serverAddress.trim().isNotBlank()
@@ -134,20 +133,16 @@ data class DemoSettings(
 
     fun reorderPortsValid(): Boolean = !reorderEnabled || parsedReorderPorts().isNotEmpty()
 
+    fun dnsServersValid(): Boolean = DnsServersField.parse(dnsServers) != null
+
     /** With every transport off no path is admitted and the tunnel never connects. */
     fun pathPolicyValid(): Boolean = pathWifi || pathCellular || pathEthernet || bluetoothPathEnabled
 
     fun isValid(): Boolean = hostValid() && portValid() && reorderPortsValid() &&
-        (!redundantEnabled || redundantPortsValid()) && pathPolicyValid()
+        (!redundantEnabled || redundantPortsValid()) && dnsServersValid() && pathPolicyValid()
 
     companion object {
-        /**
-         * Upper bound on distinct reorder ports the platform layer honors.
-         * Mirrors `MQVPN_REORDER_MAX_RULES` in
-         * `android/sdk-core/src/main/kotlin/com/mqvpn/sdk/core/internal/ReorderPlan.kt`
-         * (and `src/reorder.h`) — keep in sync by hand; grep for
-         * `MQVPN_REORDER_MAX_RULES` if either side changes.
-         */
+        /** Distinct reorder ports the SDK honors; mirrors `MQVPN_REORDER_MAX_RULES` (sdk-core ReorderPlan.kt, src/reorder.h). */
         const val MAX_REORDER_PORTS = 16
 
         /** Mirrors `MQVPN_REDUNDANT_MAX_PORTS` in libmqvpn. */

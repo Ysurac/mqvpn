@@ -25,10 +25,7 @@
 #include "addr_pool.h"
 #include "libmqvpn.h"
 
-/* Forward-decl so consumers that only want CTRL_MAX_RESP_BYTES (e.g.
- * a standalone test or tool) don't transitively pull libevent
- * headers. The control_socket.c implementation itself includes
- * <event2/event.h> directly. */
+/* Forward-declared so users of CTRL_MAX_RESP_BYTES need no libevent headers. */
 struct event_base;
 
 /* Maximum response size: 512 bytes per (client, path) pair. Worst-case
@@ -41,11 +38,8 @@ struct event_base;
 
 typedef struct ctrl_socket_s ctrl_socket_t;
 
-/* Receive-side UDP offload counters are owned by the platform's transport
- * ctx (mqvpn_bind_posix), so the control socket asks for them at request
- * time through this getter instead of borrowing pointers. rx_ctx is
- * opaque; fn may be NULL (reported as 0). No synchronization: the getter
- * runs on the same libevent loop as the RX path. */
+/* Reads the RX offload counters, owned by the platform's transport ctx, at
+ * request time. Runs on the RX path's loop, so no locking. */
 typedef void (*ctrl_rx_stats_fn)(void *rx_ctx, uint64_t *receives, uint64_t *datagrams,
                                  uint64_t *queue_drops);
 

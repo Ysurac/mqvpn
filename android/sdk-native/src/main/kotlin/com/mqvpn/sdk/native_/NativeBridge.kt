@@ -6,22 +6,15 @@
 package com.mqvpn.sdk.native_
 
 /**
- * JNI bridge to libmqvpn C library.
+ * JNI bridge to libmqvpn (mqvpn_jni.c). Internal API: use sdk-core instead.
  *
- * All methods map directly to C functions in mqvpn_jni.c.
- * This is an internal API — use sdk-core's public classes instead.
+ * Threads: every client and reactor method runs on the engine thread (the
+ * MqvpnPoller thread), except [reactorNew] (main thread, before that thread
+ * exists) and [reactorWake] / [closeFd] (any thread).
  *
- * Thread safety: every client and reactor method (clientConnect, clientTick,
- * reactorWait, reactorAddPath, reactorFree, ...) must be called from the
- * engine thread (the MqvpnPoller thread), with three exceptions: [reactorNew]
- * runs before that thread exists (the service creates the reactor on the main
- * thread, in onCreate), and [reactorWake] and [closeFd] may be called from
- * any thread.
- *
- * Transport (ABI 3): the library owns no socket. Kotlin creates and closes
- * the path fds; the reactor (reactorNew) wraps each one in the bundled POSIX
- * bind and polls/drains them on the engine thread inside [reactorWait].
- * No datagram crosses JNI.
+ * Transport (ABI 3): Kotlin creates and closes the path fds; the reactor
+ * wraps each in the bundled POSIX bind and polls/drains them inside
+ * [reactorWait]. No datagram crosses JNI.
  */
 object NativeBridge {
 
@@ -66,26 +59,21 @@ object NativeBridge {
 
     /**
      * mqvpn_config_set_log_level(cfg, level: 0=DEBUG..3=ERROR). On success it
-     * also stores the process-wide threshold of the library's global log lines
-     * (such as the UDP transport's and the reactor's, in logcat under tag
-     * "mqvpn"), which outlives [configFree]: the last successful call decides
-     * it, so with two tunnels the one created last does.
+     * also sets the process-wide level of the library lines that belong to no
+     * client (logcat tag "mqvpn"); the last successful call wins.
      */
     external fun configSetLogLevel(cfg: Long, level: Int): Int
 
     /** mqvpn_config_set_multipath(cfg, enable) */
     external fun configSetMultipath(cfg: Long, enable: Boolean): Int
 
-    /**
-     * Inject CLOCK_BOOTTIME as the time source.
-     * CLOCK_BOOTTIME survives Android Doze (unlike CLOCK_MONOTONIC).
-     */
+    /** Use CLOCK_BOOTTIME as the time source: it keeps counting during Doze, CLOCK_MONOTONIC does not. */
     external fun configSetAndroidClock(cfg: Long): Int
 
-    /** mqvpn_config_set_platform_caps(cfg, caps) — Phase 4, reserved */
+    /** mqvpn_config_set_platform_caps(cfg, caps) — reserved, no-op */
     external fun configSetPlatformCaps(cfg: Long, caps: Int): Int
 
-    /** mqvpn_config_set_execution_profile(cfg, profile) — Phase 4, reserved */
+    /** mqvpn_config_set_execution_profile(cfg, profile) — reserved, no-op */
     external fun configSetExecutionProfile(cfg: Long, profile: Int): Int
 
     /** mqvpn_config_set_reconnect(cfg, enable, intervalSec) */
@@ -116,9 +104,9 @@ object NativeBridge {
     external fun configSetHybridTcpMode(cfg: Long, mode: Int): Int
 
     /**
-     * mqvpn_client_get_reorder_stats(client) → LongArray:
+     * mqvpn_client_get_reorder_stats(client) → LongArray (19):
      * [deliveredCount, gapCount, gapFilledCount, gapTimeoutCount,
-     *  ackDemoteCount, p50Ms, p99Ms]
+     *  ackDemoteCount, p50Ms, p99Ms, residence_bucket[0..11]]
      */
     external fun getReorderStats(client: Long): LongArray?
 
@@ -132,8 +120,8 @@ object NativeBridge {
 
     /**
      * mqvpn_client_new(cfg, callbacks, user_ctx) → client pointer (long).
-     * [callbackObj] receives JNI upcalls (tunnelConfigReady, stateChanged, log, etc.).
-     * A GlobalRef is created for callbackObj; it is released in reactorClientDestroy.
+     * [callbackObj] receives the JNI upcalls; it is held by a GlobalRef until
+     * [reactorClientDestroy].
      */
     external fun clientNew(cfg: Long, callbackObj: Any): Long
 
@@ -146,8 +134,7 @@ object NativeBridge {
     external fun clientDisconnect(client: Long): Int
 
     /**
-     * mqvpn_client_set_server_addr(client, host, port).
-     * Resolves host:port and sets peer address on the client.
+     * mqvpn_client_set_server_addr(client, host, port): resolves host:port.
      * Must be called before clientConnect().
      */
     external fun clientSetServerAddr(client: Long, host: String, port: Int): Int
@@ -216,21 +203,19 @@ object NativeBridge {
     external fun reactorPathReleased(reactor: Long, client: Long, pathHandle: Long): Int
 
     /**
-     * Makes [tunFd] (the VpnService TUN) the client's TUN, in place of the
-     * current one if there is one: the reactor switches it to non-blocking,
-     * reads it inside [reactorWait], writes the packets for the device to
-     * it, and tells the library the TUN is active. The caller keeps owning
-     * the fd; it closes a replaced one after this returns, and the last one
-     * after [reactorClientDestroy]. 0, or -1 (MQVPN_ERR_INVALID_ARG) if the
-     * fd is not open (the current TUN is then kept).
+     * Makes [tunFd] the client's TUN, replacing the current one: the reactor
+     * sets it non-blocking, reads it in [reactorWait], writes to it, and tells
+     * the library the TUN is active. The caller keeps owning the fd: it closes
+     * a replaced one after this returns and the last one after
+     * [reactorClientDestroy]. 0, or -1 (MQVPN_ERR_INVALID_ARG) if the fd is
+     * not open (the current TUN is kept).
      */
     external fun reactorSetTun(reactor: Long, client: Long, tunFd: Int): Int
 
     /**
-     * Whole-client teardown: stop polling, harvest RX totals,
-     * mqvpn_client_destroy() (finalises every attached bind ctx), forget the
-     * table and the TUN, release the callback GlobalRef. Close the path fds
-     * and the TUN AFTER this. The [client] handle is invalid afterwards.
+     * The only destroy entry point: stops polling, mqvpn_client_destroy(),
+     * forgets the paths and the TUN, releases the callback GlobalRef. Close
+     * the path fds and the TUN after this; [client] is invalid afterwards.
      */
     external fun reactorClientDestroy(reactor: Long, client: Long)
 
@@ -241,11 +226,11 @@ object NativeBridge {
     const val REACTOR_POISONED: Int = -100
 
     /**
-     * close(2) on a path fd the SDK owns → 0, or the errno. An untagged close,
-     * like the Os.close() it replaces: an fd something else already closed
-     * gives EBADF (while its number is unused), where
-     * ParcelFileDescriptor.adoptFd(fd).close() would abort the process on
-     * API 30+ (fdsan double close). Any thread.
+     * close(2) on a path fd the SDK owns → 0, or the errno. Untagged on
+     * purpose: an fd already closed elsewhere gives EBADF (while its number
+     * is unused), where
+     * ParcelFileDescriptor.adoptFd(fd).close() would abort on API 30+ (fdsan).
+     * Any thread.
      */
     external fun closeFd(fd: Int): Int
 

@@ -3,7 +3,6 @@
 
 /*
  * dns_common.c — portable DNS/sockaddr helpers shared by all POSIX platforms
- * (split from linux/dns.c)
  */
 #include "dns.h"
 #include "log.h"

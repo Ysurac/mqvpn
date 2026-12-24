@@ -17,19 +17,13 @@ import com.mqvpn.sdk.core.model.VpnStats
 import com.mqvpn.sdk.native_.NativeBridge
 
 /**
- * libmqvpn client engine wrapper.
- *
- * All methods must be called from the engine thread (single-thread guarantee).
+ * libmqvpn client engine wrapper. Engine thread only.
  *
  * Paths and the TUN go through the executor-owned native reactor
- * ([reactorHandle]): it wraps each path fd in the bundled POSIX bind, polls
- * and drains the paths and the TUN on the engine thread, and runs the
- * release/destroy composites.
+ * ([reactorHandle]), which polls and drains them on the engine thread.
  *
- * After [destroy] the client handle is 0 and every method returns an error
- * (or an empty result) WITHOUT a JNI call: a task queued behind the cleanup
- * that destroyed the client (a path event, for instance) must never reach a
- * freed pointer. Engine thread only, so the check is race-free.
+ * After [destroy] every method returns an error or an empty result without a
+ * JNI call, so a task queued behind the teardown never reaches a freed client.
  */
 class MqvpnTunnel internal constructor(
     clientHandle: Long,
@@ -158,10 +152,9 @@ class MqvpnTunnel internal constructor(
     // --- Cleanup ---
 
     /**
-     * Whole-client teardown through the reactor (stop polling, harvest,
-     * mqvpn_client_destroy, forget the table). The handle is zeroed FIRST so
-     * a later task on the engine thread sees a destroyed tunnel. Idempotent.
-     * The caller closes the path fds and the TUN after this returns.
+     * Whole-client teardown through the reactor. Idempotent; the handle is
+     * zeroed first so later tasks see a destroyed tunnel. The caller closes
+     * the path fds and the TUN after this returns.
      */
     fun destroy() {
         val h = clientHandle
@@ -202,11 +195,11 @@ class MqvpnTunnel internal constructor(
 
         /** Validates [config] and returns a filled native config handle the caller owns (configFree). Throws IllegalArgumentException. */
         internal fun buildNativeConfig(config: MqvpnConfig): Long {
-            // Also guards startTunnel callers that bypass MqvpnManager.connect() (restored-config
-            // path); note the service executor only logs a throw here.
+            // Also guards callers that bypass MqvpnManager.connect() (restored
+            // config); the service executor only logs a throw here.
             config.hostIdentifierError()?.let { throw IllegalArgumentException(it) }
-            // the native setter refuses anything else, and a tunnel with the
-            // default size instead would not be what was asked for
+            // the native setter refuses other values; do not silently fall back
+            // to the default
             require(config.pathMtu == 0 || config.pathMtu in 1280..9000) {
                 "pathMtu must be 0 or 1280-9000, not ${config.pathMtu}"
             }

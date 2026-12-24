@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 mp0rta and mqvpn contributors
-# ci_bench_flow_scaling.sh — CI flow scaling benchmark
+# bench_flow_scaling.sh — WLB vs MinRTT across parallel stream counts
 #
 # Tests all schedulers (minrtt, wlb, backup, backup_fec, rap) with varying
 # parallel stream counts on asymmetric paths.
@@ -21,7 +21,7 @@
 #
 # Output: ci_bench_results/flow_scaling_<timestamp>.json
 #
-# Usage: sudo ./ci_bench_flow_scaling.sh [path-to-mqvpn-binary]
+# Usage: sudo ./bench_flow_scaling.sh [path-to-mqvpn-binary]
 
 set -euo pipefail
 

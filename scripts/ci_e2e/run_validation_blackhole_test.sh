@@ -4,43 +4,25 @@
 # run_validation_blackhole_test.sh — E2E test for PATH_CHALLENGE black-hole
 # abandon + recovery.
 #
-# Testing principle: idle recovery.
-#   No iperf/ping runs during the fault + recovery phases. Background
-#   socket reads would drive the xquic engine and mask a missing tick()
-#   wake-up (that masking hid a 13s recovery latency for months), so the
-#   recovery-latency assertions below depend on the tunnel staying idle.
+# Idle recovery: no iperf/ping during the fault and recovery phases.
+# Background socket reads would drive the xquic engine and hide a missing
+# tick() wake-up, so the latency assertions need an idle tunnel.
 #
-# Companion to run_admin_down_test.sh (which exercises the admin-down/up
-# drop + address-gated re-add contract). This test instead verifies what
-# happens when a re-added path's validation traffic is silently dropped:
+# A re-added path whose validation is black-holed must not stay VALIDATING
+# forever. xquic retransmits PATH_CHALLENGE in PTO probes and, at the
+# validation deadline (3 x the larger PTO, RFC 9000 Section 8.2.4), abandons
+# the path with a WARN containing "G-P3 validation timeout". The FSM moves
+# the slot VALIDATING -> CREATE_WAIT (reason=XQUIC_REMOVED) and schedules a
+# backoff retry; once the black hole is gone, a retry re-validates the path.
 #
-#   - A black-holed PATH_CHALLENGE must NOT wedge the path in VALIDATING
-#     forever. xquic retransmits the challenge in PTO probes and, at the
-#     validation deadline (three times the larger PTO, RFC 9000 Section
-#     8.2.4), abandons the path with a WARN containing
-#     "G-P3 validation timeout". The mqvpn FSM then transitions the slot
-#     VALIDATING -> CREATE_WAIT (reason=XQUIC_REMOVED) and schedules a
-#     backoff retry.
-#   - When the black hole is later removed, one of the backoff retries
-#     re-validates the path and it returns to ACTIVE/STANDBY.
+# The black hole drops what the server sends out Path A (`tc netem loss
+# 100%`), so PATH_CHALLENGE arrives but PATH_RESPONSE never returns, as with
+# a broken NAT. netem drops after the write succeeded, like a lossy wire; an
+# iptables OUTPUT DROP fails sendto() with EPERM instead (see
+# run_send_drop_test.sh).
 #
-# The black hole is installed on the SERVER side (silently drop everything
-# the server would send back out Path A's interface), so the client's
-# PATH_CHALLENGE reaches the server but the PATH_RESPONSE never returns —
-# exactly the asymmetric black hole a broken NAT / firewall produces.
-#
-# Implemented with `tc qdisc ... netem loss 100%`, not iptables OUTPUT
-# DROP: iptables rejects the packet at the socket layer, so the server's
-# sendto() gets EPERM and the server itself abandons the path on the
-# write error — that's a loud failure, not the silent black hole this
-# test needs. netem drops the packet after the socket write already
-# succeeded, which is indistinguishable from the wire actually eating it.
-#
-# A fresh validation cycle on Path A is forced with a local
-# down/up of the client interface WITHOUT flushing the address: the
-# address persists, so the re-add fires promptly at link-up (its address
-# gate is already satisfied) and the new path's PATH_CHALLENGE goes
-# straight into the black hole.
+# A client link down/up without an address flush forces a new validation:
+# the address gate is already met, so the re-add fires at link-up.
 #
 # Topology (dual-path multipath):
 #   vpn-client-vb                 vpn-server-vb
@@ -256,19 +238,15 @@ echo "OK: dual-path active"
 #  Black-hole Path A, then force a fresh validation cycle
 # =================================================================
 #
-# Drop everything the SERVER would send back out Path A's interface.
-# The client's PATH_CHALLENGE still reaches the server, but the
-# PATH_RESPONSE never returns — an asymmetric validation black hole.
+# Drop everything the server sends out Path A's interface.
 
 echo ""
 echo "=== Installing black hole: drop server->client on Path A (${VETH_A1}) ==="
 ip netns exec "$NS_SERVER" tc qdisc add dev "$VETH_A1" root netem loss 100%
 echo "OK: black hole installed"
 
-# Force a fresh validation cycle on Path A by bouncing the client
-# interface. The address is deliberately NOT flushed, so the re-add
-# fires promptly at link-up and the new PATH_CHALLENGE hits the black
-# hole immediately.
+# Bounce the client interface, address kept, so the re-add's
+# PATH_CHALLENGE goes straight into the black hole.
 echo ""
 echo "=== Forcing fresh validation on Path A (link down/up, address kept) ==="
 ip netns exec "$NS_CLIENT" ip link set "$VETH_A0" down
@@ -292,21 +270,16 @@ if ! wait_for_log_after "${WORK_DIR}/client.log" \
 fi
 echo "OK: black-holed challenge abandoned with G-P3 validation timeout"
 
-# Locate the first G-P3 line: the CREATE_WAIT check is anchored there
-# (only the abandon-driven transition may satisfy it), and assertion 2
-# counts the challenge sends leading up to it.
+# The CREATE_WAIT check is anchored at the first G-P3 line (only the
+# abandon may satisfy it); assertion 2 counts the sends before it.
 GP3_REL=$(tail -n "+$((LINKUP_MARK + 1))" "${WORK_DIR}/client.log" \
     | grep -nE "G-P3 validation timeout" | head -1 | cut -d: -f1)
 GP3_LINE=$((LINKUP_MARK + GP3_REL))
 GP3_PATH_ID=$(sed -n "${GP3_LINE}p" "${WORK_DIR}/client.log" \
     | sed -nE 's/.*G-P3 validation timeout\|path_id:([0-9]+)\|.*/\1/p')
 
-# 30s, not 10s: the abandon now arms a draining backstop (xquic fix N3)
-# before CLOSING -> CLOSED -> path_removed_notify fires. The backstop is
-# 3x the remaining ACTIVE path's un-backed-off PTO (xqc_conn_get_max_pto
-# skips the CLOSING path and applies no backoff) — typically well under
-# 1s in this topology. The 30s window is deliberate slack, not an
-# expected latency.
+# 30s is slack: after the abandon, xquic waits a draining backstop (3 x the
+# remaining path's PTO, well under 1s here) before path_removed_notify.
 if ! wait_for_log_after "${WORK_DIR}/client.log" \
         "name=${VETH_A0}\].*-> CREATE_WAIT.*reason=XQUIC_REMOVED" "$GP3_LINE" 30; then
     echo "=== FAIL: no abandon-driven -> CREATE_WAIT (reason=XQUIC_REMOVED) for ${VETH_A0} ==="
@@ -316,11 +289,9 @@ if ! wait_for_log_after "${WORK_DIR}/client.log" \
 fi
 echo "OK: FSM transitioned Path A to CREATE_WAIT (reason=XQUIC_REMOVED)"
 
-# ─── Assertion 2: challenge retransmitted before the deadline ───
-# Count PATH_CHALLENGE packet-SEND lines (xquic send marker "|<==|") on
-# the abandoned path between link-up and the first G-P3 line, so
-# receive/loss lines and other paths cannot inflate the count. Expect
-# >= 3 (the initial send plus the PTO probe copies before the deadline).
+# Count PATH_CHALLENGE send lines ("|<==|") on the abandoned path between
+# link-up and the first G-P3 line. Expect >= 3: the first send plus PTO
+# probe copies.
 CHALLENGE_COUNT=$(sed -n "$((LINKUP_MARK + 1)),${GP3_LINE}p" \
     "${WORK_DIR}/client.log" \
     | grep -cE "\|<==\|.*\|path:${GP3_PATH_ID}\|.*frame:.*PATH_CHALLENGE" || true)
@@ -333,9 +304,8 @@ if [ "${CHALLENGE_COUNT:-0}" -lt 3 ]; then
 fi
 echo "OK: PATH_CHALLENGE retransmitted before the validation deadline"
 
-# Hold the black hole in place until ~25s after link-up so the slot has
-# cycled through a couple of backoff retries (5s, 10s, ...) and is still
-# within the retry budget, then remove it.
+# Keep the black hole until ~25s after link-up (a couple of backoff
+# retries, still within the retry budget), then remove it.
 NOW_TS=$(date +%s)
 REMAIN=$((25 - (NOW_TS - LINKUP_TS)))
 if [ "$REMAIN" -gt 0 ]; then

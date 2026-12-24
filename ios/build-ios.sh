@@ -34,32 +34,24 @@ if [ "$PHASE" = "boringssl" ] || [ "$PHASE" = "all" ]; then
     fi
     echo "=== BoringSSL commit: $(git -C "$BSSL_DIR" rev-parse HEAD) ==="
     echo "=== Building BoringSSL (iOS) ==="
-    # CMAKE_SYSTEM_NAME=iOS auto-enables CMAKE_MACOSX_BUNDLE, which makes
-    # CMake require a BUNDLE DESTINATION for the `bssl` CLI executable
-    # target's install() rule (configure-time error, unrelated to which
-    # targets we actually build). We only need the static libs, so disable
-    # bundling instead of patching upstream BoringSSL's CMakeLists.
-    # Provenance guard: a build dir left over from a different pin can hold
-    # the previous revision's archives in the other layout, which
-    # resolve_bssl_libs below would prefer (bssl_build_guard.sh).
+    # CMAKE_MACOSX_BUNDLE=OFF: iOS turns bundling on, and then the `bssl` CLI's
+    # install() rule fails at configure time; we only need the static libs.
+    # The guard catches a build dir from another pin, whose archives
+    # resolve_bssl_libs would otherwise pick up (bssl_build_guard.sh).
     bssl_guard_build_dir "$BSSL_DIR" "$BSSL_BUILD"
     cmake -S "$BSSL_DIR" -B "$BSSL_BUILD" "${IOS_CMAKE_FLAGS[@]}" \
         -DCMAKE_MACOSX_BUNDLE=OFF
     cmake --build "$BSSL_BUILD" --target ssl crypto
     bssl_stamp_build_dir "$BSSL_DIR" "$BSSL_BUILD"
-    # Release + assembly are what CMAKE_BUILD_TYPE=Release is meant to give
-    # us; verify the archive rather than the flags.
+    # Check the archive itself is an optimized build with assembly.
     bash "$SCRIPT_DIR/scripts/ci_check_bssl_optimized.sh" "$BSSL_BUILD"
 fi
 
-# Newer BoringSSL layouts place archives at the build root instead of
-# ssl/ + crypto/ subdirs (the repo's own root CMake handles both) — probe
-# once, use the resolved paths everywhere below.
+# Newer BoringSSL puts the archives at the build root, older in ssl/ and
+# crypto/: probe once.
 resolve_bssl_libs() {
-    # The xquic/mqvpn phases can run without the boringssl phase (CI restores
-    # the build dir from a pin-keyed cache and skips it) — so consumption is
-    # where a stale dir must be caught. Cannot silently rebuild here: this
-    # phase may not have the flags the boringssl phase used.
+    # CI can restore the build dir from cache and skip the boringssl phase,
+    # so a stale dir is caught here. No rebuild: this phase may lack its flags.
     bssl_verify_build_dir "$BSSL_DIR" "$BSSL_BUILD" || exit 1
     if [ -f "$BSSL_BUILD/ssl/libssl.a" ]; then
         SSL_A="$BSSL_BUILD/ssl/libssl.a"; CRYPTO_A="$BSSL_BUILD/crypto/libcrypto.a"
@@ -75,19 +67,11 @@ XQUIC_BUILD="$XQUIC_DIR/build-ios"
 if [ "$PHASE" = "xquic" ] || [ "$PHASE" = "all" ]; then
     echo "=== Building xquic (iOS, static) ==="
     resolve_bssl_libs
-    # With SSL_INC_PATH + SSL_LIB_PATH both set, the fork's CMake skips its
-    # own BoringSSL discovery entirely and uses these paths as-is.
-    # FEC/XOR flags MUST match build.sh: the mqvpn core compiles FEC
-    # references under XQC_ENABLE_FEC && XQC_ENABLE_XOR, and a FEC-OFF
-    # libxquic-static.a would surface as an undefined symbol only at the
-    # Xcode extension link, far from the cause.
-    # The fork's CMakeLists.txt bakes -Wno-dangling-pointer into
-    # CMAKE_C_FLAGS_OPTION unconditionally (not gated by compiler ID); that
-    # flag is GCC-only and AppleClang rejects it as an unknown warning
-    # option, which -Werror then promotes to a hard error. Seeding
-    # CMAKE_C_FLAGS with -Wno-unknown-warning-option here (appended before
-    # the fork's own flags, so it's already active when they're parsed)
-    # downgrades that rejection to a no-op without touching the fork tree.
+    # SSL_INC_PATH + SSL_LIB_PATH make the fork's CMake use these paths as-is.
+    # FEC/XOR must match build.sh: the core references FEC symbols, and a
+    # FEC-off archive fails only at the Xcode extension link.
+    # -Wno-unknown-warning-option: the fork always adds the GCC-only
+    # -Wno-dangling-pointer, which AppleClang + -Werror would reject.
     cmake -S "$XQUIC_DIR" -B "$XQUIC_BUILD" "${IOS_CMAKE_FLAGS[@]}" \
         -DCMAKE_C_FLAGS=-Wno-unknown-warning-option \
         -DSSL_TYPE=boringssl \
@@ -106,21 +90,14 @@ MQVPN_BUILD="$SCRIPT_DIR/build-ios"
 
 if [ "$PHASE" = "mqvpn" ] || [ "$PHASE" = "all" ]; then
     echo "=== Building libmqvpn (iOS, static) — clean build for ABI consistency ==="
-    # Clean only the mqvpn object/build dir (NOT BoringSSL/xquic, which have
-    # their own dirs) so every mqvpn TU is compiled in one pass against a
-    # single reorder.h; a mixed-object archive with disagreeing struct layouts
-    # is then not producible.
+    # Clean mqvpn's dir only, so every TU is compiled in one pass against one
+    # reorder.h (no archive mixing struct layouts).
     rm -rf "$MQVPN_BUILD"
-    # ANDROID_CROSS_COMPILE=ON is the existing "skip libevent + CLI" switch;
-    # the build below takes the sans-I/O static core (mqvpn_lib) and the
-    # extension's reactor (mqvpn_mobile_reactor) and nothing else.
-    # BORINGSSL_BUILD_DIR must point at the iOS build — the root CMake default
-    # is the host build dir and would resolve wrong/absent SSL libs.
-    # Hybrid lane ON with the iOS lwIP profile (NE memory ceiling).
-    # CMAKE_EXPORT_COMPILE_COMMANDS feeds check_profile_propagation.py below —
-    # the _Static_assert in each TU cannot catch an UNpropagated TU (it just
-    # takes the default branch and passes), so the compile database is the
-    # only place a split-profile build is visible.
+    # ANDROID_CROSS_COMPILE=ON skips libevent and the CLI. BORINGSSL_BUILD_DIR
+    # must be the iOS build (the default is the host one). The iOS lwIP profile
+    # fits the extension's memory limit. The compile database feeds
+    # check_profile_propagation.py: a TU that missed the profile define passes
+    # its own _Static_assert, so only the database shows it.
     cmake -S "$SCRIPT_DIR" -B "$MQVPN_BUILD" "${IOS_CMAKE_FLAGS[@]}" \
         -DANDROID_CROSS_COMPILE=ON \
         -DMQVPN_LWIP_IOS_PROFILE=ON \

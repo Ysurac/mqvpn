@@ -3,13 +3,10 @@
 
 import Foundation
 
-/// Wire schema for the provider -> app development snapshot, shared by both
-/// targets. The extension produces it on its tick thread; the container app
-/// polls for it via `sendProviderMessage`. Pure Foundation types only — the
-/// App target does not link libmqvpn, so raw enum values cross the boundary
-/// as integers and the app maps them to display names itself. App and extension
-/// ship in one bundle, so both sides always speak the same schema: no old-wire
-/// fallbacks.
+/// Wire schema of the provider -> app snapshot, polled by the app via
+/// `sendProviderMessage`. Foundation types only: the app does not link
+/// libmqvpn, so enum values cross as raw integers. Both targets ship in one
+/// bundle, so there is no old-schema fallback.
 struct TunnelSnapshot: Codable {
     let timestamp: Double          // Date().timeIntervalSince1970 (provider side)
     let clientState: Int32         // mqvpn_client_get_state raw value

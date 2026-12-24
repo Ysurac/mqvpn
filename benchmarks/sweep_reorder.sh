@@ -2,25 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 mp0rta and mqvpn contributors
 #
-# sweep_reorder.sh — Netns + tc-netem parameter-sweep driver for the
-# reorder-buffer feature. A parameter-sweeping generalization of
-# tests/test_e2e_reorder.sh: instead of a single ON/OFF functional run, it
-# sweeps {environment} x {reorder params} and emits one CSV row per repeat.
+# sweep_reorder.sh — netns + tc-netem parameter sweep for the reorder buffer.
+# Sweeps {environment} x {reorder params} and writes one CSV row per repeat
+# (tests/test_e2e_reorder.sh is the single ON/OFF functional run).
 #
-# It SOURCES benchmarks/bench_env_setup.sh and reuses its netns/veth/netem/
-# process plumbing verbatim (bench_setup_netns_n / bench_add_server_host_routes
-# / bench_apply_netem / bench_start_vpn_server / bench_start_vpn_client /
-# bench_wait_tunnel / bench_query_control / bench_stop_vpn / bench_cleanup).
-# The reorder section is INI/JSON only (no CLI flag), so — exactly like the e2e
-# test — we generate a tiny [Reorder]/[ReorderRule] INI per cell and pass it via
-# --config alongside the harness's --listen/--server/--path/--auth-key flags.
+# Uses bench_env_setup.sh for netns/netem/process plumbing. [Reorder] has no
+# CLI flag, so each cell gets a small [Reorder]/[ReorderRule] INI via --config.
 #
-# Inner workload: picoquicdemo HTTP/3 bulk GET (a real inner QUIC flow), which
-# is what genuinely exercises the reorder engine end-to-end. The picoquicdemo
-# flags are pinned against picoquic master (v1.1.50) built by
-# scripts/ci_interop/build_picoquic.sh; see run_inner_http3() for the exact
-# invocation. The script degrades loudly (non-zero exit) if PICOQUICDEMO is
-# unset/not found.
+# Inner workload: a picoquicdemo HTTP/3 bulk GET, a real inner QUIC flow (see
+# run_inner_http3). Exits non-zero if PICOQUICDEMO is not found.
 #
 # Two modes:
 #   perf  (default) — sweep added-latency / goodput, write the optimal-value CSV.
@@ -28,13 +18,10 @@
 #                     eviction, write a human .md report (NOT the CSV).
 #
 # Reorder ON vs OFF (--reorder on|off):
-#   The "is reorder net-positive?" follow-up. --reorder off runs each selected
-#   environment ONCE per repeat with [Reorder] Enabled=false (pure RAW
-#   pass-through; MaxWaitMs/CapPackets are irrelevant so the wait/cap sweep is
-#   skipped) and writes a baseline CSV (default reorder_off_DATE.csv). The ON
-#   data is reused from the main perf sweep; sweep_reorder_analyze.py --off-csv
-#   then prints a per-env OFF-goodput vs best-ON-goodput delta table. Default is
-#   --reorder on (the existing perf/scale sweep, unchanged).
+#   --reorder off runs each environment once per repeat with Enabled=false (no
+#   wait/cap sweep) and writes a baseline CSV (default reorder_off_DATE.csv).
+#   sweep_reorder_analyze.py --off-csv compares it with the best ON goodput
+#   from the perf CSV. Default: on.
 #
 # Requires: root (netns), netcat-openbsd, jq, picoquicdemo (PICOQUICDEMO=<path>).
 # Usage:
@@ -52,11 +39,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 source "${SCRIPT_DIR}/bench_env_setup.sh"
 
 # ─── Sweep tables ────────────────────────────────────────────────────────────
-# ENV_NETEM lives in bench_env_setup.sh (BENCH_ENV_NETEM) — single source of
-# truth shared with sweep_single_path.sh so the 3-way comparison can rely on
-# both CSVs being measured under identical netem per env. We bind a local
-# nameref so the existing call sites (${ENV_NETEM[...]}, ${!ENV_NETEM[@]})
-# read from the shared table unchanged.
+# The netem table is BENCH_ENV_NETEM in bench_env_setup.sh (see the note there).
 declare -n ENV_NETEM=BENCH_ENV_NETEM
 
 # axis -> which env keys belong to each OFAT (one-factor-at-a-time) axis.
@@ -72,10 +55,9 @@ declare -A AXIS_ENVS=(
 STAGE2_ENVS=(baseline dual_lte fiber_lte lte_starlink lte_geo congested)
 
 # SWEEP_WAITS (Stage 1 wait axis) / SWEEP_CAPS (Stage 2 cap axis), space-
-# separated, pin the axes; STAGE1_CAP pins the cap Stage 1 holds fixed. An A/B
-# of two binaries at one operating point gives each run its own --out: resume
-# keys cells by env/wait/cap/repeat, not by binary, so a shared CSV skips the
-# second run (unless --force):
+# separated, pin the axes; STAGE1_CAP pins the cap Stage 1 holds fixed. For an
+# A/B of two binaries give each run its own --out: resume keys cells by
+# env/wait/cap/repeat, not binary, so a shared CSV skips the second (unless --force):
 #   sudo MQVPN=<bin> SWEEP_WAITS=50 STAGE1_CAP=1024 ./sweep_reorder.sh --stage 1 --out a.csv
 read -r -a WAIT_VALUES <<< "${SWEEP_WAITS:-10 20 30 50 80 120 200 300}"
 read -r -a CAP_VALUES <<< "${SWEEP_CAPS:-256 512 1024 2048 4096}"
@@ -103,14 +85,10 @@ N_PATHS=2
 CTRL_PORT="${CTRL_PORT:-9097}"
 PICO_PORT="${PICO_PORT:-5401}"   # ReorderRule Port == picoquicdemo UDP port
 PICO_FILE_BYTES="${PICO_FILE_BYTES:-20971520}"   # 20 MiB bulk GET (override for slow/collapsed regimes)
-# Hard wall-clock cap for the inner GET. A reorder-heavy / lossy / asymmetric
-# path can stall or crawl the inner QUIC; without a cap the cell would hang
-# (picoquic's own 30s idle timer never fires while bytes still trickle). On
-# timeout the cell records goodput=NA and the sweep moves on (resumable).
+# Wall-clock cap for the inner GET: a trickling transfer never trips picoquic's
+# 30 s idle timer. On timeout the cell records goodput=NA.
 PICO_TIMEOUT="${PICO_TIMEOUT:-90}"   # seconds
-# picoquicdemo TLS material + SNI. The vendored tree ships test certs under
-# certs/; the demo H3 server generates a file of N bytes for the numeric path
-# "/N" (no -w web root needed). SNI must be non-empty or H3 GET is rejected.
+# picoquicdemo test certs and SNI (an empty SNI makes the H3 GET fail).
 PICO_CERT="${PICO_CERT:-${REPO_ROOT}/third_party/picoquic/certs/cert.pem}"
 PICO_KEY="${PICO_KEY:-${REPO_ROOT}/third_party/picoquic/certs/key.pem}"
 PICO_SNI="${PICO_SNI:-test}"
@@ -120,8 +98,8 @@ STAGE1_CAP="${STAGE1_CAP:-1024}"   # Stage 1 holds cap fixed (default 1024) whil
 # its own --out.
 MAX_BYTES_PER_FLOW="${MAX_BYTES_PER_FLOW:-}"
 
-# Scale-mode knobs (perf-mode ignores these). IngressIdleSec < EgressIdleSec is
-# a hard config-validation invariant (engine silently RAW-falls-back otherwise).
+# Scale-mode knobs. IngressIdleSec must be < EgressIdleSec
+# (mqvpn_reorder_config_validate), or the engine is not created.
 SCALE_MAX_FLOWS="${SCALE_MAX_FLOWS:-8}"
 SCALE_RESET_MARK="${SCALE_RESET_MARK:-64}"
 SCALE_INGRESS_IDLE="${SCALE_INGRESS_IDLE:-2}"
@@ -197,9 +175,7 @@ case "$REORDER_MODE" in
     *) echo "error: --reorder must be on or off (got '$REORDER_MODE')" >&2; usage ;;
 esac
 
-# scale mode stresses the reorder flow table; it is meaningless with reorder OFF
-# (the whole engine is bypassed). Reject the combination loudly rather than
-# silently producing an all-RAW scale report.
+# scale mode stresses the flow table, which does not exist with reorder off.
 if [ "$REORDER_MODE" = "off" ] && [ "$MODE" = "scale" ]; then
     echo "error: --reorder off is incompatible with --mode scale" >&2
     exit 2
@@ -249,12 +225,10 @@ require_picoquic() {
         return 1
     fi
     PICOQUICDEMO="$(realpath "$PICOQUICDEMO")"
-    # picoquic_pin: best-effort identity of the binary used, recorded per row so
-    # results stay attributable across rebuilds (no stable --version flag known).
+    # picoquic_pin: best-effort binary identity per row (no stable --version flag).
     PICO_PIN="$(cd "${REPO_ROOT}/third_party/picoquic" 2>/dev/null && git rev-parse --short HEAD 2>/dev/null || true)"
     [ -n "$PICO_PIN" ] || PICO_PIN="$(basename "$PICOQUICDEMO")"
-    # Must return 0: a trailing `[ test ] && cmd` that evaluates false would make
-    # this function return 1, tripping `set -e` at the call site.
+    # Must return 0, or a false trailing `[ test ] && cmd` trips set -e.
     return 0
 }
 
@@ -275,14 +249,10 @@ cleanup_all() {
 trap cleanup_all EXIT
 
 # ─── INI generation ──────────────────────────────────────────────────────────
-# Keys cross-checked against src/config.c (SEC_REORDER): MaxWaitMs/CapPackets/
-# MaxFlows/IngressIdleSec/EgressIdleSec/ResetMarkPackets. Proto/Port/Profile in
-# [ReorderRule]. CapPackets is the cap key (NOT CapPacketsPerFlow).
+# Key names as in src/config.c (SEC_REORDER); the cap key is CapPackets.
 write_ini() {
     local wait="$1" cap="$2"
-    # --reorder off: emit a minimal RAW-baseline INI. Enabled=false bypasses the
-    # whole engine, so MaxWaitMs/CapPackets/[ReorderRule] are irrelevant — omit
-    # them rather than write the "off" sentinel wait/cap into numeric keys.
+    # --reorder off: Enabled=false only; the "off" sentinel must not reach numeric keys.
     if [ "$REORDER_MODE" = "off" ]; then
         {
             echo "[Reorder]"
@@ -299,7 +269,6 @@ write_ini() {
             echo "MaxBytesPerFlow = ${MAX_BYTES_PER_FLOW}"
         fi
         if [ "$MODE" = "scale" ]; then
-            # IngressIdleSec < EgressIdleSec invariant enforced (else RAW fallback).
             echo "MaxFlows = ${SCALE_MAX_FLOWS}"
             echo "IngressIdleSec = ${SCALE_INGRESS_IDLE}"
             echo "EgressIdleSec = ${SCALE_EGRESS_IDLE}"
@@ -314,30 +283,21 @@ write_ini() {
 }
 
 # ─── Inner HTTP/3 bulk-GET workload (picoquicdemo) ───────────────────────────
-# Launches a picoquicdemo H3 server in NS_SERVER (UDP PICO_PORT == ReorderRule
-# Port) and a client in NS_CLIENT doing a fixed-size bulk GET, parsing goodput
-# (Mbps) from the client output. Echoes the goodput (float, "0" on failure).
+# picoquicdemo H3 server in NS_SERVER (UDP PICO_PORT = the ReorderRule Port)
+# and a client in NS_CLIENT doing one bulk GET. Echoes goodput in Mbps, or "NA".
 #
-# Flags pinned against picoquicdemo v1.1.50 (picoquic master, built by
-# scripts/ci_interop/build_picoquic.sh):
-#   * -G bbr            BBR congestion control (also the build default; -h lists
-#                       bbr among newreno/cubic/dcubic/fast/bbr/prague/bbr1/c4).
-#   * "/<bytes>"        scenario: the demo H3 server GENERATES <bytes> bytes for a
-#                       numeric path on the fly — no -w web root / sized file needed.
-#   * -n <sni>          SNI is mandatory; a NULL SNI makes the H3 GET fail.
-#   * -D                no-disk on both ends (don't write the payload to disk).
-#   * qlog/binlog/text log are OFF by simply omitting -q/-b/-l.
-#   * goodput line (client stdout): "Received <N> bytes in <T> seconds, <X> Mbps."
-#     NOTE the client ALSO prints a "Sent ... Mbps." line (upload), so we must
-#     extract the RECEIVED (download) line specifically, not the last Mbps token.
+# Flags as of picoquicdemo v1.1.50 (scripts/ci_interop/build_picoquic.sh):
+#   -G bbr      BBR congestion control.
+#   "/<bytes>"  the demo server generates <bytes> bytes for a numeric path.
+#   -n <sni>    required; without SNI the H3 GET fails.
+#   -D          do not write the payload to disk.
 run_inner_http3() {
     require_picoquic || return 1
 
     : >"$PICO_SVR_LOG"
     : >"$PICO_CLI_LOG"
 
-    # Server: serves the generated object; -1 closes after one connection (one
-    # cell == one bulk GET), -D = no disk.
+    # -1: exit after one connection (one cell = one GET).
     ip netns exec "$NS_SERVER" "$PICOQUICDEMO" \
         -p "$PICO_PORT" \
         -c "$PICO_CERT" -k "$PICO_KEY" \
@@ -351,10 +311,7 @@ run_inner_http3() {
         return 1
     fi
 
-    # Client: bulk GET of a generated PICO_FILE_BYTES object over the tunnel.
-    # Wrapped in `timeout` so a stalled/crawling transfer caps at PICO_TIMEOUT
-    # (then goodput parses as NA) instead of hanging the whole sweep. -k 5 sends
-    # SIGKILL if picoquicdemo ignores the initial SIGTERM.
+    # timeout caps a stalled transfer at PICO_TIMEOUT; -k 5 SIGKILLs if SIGTERM is ignored.
     local scenario="/${PICO_FILE_BYTES}"
     timeout -k 5 "$PICO_TIMEOUT" \
         ip netns exec "$NS_CLIENT" "$PICOQUICDEMO" \
@@ -365,33 +322,26 @@ run_inner_http3() {
     kill "$pico_svr_pid" 2>/dev/null || true
     wait "$pico_svr_pid" 2>/dev/null || true
 
-    # Parse the RECEIVED (download) goodput. The line is:
-    #   "Received <N> bytes in <T> seconds, <X> Mbps."
-    # Pick the token immediately before "Mbps" on the Received line only (the Sent
-    # line carries the upload Mbps and must NOT be matched).
+    # Parse "Received <N> bytes in <T> seconds, <X> Mbps." only; the client also
+    # prints a "Sent ... Mbps." upload line.
     local gp
     gp="$(awk '
         /^Received [0-9]+ bytes in .* Mbps/ {
             for (i = 1; i <= NF; i++)
                 if ($i == "Mbps" || $i == "Mbps.") { print $(i - 1); break }
         }' "$PICO_CLI_LOG" 2>/dev/null | tail -1 || true)"
-    # Unparseable / failed transfer is reported as the sentinel "NA" — NOT 0 — so
-    # the downstream analyzer filters it instead of mistaking it for a true
-    # zero-throughput measurement.
+    # "NA", not 0, so the analyzer drops it instead of counting a zero.
     [ -z "$gp" ] && gp="NA"
     echo "$gp"
 }
 
 # ─── Stats harvest ───────────────────────────────────────────────────────────
-# Echoes a comma-joined tail of the CSV row (the reorder-stats columns) by
-# querying get_reorder_stats. JSON shape per control_socket.c get_reorder_stats.
+# Echoes the reorder-stats columns of the CSV row from get_reorder_stats.
 harvest_reorder_stats() {
     local rs p99 maxl bufp99 gap gfill gto gov deliv
     rs="$(bench_query_control "$CTRL_PORT" get_reorder_stats)"
-    # An empty control response (control timeout / server died) is NOT valid data:
-    # `echo "" | jq '... // 0'` exits 0 with EMPTY output, so the `// 0` default
-    # never fires and the CSV cell would silently become "" (looks like, but is
-    # not, a measurement). Reject empty / non-JSON responses as a failed cell.
+    # Reject empty or non-JSON replies: jq on empty input exits 0 with no
+    # output, so `// 0` never fires and the cell would be blank.
     if [ -z "$rs" ] || ! echo "$rs" | jq -e . >/dev/null 2>&1; then
         echo "ERR: empty or invalid control response for cell" >&2
         return 1
@@ -404,7 +354,7 @@ harvest_reorder_stats() {
     gto=$(echo "$rs"    | jq '.reorder.gap_timeout_count // 0'              2>/dev/null || echo 0)
     gov=$(echo "$rs"    | jq '.reorder.gap_overflow_count // 0'             2>/dev/null || echo 0)
     deliv=$(echo "$rs"  | jq '.reorder.delivered_count // 0'                2>/dev/null || echo 0)
-    # Belt-and-suspenders: never emit an empty field even if a parse slips through.
+    # Never emit an empty field.
     echo "${p99:-0},${maxl:-0},${bufp99:-0},${gap:-0},${gfill:-0},${gto:-0},${gov:-0},${deliv:-0}"
 }
 
@@ -422,8 +372,8 @@ start_tunnel() {
 }
 
 # ─── Resume support ──────────────────────────────────────────────────────────
-# Build a set of already-done (env,wait,cap,repeat) keys from an existing CSV so
-# re-running appends only the missing cells.
+# Collect done (env,wait,cap,repeat) keys from an existing CSV so a re-run
+# appends only missing cells.
 declare -A DONE_KEYS=()
 load_done_keys() {
     [ -f "$OUT" ] || return 0
@@ -431,12 +381,10 @@ load_done_keys() {
     local line raw env wait cap rep nfields
     # Expected field count = number of columns in CSV_HEADER.
     local want_fields=$(( $(echo "$CSV_HEADER" | tr ',' '\n' | wc -l) ))
-    # `|| [ -n "$raw" ]` keeps the final newline-less line (a row half-written when
-    # a prior run was killed) instead of having `read` silently drop it.
+    # `|| [ -n "$raw" ]` also reads a final line with no newline.
     while IFS= read -r raw || [ -n "$raw" ]; do
         [ -z "$raw" ] && continue
-        # Validate field count: ignore a short/truncated tail row (e.g. a row cut
-        # off mid-write) rather than registering a partial — incomplete key.
+        # Skip a truncated row (cut off mid-write).
         nfields=$(( $(echo "$raw" | tr ',' '\n' | wc -l) ))
         [ "$nfields" -ne "$want_fields" ] && continue
         IFS=, read -r _ env _ wait cap rep _ <<<"$raw"
@@ -455,9 +403,7 @@ ensure_csv_header() {
 }
 
 # ─── run_one_cell(env, wait, cap, repeat) ────────────────────────────────────
-# Applies netem for the env, generates INI, brings the tunnel up, runs the inner
-# H3 workload, harvests reorder stats, appends one CSV row, tears the tunnel
-# down. $5 is the axis label for the row.
+# One measurement, one CSV row. $5 is the axis label for the row.
 run_one_cell() {
     local env="$1" wait="$2" cap="$3" rep="$4" axis="$5"
     local key="${env}|${wait}|${cap}|${rep}"
@@ -484,9 +430,6 @@ run_one_cell() {
         return 0
     fi
 
-    # run_inner_http3 emits the sentinel "NA" (not "0") on workload/parse failure,
-    # so a truly-zero throughput stays distinguishable from "not measured"
-    # downstream (the analyzer filters NA rows).
     local goodput
     goodput="$(run_inner_http3)" || {
         echo "  (inner workload failed; recording goodput=NA)" >&2
@@ -494,9 +437,7 @@ run_one_cell() {
     }
     [ -z "$goodput" ] && goodput="NA"
 
-    # Harvest reorder stats. If the control response is empty/invalid, the cell's
-    # reorder data is unreliable: skip the row (don't write blank/zero stats) so
-    # the cell remains un-recorded and gets retried on the next resume run.
+    # On an invalid stats reply write no row, so a resume run retries the cell.
     local stats_tail
     if ! stats_tail="$(harvest_reorder_stats)"; then
         echo "  (reorder-stats harvest failed for env=$env wait=$wait cap=$cap rep=$rep; skipping row, will retry on resume)" >&2
@@ -515,8 +456,7 @@ run_one_cell() {
 }
 
 # ─── Environment selection ───────────────────────────────────────────────────
-# Resolve the set of env keys to sweep, honoring --env / --axis (and the
-# --quick alias which forces --axis rtt).
+# Env keys to sweep from --env / --axis (--quick forces --axis rtt).
 select_envs() {
     if [ -n "$SEL_ENV" ]; then
         echo "$SEL_ENV"
@@ -586,12 +526,9 @@ run_perf_sweep() {
 }
 
 # ─── reorder-OFF baseline sweep (--reorder off) ──────────────────────────────
-# Each selected env once per repeat with [Reorder] Enabled=false. No wait/cap
-# loop (RAW pass-through ignores them), so the row carries the "off" sentinel in
-# the max_wait_ms/cap_pkts columns and all-zero reorder counters (the OFF engine
-# emits zeroed stats). Honors --env / --axis subsetting via select_envs; default
-# is every environment. Feed the resulting CSV to sweep_reorder_analyze.py
-# --off-csv against the ON perf CSV for the net-benefit table.
+# Each selected env once per repeat with Enabled=false. Rows carry "off" in
+# max_wait_ms/cap_pkts and zeroed reorder counters. Feed the CSV to
+# sweep_reorder_analyze.py --off-csv.
 run_off_sweep() {
     require_picoquic   # fail loudly up front before any netns work
     ensure_csv_header
@@ -605,8 +542,7 @@ run_off_sweep() {
     for env in $envs; do
         local axis; axis="$(axis_of_env "$env")"
         for (( rep=1; rep<=REPEATS; rep++ )); do
-            # wait/cap are meaningless under RAW; the sentinel "off" keeps these
-            # rows out of the ON Pareto grouping (analyzer reads them via --off-csv).
+            # "off" keeps these rows out of the analyzer's ON grouping.
             run_one_cell "$env" "off" "off" "$rep" "$axis"
         done
     done
@@ -620,22 +556,13 @@ run_off_sweep() {
 #     a LOW MaxFlows, expecting per_flow_limit_drop_count / evictions to appear.
 # (b) Flow-churn run: exercise ResetMarkPackets + EgressIdleSec idle eviction.
 #
-# For simplicity (and because picoquic flags aren't pinned) we use N concurrent
-# UDP flows via iperf3 if available, else nc, to multiplex distinct 4-tuples
-# through the ReorderRule. Goodput is not the metric here — the reorder counters
-# are. picoquic-specific multi-flow is left as a TODO.
+# The metric is the reorder counters, not goodput, so N concurrent UDP flows
+# (iperf3, else nc) on distinct source ports are enough: each is its own
+# reorder flow key.
 scale_launch_concurrent_udp() {
     local nflows="$1" dur="${2:-8}" i
-    # Only wait on the flow PIDs we spawn here — a bare `wait` would also block on
-    # the long-lived VPN server+client background jobs (started with & by
-    # bench_start_vpn_server/_client), which never exit, hanging scale mode.
+    # Wait on these PIDs only: a bare `wait` would block on the VPN processes.
     local flow_pids=()
-    # Scale mode stresses FLOW-TABLE capacity, so it only needs N distinct reorder
-    # flows — each iperf3 client uses a distinct --cport, giving a distinct inner
-    # UDP 4-tuple == a distinct reorder flow key. That is sufficient to exercise
-    # MaxFlows / per_flow_limit_drop, so we keep the lightweight iperf3/nc multiplex
-    # here rather than N concurrent picoquicdemo processes (perf mode already uses
-    # real H3; N-flow picoquic is optional extra realism, deferred).
     if command -v iperf3 >/dev/null 2>&1; then
         ip netns exec "$NS_SERVER" iperf3 -s -p "$PICO_PORT" -D \
             --pidfile /tmp/sweep-reorder-iperf3.pid >/dev/null 2>&1 || true
@@ -668,8 +595,7 @@ run_scale_mode() {
 IngressIdle=${SCALE_INGRESS_IDLE}s EgressIdle=${SCALE_EGRESS_IDLE}s \
 concurrent=${SCALE_CONCURRENT_FLOWS} report: ${SCALE_MD}"
 
-    # Use the baseline env (or the user's --env) with a mild RTT spread so the
-    # reorder engine actually arms while we stress flow capacity.
+    # A mild RTT spread so the reorder engine arms.
     local env="${SEL_ENV:-baseline}"
     [ -z "${ENV_NETEM[$env]:-}" ] && env="baseline"
     local spec="${ENV_NETEM[$env]}"

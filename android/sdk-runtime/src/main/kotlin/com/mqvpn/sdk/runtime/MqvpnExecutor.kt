@@ -9,9 +9,8 @@ class ExecutorStoppedException : IllegalStateException("Poller stopped")
 /**
  * Serializes all libmqvpn API calls onto a single thread.
  *
- * libmqvpn is NOT thread-safe per handle — all calls (tick, connect,
- * path add/remove, and the receive drains the waiter performs) must run on
- * the same thread. This interface ensures that invariant.
+ * libmqvpn is not thread-safe per handle: every call, including the waiter's
+ * receive drains, must run on the same thread.
  */
 interface MqvpnExecutor {
     /**
@@ -29,12 +28,10 @@ interface MqvpnExecutor {
 
     /**
      * Atomic shutdown: under the enqueue lock, stop accepting and append
-     * [finalizer] as the LAST task, so nothing ever runs after it and no
-     * task can land in a dead queue; then wake the engine thread and wait
-     * (bounded) for it to run the queue to the end and exit.
+     * [finalizer] as the last task, so nothing runs after it; then wake the
+     * engine thread and wait (bounded) for it to exit.
      *
-     * Before [start] this is a no-op: no finalizer runs and (for
-     * [MqvpnPoller]) no waiter is closed.
+     * Before [start] this is a no-op: no finalizer runs and no waiter is closed.
      */
     fun stop(finalizer: () -> Unit = {})
 }

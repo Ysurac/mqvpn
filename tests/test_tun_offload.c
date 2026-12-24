@@ -1366,7 +1366,7 @@ test_udp_gro_refused(void)
     }
 }
 
-/* The order a refused UDP GSO write must keep: mp0rta's case on PR #398. Four
+/* The order a refused UDP GSO write must keep (#398). Four
  * datagrams of one flow, payloads 1000 1000 1200 1200: the 1200 cannot join
  * the 1000 run, flushing it is refused, and the datagrams must still come out
  * 1 2 3 4, as must every datagram after that. */

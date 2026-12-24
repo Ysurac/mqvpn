@@ -5,36 +5,26 @@
 # Fail if a BoringSSL build is not the fast configuration we ship: it must be
 # an optimized (Release) build AND carry its assembly implementations.
 #
-# Check 1 — optimized build. BoringSSL's CMakeLists sets no default build
-# type. With CMAKE_BUILD_TYPE empty, CMAKE_C_FLAGS_RELEASE never applies (so
-# the library compiles at -O0 with asserts live) and its
-# `NOT CMAKE_BUILD_TYPE MATCHES "rel"` guard additionally defines
-# BORINGSSL_DISPATCH_TEST, which instruments the AES/GCM dispatch entry
-# points. Measured cost on the netns harness: ~21% VPN throughput, and ~7x on
-# X25519 (pure C, no asm path). Both failure modes leave the same
-# fingerprint: BORINGSSL_function_hit, the dispatch-test flag array, exists
-# only in a non-"rel" build.
+# Check 1 — optimized build. BoringSSL sets no default build type; with
+# CMAKE_BUILD_TYPE empty it compiles at -O0 and defines
+# BORINGSSL_DISPATCH_TEST (~21% lower VPN throughput, ~7x slower X25519).
+# Its fingerprint is BORINGSSL_function_hit, present only in a non-"rel"
+# build.
 #
-# Check 2 — assembly present. Every per-packet primitive (AES-GCM, ChaCha20-
-# Poly1305, header protection) is hand-written assembly selected at runtime;
-# OPENSSL_NO_ASM, or a generator that cannot assemble BoringSSL's .S files,
-# silently drops all of it and falls back to constant-time C (aes_nohw), at
-# roughly 10-30x the per-byte cost. Check 1 does not see this: a NO_ASM
-# build is still a Release build. BoringSSL exports the same entry points
-# from both the x86_64 and the AArch64 assembly (aes_hw_set_encrypt_key,
-# gcm_ghash_{clmul,v8}, ChaCha20_ctr32_{ssse3,neon}); Mach-O prefixes an
-# underscore. 32-bit targets are not shipped and not covered.
+# Check 2 — assembly present. OPENSSL_NO_ASM, or a generator that cannot
+# assemble BoringSSL's .S files, falls back to constant-time C at 10-30x the
+# per-byte cost, and is still a Release build. The x86_64 and AArch64
+# assembly export the same entry points (aes_hw_set_encrypt_key,
+# gcm_ghash_{clmul,v8}, ChaCha20_ctr32_{ssse3,neon}); Mach-O adds a leading
+# underscore. 32-bit targets are not covered.
 #
-# Checking the built archive catches the mistake wherever it comes from — a
-# missing flag, a toolchain default, or a stale cache restored from before
-# the flag was added.
+# Checking the archive catches a missing flag, a toolchain default or a
+# stale cache alike.
 #
 # Usage: ci_check_bssl_optimized.sh <boringssl-build-dir>
-#   NM=<tool>  symbol lister to use (default: nm). GNU nm reads any ELF64
-#              archive via its generic target, so a foreign-arch archive
-#              (e.g. the Android arm64 build on an x86_64 runner) normally
-#              works; point NM at llvm-nm if a host nm cannot read it, and
-#              on Windows (COFF .lib) use llvm-nm or a MinGW nm from bash.
+#   NM=<tool>  symbol lister (default: nm). GNU nm reads foreign-arch ELF64
+#              archives; use llvm-nm if it cannot, and llvm-nm or MinGW nm
+#              for a Windows .lib.
 set -euo pipefail
 
 BUILD_DIR="${1:?usage: ci_check_bssl_optimized.sh <boringssl-build-dir>}"
@@ -55,15 +45,12 @@ if [ -z "$ARCHIVE" ]; then
     exit 1
 fi
 
-# Symbols go through a temp file, not a pipe: under pipefail a `grep -q`
-# reader that exits on first match would SIGPIPE the writer and fail the
-# pipeline spuriously.
+# A temp file, not a pipe: an early-exiting `grep -q` would SIGPIPE nm under
+# pipefail.
 SYMS="$(mktemp)"
 trap 'rm -f "$SYMS"' EXIT
-# A nonzero status is fatal even if partial output was produced: a member
-# that failed to parse could be the one carrying the fingerprint we look for.
-# Valid archives return 0 from GNU nm and llvm-nm, including when they warn
-# about empty (other-arch) assembly members.
+# A nonzero status is fatal even with partial output: the unparsed member
+# could hold the fingerprint. Valid archives return 0, even with warnings.
 if ! "$NM" "$ARCHIVE" > "$SYMS" 2>/dev/null; then
     echo "ERROR: $NM failed on $ARCHIVE — check cannot run" >&2
     exit 1

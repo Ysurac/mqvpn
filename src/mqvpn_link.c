@@ -56,7 +56,6 @@ name_is(const char *p, size_t n, const char *name)
     return strlen(name) == n && memcmp(p, name, n) == 0;
 }
 
-/* Case-insensitive (ASCII) name_is(). */
 int
 mqvpn_link_parse(const char *link, mqvpn_link_t *out)
 {

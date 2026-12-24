@@ -87,8 +87,7 @@
  * tick_path_id_watchdog): as long as the second retry of a path on its retry
  * timer (5 s, then 10 s later), well within its retry budget. */
 #define PATH_ID_GRANT_TIMEOUT_US (15ULL * 1000000)
-/* PATH_RECREATE_* and PATH_STABLE_THRESHOLD_US relocated to path_state_machine.h
- * for PR4 — shared with path_state_machine.c. */
+/* PATH_RECREATE_* and PATH_STABLE_THRESHOLD_US are in path_state_machine.h. */
 
 /* ─── Forward declarations ─── */
 
@@ -98,13 +97,9 @@ typedef struct cli_stream_s cli_stream_t;
 static int cli_start_connection(mqvpn_client_t *c);
 static void cli_conn_destroy(mqvpn_client_t *c);
 
-/* Map a non-200 CONNECT-IP :status to a pre-establishment failure reason.
- * Forward-declared here because the mqvpn_client_test_* wrapper cluster
- * and cli_connect_ip_on_headers both call it ahead of its
- * definition (above cb_h3_conn_close). */
+/* Map a non-200 CONNECT-IP :status to a pre-establishment failure reason. */
 static mqvpn_error_t cli_classify_status(int status);
-/* Forward-declared for the mqvpn_client_test_* wrapper cluster only (their
- * production callers all sit below the definitions). */
+/* Forward-declared for the mqvpn_client_test_* wrappers. */
 static void cli_signal_connect_fail(cli_conn_t *conn, mqvpn_error_t reason,
                                     int status_for_log);
 static void cli_notify_conn_closed(mqvpn_client_t *c, cli_conn_t *conn);
@@ -215,16 +210,11 @@ struct cli_conn_s {
     void *test_send_ud;
 
 #ifdef MQVPN_HYBRID_TCP_LANE_ENABLED
-    /* H2: lwIP TCP-lane stack. Created at tunnel-ready (needs the resolved
-     * inner MTU) when hybrid is enabled and tcp mode != raw; freed on conn
-     * teardown. This struct is private to this TU, so gating the field on
-     * the build flag is ODR-safe. */
+    /* lwIP TCP-lane stack: created at tunnel-ready (needs the inner MTU) when
+     * hybrid is on and tcp mode != raw; freed on conn teardown. */
     mqvpn_lwip_ctx_t *lwip_ctx;
-    /* H2: sticky per-flow lane table. Created ONLY when lwip_ctx creation
-     * succeeded (the ingress fast path guards on tcp_lane alone and feeds
-     * lwip_ctx, so the two must be coherent: both live or both NULL). Freed
-     * BEFORE lwip_ctx on teardown — tcp_lane will eventually own pcb aborts
-     * against the still-live stack. */
+    /* Sticky per-flow lane table. Exists only with lwip_ctx (ingress checks
+     * tcp_lane alone, then feeds lwip_ctx); freed before lwip_ctx. */
     mqvpn_tcp_lane_t *tcp_lane;
     /* A TCP-lane request on this connection was answered 501: the server does
      * not serve the lane (status.get reports hybrid "refused"). */
@@ -232,9 +222,7 @@ struct cli_conn_s {
 #endif
 };
 
-/* Role of an H3 request stream. v0.8 has exactly one role; hybrid mode's
- * connect-tcp streams add more. Body/header handling in cb_request_read
- * dispatches on this. */
+/* Role of an H3 request stream; cb_request_read dispatches on it. */
 typedef enum {
     CLI_STREAM_ROLE_CONNECT_IP = 0,
 #ifdef MQVPN_HYBRID_TCP_LANE_ENABLED
@@ -297,8 +285,7 @@ struct mqvpn_client_s {
     uint8_t server_prefix;
     int mtu;
     uint8_t assigned_ip6[16];
-    /* wire value, write-only mirror of conn->assigned_prefix6 (no reader); the TUN
-     * width is derived at the tunnel_info builder via mqvpn_tunnel_prefix6_effective */
+    /* wire value; unread (the TUN width comes from mqvpn_tunnel_prefix6_effective) */
     uint8_t assigned_prefix6;
     int has_v6;
     int tun_active;
@@ -311,35 +298,19 @@ struct mqvpn_client_s {
     uint64_t dgram_recv;
     uint64_t dgram_lost;
     uint64_t dgram_acked;
-    /* Hybrid-mode per-lane TX counters. Stay 0 unless hybrid is enabled.
-     * tcp_flows_rejected counts SYNs that wanted the TCP lane but were
-     * refused pre-lwIP (cap or alloc failure); authoritative source for the
-     * public tcp_flows_rejected stat surfaced by mqvpn_client_get_stats,
-     * which reads THIS counter, not the lane's flows_rejected_cap — summing
-     * them would double-count (the lane's rejected_cap/rejected_other split
-     * overlaps this but is not equal). pkts_lane_tcp_dropped counts packets
-     * lwIP refused. */
+    /* Hybrid per-lane TX counters (0 unless hybrid). tcp_flows_rejected: SYNs
+     * refused the TCP lane before lwIP (cap or alloc failure); the public stat
+     * reads it alone, as the lane's own reject counters overlap it.
+     * pkts_lane_tcp_dropped: packets lwIP refused. */
     uint64_t pkts_lane_tcp;
     uint64_t pkts_lane_dgram;
     uint64_t pkts_lane_raw;
     uint64_t tcp_flows_rejected;
     uint64_t pkts_lane_tcp_dropped;
-    /* Outer-UDP TX syscall counters. These now come from the transports:
-     * every send is issued by an ops table, so the core no longer counts
-     * syscalls itself and instead reads mqvpn_transport_stats_t. The ratio
-     * tx_datagrams / tx_sends is still the achieved batching factor: 1.0
-     * means no GSO run and no sendmmsg batch ever formed, which the POSIX
-     * bind's one-shot "udp-gso: GSO enabled" marker cannot distinguish
-     * because that marker only reports the kernel capability probe — and it
-     * is emitted by the bind (src/bind/posix.c), not from here: the core no
-     * longer probes the kernel at all. The ratio stays meaningful with
-     * UdpGso=false and on platforms without the batched callback, where it is
-     * exactly 1.0 by construction. Reported by mqvpn_client_destroy as the
-     * "udp-tx: " line.
-     *
-     * Retired transport telemetry: harvested from ops.get_stats() exactly once
-     * per ctx at release. Live ctxs are summed on demand (client_tx_totals),
-     * so the public udp_tx_* numbers survive any number of add/drop cycles. */
+    /* Outer-UDP TX counters of transports already released, read from
+     * ops.get_stats() once at release; client_tx_totals adds the live ones.
+     * tx_datagrams / tx_sends is the achieved batching factor (1.0 = no batch
+     * ever formed), reported in the "udp-tx: " teardown line. */
     uint64_t retired_tx_sends;
     uint64_t retired_tx_datagrams;
     int tx_zero_return_logged; /* once-per-client guard for the 0-return log */
@@ -380,19 +351,11 @@ struct mqvpn_client_s {
     int reconnect_attempts;
     uint64_t reconnect_scheduled_us;
     int shutting_down;
-    /* Re-entrancy fence for the UNSAFE window of a connect transaction:
-     * the pre-start slot reset + the connection bootstrap
-     * (cli_start_connection), which fire path_event synchronously while
-     * slots/conn ownership are mid-mutation. A callback calling
-     * mqvpn_client_connect()/mqvpn_client_disconnect() there would
-     * double-start, double-arm the retry backoff, or drive a
-     * CLOSED->CONNECTING resurrection; while set, both entry points
-     * return MQVPN_ERR_INVALID_ARG. Deliberately CLEARED before the
-     * post-outcome callbacks (reconnect_scheduled on failure,
-     * state_changed(CONNECTING) on success): those observe committed
-     * state, and cancelling from them — e.g. disconnect() inside
-     * reconnect_scheduled after a retry limit — must keep working.
-     * Single writer (tick thread). */
+    /* Set while a connect resets the slots and runs cli_start_connection,
+     * which fire path_event with slots and conn mid-change; connect() and
+     * disconnect() return MQVPN_ERR_INVALID_ARG then. Cleared before the
+     * outcome callbacks (reconnect_scheduled, state_changed(CONNECTING)), so
+     * those may still call disconnect(). Tick thread only. */
     int in_connect;
 
     /* Log correlation + filtering */
@@ -434,7 +397,7 @@ struct mqvpn_client_s {
 _Static_assert(MQVPN_MAX_PATHS <= 32,
                "wait_path_id_mask and path_id_refused_mask have one bit per path slot");
 
-/* ─── State transition table (M0-5) ─── */
+/* ─── State transition table ─── */
 
 static const uint8_t state_transitions[MQVPN_STATE__COUNT][MQVPN_STATE__COUNT] = {
     /*                    IDLE CONN AUTH TREADY EST  RECON CLOSE */
@@ -498,18 +461,15 @@ client_wall_now_us(const mqvpn_client_t *c)
 }
 
 #ifdef MQVPN_HYBRID_TCP_LANE_ENABLED
-/* lwIP glue shims (H2). Clock: same injected-clock rules as client_now_us. */
+/* lwIP glue shims. */
 static uint64_t
 cli_lwip_clock_wrapper(void *clock_ctx)
 {
     return client_now_us((const mqvpn_client_t *)clock_ctx);
 }
 
-/* lwIP-generated packets (SYN-ACK, ACKs, downlink data) are locally
- * originated by the stack, not tunnel-forwarded — hand them straight to
- * cbs.tun_output (the same sink every other lane's TUN delivery ends at)
- * WITHOUT forward_inner_ip's TTL decrement / dgram stats, which are
- * forwarding semantics. */
+/* lwIP's own packets (SYN-ACK, ACKs, downlink data) originate here, not in the
+ * tunnel, so they skip forward_inner_ip's TTL decrement and dgram stats. */
 static void
 cli_lwip_output_wrapper(const uint8_t *pkt, size_t len, void *output_ctx)
 {
@@ -525,8 +485,7 @@ MQVPN_INTERNAL void client_log(mqvpn_client_t *c, mqvpn_log_level_t level,
     __attribute__((format(printf, 3, 4)));
 #endif
 
-/* PR4 — non-static + visibility hidden so path_state_machine.c can call it
- * without exporting from libmqvpn.so. MSVC ignores visibility(). */
+/* MQVPN_INTERNAL: path_state_machine.c calls it. */
 MQVPN_INTERNAL
 void
 client_log(mqvpn_client_t *c, mqvpn_log_level_t level, const char *fmt, ...)
@@ -542,8 +501,7 @@ client_log(mqvpn_client_t *c, mqvpn_log_level_t level, const char *fmt, ...)
     c->cbs.log(level, buf, c->user_ctx);
 }
 
-/* PR4 - Fire public path_event callback from FSM body.
- * MSVC ignores visibility(). */
+/* Fires the public path_event callback; called from the FSM. */
 MQVPN_INTERNAL
 void
 path_fsm_fire_path_event(mqvpn_client_t *c, const path_entry_t *p)
@@ -558,21 +516,14 @@ path_fsm_fire_path_event(mqvpn_client_t *c, const path_entry_t *p)
 
 /* ─── Path observability helpers ─── */
 
-/* PR4 — set_path_state_with_log / path_log_state_change relocated to
- * path_state_machine.c (declarations in path_state_machine.h). The bodies
- * still call client_log/client_now_us via the non-static accessors. */
-
-/* Wrapper: check if path p has been in its current state too long, and if so
- * emit a LOG_W and debounce the next warning. */
+/* Warn when p has stayed in its state too long, at most once per debounce. */
 static void
 client_path_residence_check(mqvpn_client_t *c, path_entry_t *p, uint64_t now_us)
 {
     if (!path_should_warn_residence(p, now_us)) return;
 
     switch (p->status) {
-    /* The "stuck in PENDING" / "DEGRADED retry overdue" wordings are
-     * grepped by scripts/ci_e2e/sanitizer_check.sh as a suite-wide
-     * postcondition — rewording them silently disables that gate. */
+    /* scripts/ci_e2e/sanitizer_check.sh greps these two wordings. */
     case MQVPN_PATH_PENDING:
         LOG_W(c, "path[%lld %s] stuck in PENDING for %llu ms", (long long)p->handle,
               p->name, (unsigned long long)((now_us - p->state_entered_at_us) / 1000));
@@ -776,7 +727,7 @@ mqvpn_client_test_set_primary_path_idx(mqvpn_client_t *c, int idx)
 }
 
 /* Test hook: handle of the slot get_path_entry_for_send() resolves for an
- * xquic path_id (-1 if none). Hidden visibility, not public ABI. */
+ * xquic path_id (-1 if none). */
 MQVPN_INTERNAL
 mqvpn_path_handle_t
 mqvpn_client_test_get_send_handle_for_path(mqvpn_client_t *c, uint64_t xqc_path_id)
@@ -790,8 +741,7 @@ mqvpn_client_test_get_send_handle_for_path(mqvpn_client_t *c, uint64_t xqc_path_
 static int client_path_is_backup(const mqvpn_client_t *c, const path_entry_t *p,
                                  int bootstrap);
 
-/* Test hook: client_path_is_backup() for the slot `h`, -1 if there is none.
- * Hidden visibility, not public ABI. */
+/* Test hook: client_path_is_backup() for the slot `h`, -1 if there is none. */
 MQVPN_INTERNAL
 int
 mqvpn_client_test_path_is_backup(mqvpn_client_t *c, mqvpn_path_handle_t h, int bootstrap)
@@ -806,9 +756,8 @@ static int path_transport_send(mqvpn_client_t *c, path_entry_t *p,
                                const mqvpn_datagram_t *bufs, unsigned n,
                                const struct sockaddr *peer, socklen_t peerlen);
 
-/* Test hook: run path_transport_send() on the slot `h` toward the configured
- * server address. Returns the mapped result (k / MQVPN_TX_WOULD_BLOCK /
- * MQVPN_TX_FAILED). Hidden visibility, not public ABI. */
+/* Test hook: path_transport_send() on the slot `h` toward the server address.
+ * Returns k, MQVPN_TX_WOULD_BLOCK or MQVPN_TX_FAILED. */
 MQVPN_INTERNAL
 int
 mqvpn_client_test_transport_send(mqvpn_client_t *c, mqvpn_path_handle_t h,
@@ -1091,13 +1040,9 @@ mqvpn_client_test_force_state(mqvpn_client_t *c, mqvpn_client_state_t s)
     return 0;
 }
 
-/* P1 test-only: force the client into the ESTABLISHED + multipath_ready
- * shape that gates the Recovery/Stability timer block in
- * mqvpn_client_get_interest, without driving a real handshake. Writes the
- * connection-level c->state / c->multipath_ready directly (bypassing the
- * transition table); these are NOT path_entry_t lifecycle fields, so no
- * LINT-ALLOW is required. Hidden from libmqvpn.so's dynamic export table
- * (not part of the public ABI). */
+/* Test-only: set ESTABLISHED and multipath_ready directly (bypassing the
+ * transition table), which enables the path timers in
+ * mqvpn_client_get_interest, without a handshake. */
 MQVPN_INTERNAL
 int
 mqvpn_client_test_force_established(mqvpn_client_t *c)
@@ -1108,15 +1053,9 @@ mqvpn_client_test_force_established(mqvpn_client_t *c)
     return 0;
 }
 
-/* Test-only: kill the live connection through xquic's REAL local-close
- * machinery WITHOUT the disconnect bookkeeping (shutting_down stays 0 and
- * the state is not forced to CLOSED). The close notify then runs the same
- * path as a peer/transport-initiated death — cli_conn_destroy plus the
- * reconnect arming when enabled — leaving the path slots exactly as a
- * genuine drop leaves them (stale). Exists because the QUIC idle timeout is
- * a fixed 120 s (mqvpn_conn_settings.c), far beyond unit-test budgets.
- * Hidden from libmqvpn.so's dynamic export table (not part of the public
- * ABI). */
+/* Test-only: close the connection in xquic without disconnect()'s bookkeeping,
+ * so it ends as a transport death does (cli_conn_destroy, reconnect if
+ * enabled). Tests cannot wait for the 120 s idle timeout. */
 MQVPN_INTERNAL
 int
 mqvpn_client_test_kill_conn(mqvpn_client_t *c)
@@ -1128,11 +1067,9 @@ mqvpn_client_test_kill_conn(mqvpn_client_t *c)
 }
 
 /* Test-only: the current connection's datagram queue. _set_dgram_fq(c, 0)
- * frees it, so a test can reach the backpressure stop that a full xquic send
- * queue takes without one (the next connection gets a new queue);
- * _set_dgram_fq(c, 1) gives a test connection one. _dgram_fq_dropped returns
- * the packets the queue dropped, -1 without a queue. Hidden from
- * libmqvpn.so's dynamic export table (not part of the public ABI). */
+ * frees it, so a test can reach the backpressure stop a full xquic send queue
+ * takes without one; _set_dgram_fq(c, 1) gives a test connection one.
+ * _dgram_fq_dropped: packets the queue dropped, -1 without a queue. */
 MQVPN_INTERNAL
 int
 mqvpn_client_test_set_dgram_fq(mqvpn_client_t *c, int on)
@@ -1140,7 +1077,9 @@ mqvpn_client_test_set_dgram_fq(mqvpn_client_t *c, int on)
     if (!c || !c->conn) return -1;
     mqvpn_dgram_fq_free(c->conn->dgram_fq);
     c->conn->dgram_fq =
-        on ? mqvpn_dgram_fq_new(MQVPN_DGRAM_FQ_MAX_BYTES, MQVPN_DGRAM_FQ_QUANTUM) : NULL;
+        on ? mqvpn_dgram_fq_new(MQVPN_DGRAM_FQ_MAX_BYTES, MQVPN_DGRAM_FQ_MAX_WAIT_US,
+                                MQVPN_DGRAM_FQ_QUANTUM)
+           : NULL;
     return on && !c->conn->dgram_fq ? -1 : 0;
 }
 
@@ -1161,10 +1100,7 @@ mqvpn_client_test_dgram_fq_dropped(const mqvpn_client_t *c)
     return (int64_t)mqvpn_dgram_fq_dropped(c->conn->dgram_fq);
 }
 
-/* Test-only: read the armed reconnect deadline (0 = disarmed). Lets tests
- * pin the disarm-on-manual-connect / re-arm-on-failure contract without
- * exposing the field publicly. Hidden from libmqvpn.so's dynamic export
- * table (not part of the public ABI). */
+/* Test-only: the armed reconnect deadline (0 = disarmed). */
 MQVPN_INTERNAL
 uint64_t
 mqvpn_client_test_get_reconnect_scheduled_us(const mqvpn_client_t *c)
@@ -1172,11 +1108,8 @@ mqvpn_client_test_get_reconnect_scheduled_us(const mqvpn_client_t *c)
     return c ? c->reconnect_scheduled_us : 0;
 }
 
-/* P1 test-only: seed c->next_wake_us — the xquic-requested wake that
- * mqvpn_client_get_interest starts `ms` from (normally set by
- * cb_set_event_timer). Lets a pure-function test observe whether the
- * Recovery timer block clamps or leaves the wake untouched. Hidden from
- * libmqvpn.so's dynamic export table (not part of the public ABI). */
+/* Test-only: seed next_wake_us (normally set by cb_set_event_timer), the wake
+ * mqvpn_client_get_interest starts from. */
 MQVPN_INTERNAL
 int
 mqvpn_client_test_set_next_wake_us(mqvpn_client_t *c, uint64_t us)
@@ -1200,9 +1133,8 @@ client_init_handle(mqvpn_client_t *c, const mqvpn_config_t *cfg,
                    const mqvpn_client_callbacks_t *cbs, void *user_ctx)
 {
     memcpy(&c->config, cfg, sizeof(*cfg));
-    /* Clamp to the caller's struct_size: a platform built against an older
-     * (shorter) callbacks struct must not be over-read — appended fields
-     * stay NULL (c is calloc'd), which is the "callback unset" state. */
+    /* Copy only the caller's struct_size: fields an older platform lacks stay
+     * NULL (c is calloc'd), i.e. unset. */
     size_t cbs_size = (cbs->struct_size && cbs->struct_size < sizeof(*cbs))
                           ? cbs->struct_size
                           : sizeof(*cbs);
@@ -1231,18 +1163,14 @@ client_destroy_engine(mqvpn_client_t *c)
     }
 }
 
-/* Finalise a slot's transport exactly once: harvest ops.get_stats into the
- * retired totals (a failing get_stats consumes nothing), then ops.release.
- * Never closes anything — the platform owns the socket. The lifecycle flag
- * transport_released is set by the FSM (TRANSPORT_RELEASED) or, at destroy,
- * left as is because the object is going away. */
+/* Finalise a slot's transport once: add ops.get_stats to the retired totals,
+ * then ops.release. Closes nothing; the platform owns the socket. The FSM sets
+ * transport_released (destroy leaves it). */
 static void
 client_finalize_transport(mqvpn_client_t *c, path_entry_t *p)
 {
-    /* Snapshot, then clear the slot BEFORE calling out: transport callbacks
-     * must not re-enter the library, but if one does (platform bug) it finds
-     * an already-finalised slot (ops.send == NULL) and cannot trigger a
-     * second release. */
+    /* Clear the slot before calling out, so a (buggy) re-entrant transport
+     * callback cannot release it twice. */
     mqvpn_path_ops_t ops = p->ops;
     void *ctx = p->transport_ctx;
     memset(&p->ops, 0, sizeof(p->ops)); /* send == NULL: nothing installed */
@@ -1256,11 +1184,9 @@ client_finalize_transport(mqvpn_client_t *c, path_entry_t *p)
     if (ops.release) ops.release(ctx);
 }
 
-/* Field-guarded prefix copy of a caller's ops table: an optional function
- * pointer is taken only when the caller's struct_size covers it whole, so a
- * struct_size ending partway through a field can never yield a garbage
- * non-NULL pointer (a byte-wise memcpy of a prefix could). `send` presence
- * is validated by the caller. */
+/* Copy a caller's ops table, taking each optional pointer only when its
+ * struct_size covers the whole field (a prefix memcpy could yield half a
+ * pointer). The caller validates `send`. */
 static void
 client_copy_path_ops(mqvpn_path_ops_t *dst, const mqvpn_path_ops_t *src)
 {
@@ -1295,13 +1221,10 @@ client_tx_totals(const mqvpn_client_t *c, uint64_t *sends, uint64_t *datagrams)
 static void
 client_reset_path_runtime(mqvpn_client_t *c, path_entry_t *p)
 {
-    /* Pre-reconnect cleanup: a slot that was ACTIVE/STANDBY/DEGRADED before
-     * reconnect must drop xquic-side state and fall back to PENDING so the
-     * lifecycle invariant holds. Dispatched via PATH_EVENT_CONN_RESET which
-     * centralises the field clearing + state transition in path_on_conn_reset. */
+    /* Before reconnect: drop xquic-side state and fall back to PENDING
+     * (path_on_conn_reset). */
 
-    /* Observability state (not §3.3 lifecycle field) — clear directly so the
-     * next stuck-PENDING window can warn. */
+    /* not a lifecycle field: cleared here so the next stuck-PENDING can warn */
     p->last_residence_warn_at_us = 0;
 
     path_event_ctx_t ctx = {.now_us = client_now_us(c)};
@@ -1363,13 +1286,9 @@ cb_xqc_log_write(xqc_log_level_t lvl, const void *buf, size_t size, void *user_d
     mqvpn_client_t *c = (mqvpn_client_t *)user_data;
     if (!c->cbs.log) return;
 
-    /* Reverse map: xquic→mqvpn for display severity. xquic enum is
-     * REPORT=0, FATAL=1, ERROR=2, WARN=3, STATS=4, INFO=5, DEBUG=6.
-     * This is intentionally NOT the inverse of mqvpn_xqc_log_level
-     * (mqvpn_conn_settings.c) — the forward map shifts INFO→WARN to
-     * suppress xquic's per-packet noise at the engine level; this reverse
-     * map keeps incoming severity honest so a real xquic warning is shown
-     * as a warning, not relabelled as INFO. Don't symmetrize the two. */
+    /* xquic → mqvpn severity. Not the inverse of mqvpn_xqc_log_level, which
+     * maps INFO to xquic WARN to cut per-packet noise [DD §5]: an xquic
+     * warning is shown as a warning. */
     mqvpn_log_level_t ml;
     switch (lvl) {
     case XQC_LOG_REPORT:
@@ -1402,33 +1321,14 @@ cb_xqc_log_write(xqc_log_level_t lvl, const void *buf, size_t size, void *user_d
 
 /* ─── UDP write callback (xquic → network) ─── */
 
-/* Return code for a per-path send the slot's transport reported as failed.
- *
- * Per xquic's write_socket_ex contract (xquic.h xqc_socket_write_ex_pt),
- * XQC_SOCKET_ERROR triggers xqc_conn_should_close(), which tears down the
- * WHOLE connection once it is down to its last active path (active_path_count
- * < 2).
- *
- * Design: a send error is NEVER taken as proof of path death. Path life is
- * decided solely by the platform monitors (netlink_mon / route_mon), which
- * detach a dead path (transport_attached=0). While any path is still attached,
- * a failed send is downgraded to EAGAIN (xquic keeps the connection and
- * retries); only when the monitors have detached every path does the hard
- * XQC_SOCKET_ERROR propagate and close/reconnect.
- *
- * Send errors are untrustworthy on macOS because IP_BOUND_IF does not
- * restrict the route lookup to the bound device up front the way Linux's
- * SO_BINDTODEVICE does — it validates interface consistency against a lookup
- * on the SHARED routing tree. A failover on a DIFFERENT interface invalidates
- * cached routes, forcing surviving sockets to re-run the lookup, and while
- * the table is being reconstructed there may transiently be no route
- * consistent with the bound scope: a send on a perfectly healthy path
- * fails. This applies even to a sole remaining path (e.g. during the scoped
- * server-pin re-install window), so the downgrade deliberately covers the
- * single-path case too — do NOT "tighten" this guard to exclude the failing
- * path itself; that reintroduces the ~5s full reconnect (new tunnel IP) on
- * transient flux. Other platforms' sockets do not fail this way, so this
- * branch rarely fires there.
+/* Return code for a send the slot's transport reported as failed.
+ * XQC_SOCKET_ERROR makes xquic close the whole connection once it is down to
+ * its last active path, and a send error is not proof of path death: the
+ * platform monitors decide that by detaching the path. So while any path is
+ * attached, the failure becomes EAGAIN, even for that path alone. On macOS,
+ * IP_BOUND_IF checks the shared routing tree, so while routes are rebuilt
+ * after a failover elsewhere, sends on a healthy path fail for a moment; an
+ * error would force a full reconnect with a new tunnel IP.
  *
  * A connection we close to move on (the handshake or path ID watchdog, an
  * unusable CONNECT-IP response, a deferred close of a failed setup) has nothing left
@@ -1467,6 +1367,11 @@ path_send_failed(path_entry_t *p)
     return MQVPN_TX_FAILED;
 }
 
+/* Offer n datagrams to an attached slot's transport. A 0 return (contract
+ * violation) counts as MQVPN_TX_FAILED; failures are logged at a bounded rate;
+ * bytes_tx counts the accepted prefix. Callers must map the result for xquic:
+ * MQVPN_TX_WOULD_BLOCK / MQVPN_TX_FAILED (-1 / -2) equal XQC_SOCKET_ERROR /
+ * XQC_SOCKET_EAGAIN with the meanings swapped. */
 static int
 path_transport_send(mqvpn_client_t *c, path_entry_t *p, const mqvpn_datagram_t *bufs,
                     unsigned n, const struct sockaddr *peer, socklen_t peerlen)
@@ -1507,30 +1412,23 @@ path_transport_send(mqvpn_client_t *c, path_entry_t *p, const mqvpn_datagram_t *
     return k;
 }
 
-/* Non-path-aware send. UNREACHABLE on the client by construction, and kept
- * only so the callback table stays complete: xquic dispatches here solely in
- * the `else` of `if (conn->transport_cbs.write_socket_ex)`, and
- * init_xquic_engine always registers write_socket_ex — which xquic in turn
- * requires (a NULL one makes a NAT-rebinding path challenge fail outright).
- * `conn->transport_cbs` is a one-shot copy of the engine's table with no
- * per-connection override, so no configuration can route traffic here. It is
- * therefore also untestable; do not write a unit test against it, and do not
- * let its slot selection drift from get_path_entry_for_send's. */
+/* Non-path-aware send, unreachable on the client: xquic calls it only without
+ * write_socket_ex, which init_xquic_engine always registers (xquic needs it for
+ * NAT-rebinding path challenges). Its slot choice matches the fallback of
+ * get_path_entry_for_send. */
 static ssize_t
 cb_write_socket(const unsigned char *buf, size_t size, const struct sockaddr *peer,
                 socklen_t peerlen, void *conn_user_data)
 {
     cli_conn_t *conn = (cli_conn_t *)conn_user_data;
     mqvpn_client_t *c = conn->client;
-    /* Prefer the rotated handshake primary (issue #46); fall back to any
-     * still-attached slot if the primary was dropped mid-session. */
     int idx;
     int pidx = c->primary_path_idx;
     if (pidx < c->n_paths && c->paths[pidx].transport_attached)
         idx = pidx;
     else
         idx = first_active_idx(c);
-    if (idx < 0) return XQC_SOCKET_ERROR; /* no transport at all: as before */
+    if (idx < 0) return XQC_SOCKET_ERROR; /* no transport at all */
 
     mqvpn_datagram_t d = {buf, size};
     int k = path_transport_send(c, &c->paths[idx], &d, 1, peer, peerlen);
@@ -1546,8 +1444,7 @@ cb_write_socket_ex(uint64_t path_id, const unsigned char *buf, size_t size,
     cli_conn_t *conn = (cli_conn_t *)conn_user_data;
     mqvpn_client_t *c = conn->client;
     path_entry_t *p = get_path_entry_for_send(c, path_id);
-    /* A dropped slot bound to this path_id is returned deliberately and
-     * refused here (drop-window semantics: never fall through to a sibling). */
+    /* a dropped slot is refused, not replaced (see get_path_entry_for_send) */
     if (!p || !p->transport_attached) return path_send_dead_retcode(conn);
 
     mqvpn_datagram_t d = {buf, size};
@@ -1558,18 +1455,11 @@ cb_write_socket_ex(uint64_t path_id, const unsigned char *buf, size_t size,
 }
 
 #if defined(__linux__)
-/* Batched send: xquic hands a burst (<= XQC_MAX_SEND_MSG_ONCE) for one path;
- * the transport decides how to put it on the wire (GSO / sendmmsg / one by
- * one) and reports the accepted prefix, which is exactly xquic's mmsg
- * contract.
- *
- * Return shape: a DATAGRAM COUNT, not a byte count. xquic's own header doc
- * for write_mmsg_ex says "bytes of data which is successfully sent" and is
- * wrong — xqc_send_burst feeds the value straight into
- * xqc_on_packets_send_burst, which dequeues that many packet_outs. Trust the
- * code, not the doc; "fixing" this to return bytes would corrupt the send
- * queue. The single-datagram callbacks below do return bytes (xquic tests
- * `sent != len`). */
+/* Batched send: xquic hands one path's burst (<= XQC_MAX_SEND_MSG_ONCE); the
+ * transport picks GSO, sendmmsg or single sends and reports the accepted
+ * prefix. Returns a datagram count, not bytes: xquic's header doc says bytes,
+ * but xqc_send_burst dequeues that many packets. The single-datagram
+ * callbacks return bytes. */
 static ssize_t
 cb_write_mmsg_ex(uint64_t path_id, const struct iovec *msg_iov, unsigned int vlen,
                  const struct sockaddr *peer, socklen_t peerlen, void *conn_user_data)
@@ -1595,21 +1485,18 @@ cb_write_mmsg_ex(uint64_t path_id, const struct iovec *msg_iov, unsigned int vle
 
 /* ─── TLS callbacks ─── */
 
-/* The name the server certificate must match: the configured TLS server
- * name, or the server host when unset. Shared by the connect path (SNI) and
- * the verifier callback so both sides agree on one name. */
+/* The name the server certificate must match (SNI and the verifier): the TLS
+ * server name, or the server host when unset. */
 static const char *
 cli_effective_sni(const mqvpn_config_t *cfg)
 {
     return cfg->tls_server_name[0] ? cfg->tls_server_name : cfg->server_host;
 }
 
-/* A rejected server certificate, whoever judged it (the platform verifier or
- * the library): one ERROR line and tunnel_closed(MQVPN_ERR_TLS) now, instead
- * of a plain close after the 3-PTO drain that follows the handshake alert; the
- * conn-close notify that comes later is gated by tunnel_notified. Runs inside
- * xqc_engine_main_logic: the platform handler must not re-enter libmqvpn
- * (documented on mqvpn_tunnel_closed_fn). */
+/* A rejected server certificate (platform verifier or library): log it and
+ * fire tunnel_closed(MQVPN_ERR_TLS) now, not a plain close after the 3-PTO
+ * drain; tunnel_notified suppresses the later close notify. Runs inside
+ * xqc_engine_main_logic, so the handler must not re-enter libmqvpn. */
 static void
 cli_report_cert_rejected(cli_conn_t *conn)
 {
@@ -1655,15 +1542,10 @@ mqvpn_client_cert_check(const mqvpn_config_t *cfg, const unsigned char *const ce
                : -1;
 }
 
-/* xquic hands us the chain the server presented (leaf first, DER). Reached
- * on every handshake when a pin or a verifier is configured (APP_VERIFY): the
- * pin, else the verifier, is the sole judge. Without either, xquic's legacy path
- * routes only an unknown issuer (X509 error 20) here; refusing it is a library-side
- * rejection like any other, reported by cb_cert_verify_failed, so this site
- * stays silent rather than report it twice. insecure never gets here:
- * verify_mode is NONE and xquic installs no callback. An empty chain is
- * rejected by the ssl library before this point. conn_user_data is always
- * the cli_conn_t passed to xqc_h3_connect. */
+/* The chain the server presented (leaf first, DER). With a pin or a verifier
+ * (APP_VERIFY) this runs on every handshake and is the only judge. Without
+ * either, xquic sends only an unknown issuer (X509 error 20) here, and
+ * cb_cert_verify_failed reports the rejection. Never reached under insecure. */
 static int
 cb_cert_verify(const unsigned char *certs[], const size_t cert_len[], size_t certs_len,
                void *conn_user_data)
@@ -1674,7 +1556,7 @@ cb_cert_verify(const unsigned char *certs[], const size_t cert_len[], size_t cer
     if (mqvpn_client_cert_check(cfg, certs, cert_len, certs_len,
                                 cli_effective_sni(cfg)) == 0)
         return 0;
-    /* No pin and no verifier: xquic's library path reports it (see above). */
+    /* no pin and no verifier: cb_cert_verify_failed reports it */
     if (cfg->has_server_pin || cfg->cert_verify_fn) cli_report_cert_rejected(conn);
     return -1;
 }
@@ -1771,12 +1653,8 @@ cb_h3_conn_handshake_finished(xqc_h3_conn_t *h3_conn, void *user_data)
         cli_signal_connect_fail(conn, MQVPN_ERR_ENGINE, 0);
 }
 
-/* Map a non-200 CONNECT-IP :status to a pre-establishment failure reason.
- * Pure → unit-testable without a live connection. Per RFC 9110 §15.5.2 (401) /
- * §15.5.4 (403) both signal auth failure. NB: the server currently sends 403
- * for max-clients too, so a full server legibly surfaces as AUTH; giving
- * capacity a distinct status (503→MAX_CLIENTS) needs a server-side change and
- * is a documented follow-up, out of this plan's client+iOS scope. */
+/* 401 and 403 are auth failures (RFC 9110 §15.5.2, §15.5.4). The server also
+ * sends 403 when it is full, so that shows as AUTH too. */
 static mqvpn_error_t
 cli_classify_status(int status)
 {
@@ -1818,26 +1696,17 @@ cli_signal_connect_fail(cli_conn_t *conn, mqvpn_error_t reason, int status_for_l
     assert(!conn->tunnel_ok);          /* every caller gates on !tunnel_ok / non-200 */
     conn->tunnel_notified = 1;
     conn->notified_reason = reason;
-    /* "CONNECT-IP request failed" is an e2e marker (scripts/ci_e2e/test_multiclient.sh)
-     * and must keep printing once for the CONNECT-IP witnesses. A TLS
-     * rejection never sent a request, so it stays silent here —
-     * cli_report_cert_rejected already logged "TLS certificate verification
-     * failed". */
+    /* e2e marker (scripts/ci_e2e/test_multiclient.sh). A TLS rejection sent no
+     * request and cli_report_cert_rejected has logged it. */
     if (reason != MQVPN_ERR_TLS)
         LOG_W(c, "CONNECT-IP request failed (status=%d) → tunnel_closed(%d)",
               status_for_log, (int)reason);
     if (c->cbs.tunnel_closed) c->cbs.tunnel_closed(reason, c->user_ctx);
 }
 
-/* cb_h3_conn_close's platform notification, factored out so the once-flag
- * gate is unit-testable without a live xqc_h3_conn_t (xqc_h3_conn_get_errno
- * dereferences it unconditionally). Do NOT discriminate on conn->tunnel_ok
- * here: vendored xquic runs the stream close-notify BEFORE the conn
- * close-notify (xqc_conn.c destroys streams first), so cb_request_close has
- * already zeroed tunnel_ok by now — a tunnel_ok test would be always-false
- * and mislabel post-establishment drops as PROTOCOL. The once-flag alone
- * gives exactly-once and preserves CLOSED for a genuine post-establishment
- * drop. */
+/* cb_h3_conn_close's platform notification, split out so tests need no live
+ * xqc_h3_conn_t. Do not test tunnel_ok: xquic closes the streams first, so
+ * cb_request_close has already cleared it. */
 static void
 cli_notify_conn_closed(mqvpn_client_t *c, cli_conn_t *conn)
 {
@@ -2047,17 +1916,12 @@ cli_masque_start_tunnel(cli_conn_t *conn)
 }
 
 #ifdef MQVPN_HYBRID_TCP_LANE_ENABLED
-/* H2: open the per-flow CONNECT `:protocol=mqvpn-tcp` H3 request for a
- * freshly lwIP-accepted TCP-lane flow. NOT static — called cross-TU from
- * tcp_lane.c's accept callback (the one deliberate coupling point; prototype
- * lives in tcp_lane.h). Every failure path here is post-SYN-ACK, so it must
- * reject via mqvpn_tcp_lane_abort_pending — never fall the flow back to RAW.
- *
- * Returns 0 when the flow proceeds; nonzero (abort_pending's return,
- * propagated verbatim) when a failure path tore the flow down AND
- * tcp_abort()ed its pcb. This runs INSIDE lwIP's accept callback frame,
- * which must return ERR_ABRT in that case — lwIP's tcp_process would
- * otherwise keep using the freed pcb (see the contracts in tcp_lane.h). */
+/* Open the CONNECT `:protocol=mqvpn-tcp` request for a TCP-lane flow lwIP has
+ * just accepted; called from tcp_lane.c's accept callback (prototype in
+ * tcp_lane.h). Failures come after the SYN-ACK, so they reject with
+ * mqvpn_tcp_lane_abort_pending, never fall back to RAW.
+ * Returns 0 when the flow proceeds, else abort_pending's nonzero return: the
+ * pcb was aborted and the accept callback must return ERR_ABRT. */
 int
 cli_tcp_lane_open_stream(void *client_ctx, void *flow_handle, const mqvpn_flow_key_t *key)
 {
@@ -2082,18 +1946,9 @@ cli_tcp_lane_open_stream(void *client_ctx, void *flow_handle, const mqvpn_flow_k
     xqc_h3_request_t *req = xqc_h3_request_create(
         c->engine, &conn->cid, ss.recv_rate_bytes_per_sec ? &ss : NULL, stream);
     if (!req) {
-        /* Known v1 simplification: NULL here is transient stream-credit
-         * exhaustion, treated as a reject instead of queue-and-retry.
-         * The concurrent flow count is NOT the binding constraint: QUIC
-         * MAX_STREAMS is cumulative-id based, and xquic's peer side extends
-         * the limit by another initial_max_streams_bidi (default 1024) each
-         * time an opened stream id crosses half the current allowance
-         * (xqc_stream_do_create_flow_ctl), so credit tracks streams opened,
-         * not streams still open. What remains reachable is a burst that
-         * opens more than the outstanding allowance within one RTT, before
-         * the peer's MAX_STREAMS lands — likelier now that the flow cap can
-         * be configured up to 4096. That degrades to a reset (tcp_abort) for
-         * the one flow, never a hang, which is why it stays a reject. */
+        /* Out of stream credit: a burst opened more streams than the
+         * allowance within one RTT, before the peer's MAX_STREAMS arrived.
+         * Rejected, not queued: that flow gets a reset, never a hang. */
         LOG_E(c, "connect-tcp: xqc_h3_request_create failed (stream credit?)");
         free(stream);
         return mqvpn_tcp_lane_abort_pending(flow_handle);
@@ -2104,13 +1959,8 @@ cli_tcp_lane_open_stream(void *client_ctx, void *flow_handle, const mqvpn_flow_k
     snprintf(authority, sizeof(authority), "%s:%d", c->config.server_host,
              c->config.server_port);
 
-    /* Original inner destination — see mqvpn_tcp_lane_format_connect_path's
-     * doc comment (tcp_lane.h) for the key-field byte-order contract and the
-     * MQVPN_TCP_CONNECT_PATH_CAP worst-case sizing this relies on. A negative
-     * return is inet_ntop failure (path left unwritten) — reject via the same
-     * abort path the allocation failures above use, so the later strlen(path)
-     * never reads an uninitialized buffer. Dead today (AF_INET6 hardcoded,
-     * cap large enough) but guards a future refactor. */
+    /* The original inner destination (format: mqvpn_tcp_lane_format_connect_path).
+     * On failure path is unwritten, so reject. */
     char path[MQVPN_TCP_CONNECT_PATH_CAP];
     if (mqvpn_tcp_lane_format_connect_path(path, sizeof(path), key) < 0) {
         LOG_E(c, "connect-tcp: could not format request path");
@@ -2170,12 +2020,9 @@ cli_tcp_lane_open_stream(void *client_ctx, void *flow_handle, const mqvpn_flow_k
     return 0;
 }
 
-/* H2/Task 10: uplink body send for the TCP lane. Cross-TU like
- * cli_tcp_lane_open_stream above (prototype in tcp_lane.h) — tcp_lane.c
- * never includes xquic headers, so xquic's return codes are normalized to
- * the MQVPN_TCP_LANE_H3_SEND_* contract at this boundary. len == 0 with
- * fin == 1 is the uplink half-close (xqc_h3_request_send_body documents the
- * fin-only shape; data may be NULL then). */
+/* TCP-lane uplink body send. tcp_lane.c does not include xquic, so xquic's
+ * results map to MQVPN_TCP_LANE_H3_SEND_* here. len 0 with fin 1 is the
+ * uplink half-close (buf may be NULL then). */
 ssize_t
 cli_tcp_lane_h3_send(void *h3_request, const uint8_t *buf, size_t len, int fin)
 {
@@ -2188,15 +2035,8 @@ cli_tcp_lane_h3_send(void *h3_request, const uint8_t *buf, size_t len, int fin)
     return ret;
 }
 
-/* H2/Task 11: downlink body recv for the TCP lane. Cross-TU like
- * cli_tcp_lane_h3_send above — same one-way boundary, same normalization
- * duty, opposite direction. xqc_h3_request_recv_body (third_party/xquic
- * src/http3/xqc_h3_request.c) writes *fin unconditionally on every call
- * (starts XQC_FALSE, may become true), including alongside n > 0: the final
- * DATA frame's bytes and its FIN can arrive in the SAME recv_body call, not
- * only as a separate zero-byte "fin-only" call — both shapes are real wire
- * behavior (confirmed by reading the vendored implementation), not a
- * simplification tcp_lane.c's caller may skip handling. */
+/* TCP-lane downlink body recv, mapped to MQVPN_TCP_LANE_H3_RECV_*. *fin can
+ * come with n > 0 (the last bytes and FIN in one call), not only alone. */
 ssize_t
 cli_tcp_lane_h3_recv(void *h3_request, uint8_t *buf, size_t len, int *fin)
 {
@@ -2208,13 +2048,8 @@ cli_tcp_lane_h3_recv(void *h3_request, uint8_t *buf, size_t len, int *fin)
     return n;
 }
 
-/* H2/Task 12: close-mapping RST direction for the TCP lane. Cross-TU like
- * cli_tcp_lane_h3_send/_recv above — wraps xqc_h3_request_close (sends
- * RESET_STREAM to the peer; h3_request_close_notify fires later when xquic
- * finally destroys the request struct, whatever the close reason). void:
- * every caller in tcp_lane.c has already unconditionally decided the flow
- * is dead, so there is no different action to take on success vs. failure
- * here (matches tcp_abort's void contract on the pcb side). */
+/* Reset a TCP-lane request; cb_request_close follows when xquic destroys it.
+ * void: every caller has already given the flow up. */
 void
 cli_tcp_lane_h3_close(void *h3_request)
 {
@@ -2278,9 +2113,8 @@ ip_prefix_wellformed(uint8_t ip_ver, const uint8_t *addr, uint8_t prefix)
 
 /* Whether an ADDRESS_ASSIGN capsule payload is well formed (RFC 9484
  * §4.7.1): every Assigned Address parses to the end of the payload and has a
- * well-formed prefix. The platforms size the TUN's netmask from the prefix,
- * so one that is out of range must not reach them. 0 if well formed, -1 if
- * not. Declared in mqvpn_internal.h for the unit tests. */
+ * well-formed prefix (the platforms size the TUN netmask from it). 0 if well
+ * formed, -1 if not. */
 int
 mqvpn_address_assign_validate(const uint8_t *payload, size_t len)
 {
@@ -2438,19 +2272,9 @@ process_capsules(cli_stream_t *stream)
 
 /* ─── H3 request callbacks ─── */
 
-/* H2/Task 12: peer sent RESET_STREAM — xquic is already tearing this
- * request down (verified against the vendored source: this notify fires
- * ONLY on RESET_STREAM frame reception, never on a clean bidi-FIN
- * completion or on STOP_SENDING alone — see tcp_lane.h's
- * mqvpn_tcp_lane_on_h3_closing doc for the full citation trail). CONNECT-IP
- * ignores this: the tunnel stream has no separate per-flow teardown
- * concept, and its own close is handled via cb_request_close/
- * h3_conn_close_notify instead — routing it here too would be a no-op
- * anyway (mqvpn_tcp_lane_on_h3_closing only exists for the TCP lane), so
- * the CONNECT-IP case is simply not routed. (void)err: the flow is dead
- * either way, no err-code-specific handling needed (deliberate
- * simplification, matching cb_h3_conn_close's coarse-grained treatment
- * elsewhere in this file). */
+/* The peer sent RESET_STREAM (only that, not a clean FIN or STOP_SENDING; see
+ * mqvpn_tcp_lane_on_h3_closing). Only TCP-lane flows act on it; the CONNECT-IP
+ * stream's close goes through cb_request_close. */
 static void
 cb_request_closing_notify(xqc_h3_request_t *h3_request, xqc_int_t err, void *user_data)
 {
@@ -2506,32 +2330,15 @@ cb_request_close(xqc_h3_request_t *h3_request, void *user_data)
     (void)h3_request;
     cli_stream_t *stream = (cli_stream_t *)user_data;
     if (stream) {
-        /* Only the CONNECT-IP tunnel stream owns tunnel_ok — a closing
-         * per-flow connect-tcp stream must not flip the tunnel dead. */
+        /* only the CONNECT-IP stream owns tunnel_ok */
         if (stream->conn && stream->role == CLI_STREAM_ROLE_CONNECT_IP) {
             cli_connect_ip_on_request_close(stream->conn);
         }
 #ifdef MQVPN_HYBRID_TCP_LANE_ENABLED
-        /* Task 12 (reconciliation G): this is the FINAL close notify for
-         * ANY reason (clean bidi-FIN, RST, or an explicit close call) —
-         * xqc_h3_request_destroy calls it unconditionally right before
-         * freeing the request struct (verified: exactly one call site,
-         * third_party/xquic src/http3/xqc_h3_stream.c). Route to
-         * on_h3_closing BEFORE freeing the stream below so no path can ever
-         * leave a flow with a dangling h3_request/stream pointer: a flow
-         * that already went through a different teardown (RST from us,
-         * on_stream_rejected, on_relay_error, or the RESET_STREAM
-         * closing-notify above) is already removed, so this is an
-         * idempotent no-op lookup miss for it; a flow that reached this
-         * point via a clean bidi-FIN completion has ALSO already cleared
-         * its f->stream to NULL (tcp_lane_finish_clean_close runs
-         * synchronously well before xquic gets around to destroying the
-         * request, and transitions the flow to a CLOSING routing-residency
-         * marker rather than removing it outright — C1 — but either way
-         * f->stream == NULL never matches a real stream pointer, so the
-         * lookup below still misses) — this call exists
-         * for the one remaining shape: a request that closes for some
-         * OTHER reason without either teardown path having run first. */
+        /* The final close notify, whatever the reason (xquic calls it just
+         * before freeing the request). Tell the lane before freeing the
+         * stream so no flow keeps a dangling pointer; a flow already torn
+         * down another way no longer matches, so this is a no-op for it. */
         if (stream->conn && stream->role == CLI_STREAM_ROLE_CONNECT_TCP) {
             mqvpn_tcp_lane_on_h3_closing(stream->conn->tcp_lane, stream);
         }
@@ -2638,11 +2445,8 @@ static void
 cli_connect_ip_scan_headers(cli_conn_t *conn, const xqc_http_headers_t *headers)
 {
     mqvpn_client_t *c = conn->client;
-    /* Exactly one FINAL (>=200) :status decides the conn. Seeded from the
-     * conn so a section arriving after the decision (duplicate pseudo-header
-     * in a crafted response, or a later trailer section) can never fire
-     * cli_signal_connect_fail with tunnel_ok already set, nor resurrect
-     * tunnel_ok on a conn whose failure is already latched. */
+    /* One final (>= 200) :status decides the conn. Seeded from the conn so a
+     * later section (a duplicate, trailers) cannot change a decided conn. */
     int final_seen = conn->tunnel_ok || conn->tunnel_notified;
     int decided_200 = 0;  /* THIS section carried the deciding 200 */
     int reorder_echo = 0; /* THIS section carried the mqvpn-reorder echo */
@@ -2696,10 +2500,8 @@ cli_connect_ip_scan_headers(cli_conn_t *conn, const xqc_http_headers_t *headers)
         }
     }
 
-    /* §19.2/§19.3: the server echoes mqvpn-reorder in its 200 response
-     * only — accept the echo solely from the section that carried the
-     * deciding 200 (order independent within it), so an echo smuggled into
-     * an interim response or trailers can't enable TX stamping. */
+    /* Echoes count only from the section that carried the deciding 200, so
+     * one in an interim response or trailers cannot enable TX stamping. */
     if (decided_200 && reorder_echo) {
         conn->peer_reorder_supported = 1;
         LOG_I(c, "peer advertised mqvpn-reorder; TX stamping enabled");
@@ -2836,21 +2638,10 @@ cli_connect_ip_on_body(cli_stream_t *stream, xqc_h3_request_t *h3_request)
          * cb_dgram_mss_updated only notifies a change from it. */
         c->last_notified_mtu = tun_mtu;
 
-        /* Hybrid: learn the tunnel subnet for the classifier's TCP-lane
-         * exclusion. The full rationale (server ACL denies the tunnel
-         * subnet unconditionally → lane could only RST; RAW keeps intra-VPN
-         * TCP working) and the v4 /24 and v6 /112 widening rules (with their pool-width
-         * limitations) live on mqvpn_tunnel_subnet_learn / mqvpn_tunnel_prefix6_effective
-         * and client_tunnel_subnet in classifier.h. Deliberately OUTSIDE the
-         * MQVPN_HYBRID_TCP_LANE_ENABLED block: lane-less builds still
-         * classify for counters and must report the same verdicts.
-         * client_tunnel_subnet[0] is v4 (always learned here); [1] is the v6
-         * tunnel subnet, learned only once an IPv6 address has actually been
-         * assigned. The classifier's family-aware TCP-lane carve-out consumes
-         * [1] for v6 flows exactly as it consumes [0] for v4 (see
-         * classify()'s tunnel-subnet check), for the same reason: laning a
-         * tunnel-subnet destination would only draw a server RESET, so it
-         * stays RAW. */
+        /* Learn the tunnel subnets ([0] v4, [1] v6 once assigned): the
+         * classifier keeps TCP to them RAW, as the server would reset a laned
+         * flow (see client_tunnel_subnet in classifier.h). Outside the lane
+         * #ifdef: lane-less builds still classify for the counters. */
         mqvpn_tunnel_subnet_learn(conn->assigned_ip, (int)conn->assigned_prefix,
                                   &c->config.hybrid.client_tunnel_subnet[0]);
         if (conn->addr6_assigned) {
@@ -2859,33 +2650,19 @@ cli_connect_ip_on_body(cli_stream_t *stream, xqc_h3_request_t *h3_request)
         }
 
 #ifdef MQVPN_HYBRID_TCP_LANE_ENABLED
-        /* Sanitize the [Hybrid] block at its consumer, BEFORE the enabled
-         * gate below (validate-at-consumer pattern — mirrors
-         * mqvpn_reorder_config_validate at mqvpn_reorder_rx_new and the
-         * server-side check in mqvpn_server_new): the INI/JSON loaders store
-         * raw scalars, so an invalid block (e.g. TcpMaxFlows = 0) reaches
-         * here unchecked and would size the lane's flow table from garbage.
-         * PER-FIELD reset (mqvpn_hybrid_config_sanitize), never a
-         * whole-block default reset: enabled and every valid field stay as
-         * configured — an unrelated scalar typo must not silently disable
-         * the whole TCP lane (nor, on the server side, drop ACL policy).
-         * Warned per field; never a hard failure. Idempotent across
-         * reconnects: the reset makes the config valid, so the warns fire
-         * at most once per client. */
+        /* Sanitize [Hybrid] at its consumer: the loaders store raw scalars,
+         * and e.g. TcpMaxFlows = 0 would size the flow table. Field by field,
+         * so one typo does not disable the lane. The reset makes the config
+         * valid, so each warning fires once per client. */
         {
             const char *bad_fields[8];
             int n_bad = mqvpn_hybrid_config_sanitize(&c->config.hybrid, bad_fields, 8);
             for (int i = 0; i < n_bad && i < 8; i++)
                 LOG_W(c, "invalid [Hybrid] %s; using default", bad_fields[i]);
         }
-        /* H2: bring up the lwIP TCP-lane stack now that the inner MTU is
-         * resolved (lwIP derives each pcb's MSS from netif->mtu at accept
-         * time). Gate mirrors the classifier's TCP-lane rule: enabled &&
-         * tcp mode != raw. Alloc failure degrades to RAW (lwip_ctx stays
-         * NULL), same policy as the reorder engines above. The !lwip_ctx
-         * guard's stale-MTU case is unreachable today: this block only
-         * re-fires for a NEW conn (reconnect destroys the old conn — and
-         * its lwip_ctx — first), never twice on the same conn. */
+        /* Bring up lwIP now that the inner MTU is known (it sets each pcb's
+         * MSS). Same gate as the classifier's TCP-lane rule; on allocation
+         * failure the lane stays off (RAW). */
         if (!conn->lwip_ctx && c->config.hybrid.enabled &&
             c->config.hybrid.tcp_mode != MQVPN_HYBRID_TCP_RAW) {
             conn->lwip_ctx = mqvpn_lwip_ctx_new(cli_lwip_clock_wrapper, c,
@@ -2893,12 +2670,8 @@ cli_connect_ip_on_body(cli_stream_t *stream, xqc_h3_request_t *h3_request)
             if (!conn->lwip_ctx)
                 LOG_W(c, "lwIP ctx create failed; TCP lane disabled (RAW fallback)");
         }
-        /* Flow table rides the same lifecycle. Coherence rule: tcp_lane is
-         * created only when lwip_ctx exists, and a tcp_lane alloc failure
-         * tears lwip_ctx back down — the ingress path guards on tcp_lane
-         * alone and dereferences lwip_ctx. Hash seed mirrors the reorder
-         * engines' per-conn derivation (client clock ^ conn_id; §6.2 needs
-         * no peer agreement). */
+        /* tcp_lane exists only with lwip_ctx (see the field); seeded like the
+         * reorder engines, clock ^ conn_id. */
         if (conn->lwip_ctx && !conn->tcp_lane) {
             uint64_t lane_seed = client_now_us(c) ^ ((uint64_t)c->conn_id << 32);
             conn->tcp_lane = mqvpn_tcp_lane_new(&c->config.hybrid, lane_seed, c,
@@ -2908,15 +2681,10 @@ cli_connect_ip_on_body(cli_stream_t *stream, xqc_h3_request_t *h3_request)
                 mqvpn_lwip_ctx_free(conn->lwip_ctx);
                 conn->lwip_ctx = NULL;
             } else {
-                /* Task 8: accepted flows land in the lane's accept callback,
-                 * which opens the per-flow H3 stream back through
-                 * cli_tcp_lane_open_stream above. */
+                /* accepted flows open their stream via cli_tcp_lane_open_stream */
                 mqvpn_lwip_ctx_set_accept_cb(conn->lwip_ctx, mqvpn_tcp_lane_lwip_accept,
                                              conn->tcp_lane);
-                /* Surface the lane's pcb-pool clamp: a configured cap above
-                 * the build profile's pool bound is silently reduced inside
-                 * lane_new (by design), so this is the one place the
-                 * operator learns their value was not honored. */
+                /* lane_new lowers a cap above the lwIP pcb pool bound; say so */
                 uint32_t eff = mqvpn_tcp_lane_effective_max_flows(conn->tcp_lane);
                 if (eff < c->config.hybrid.tcp_max_flows) {
                     LOG_W(c,
@@ -2997,12 +2765,7 @@ cli_connect_ip_on_body(cli_stream_t *stream, xqc_h3_request_t *h3_request)
 }
 
 #ifdef MQVPN_HYBRID_TCP_LANE_ENABLED
-/* Parse the numeric ":status" pseudo-header out of a response header block.
- * Returns the parsed status code, or -1 if absent/malformed. Kept local
- * (not shared with cli_connect_ip_on_headers above): that function only
- * ever matches the exact literal "200", never needs a general numeric
- * range, and factoring a shared helper would mean touching the already-
- * shipped CONNECT-IP tunnel path for no behavioral gain here. */
+/* The response's :status (100..599), or -1 if absent or malformed. */
 static int
 cli_connect_tcp_parse_status(xqc_http_headers_t *hdrs)
 {
@@ -3039,10 +2802,8 @@ cli_connect_tcp_note_status(mqvpn_client_t *c, cli_conn_t *conn, int status)
     conn->tcp_lane_refused = 1;
 }
 
-/* mqvpn-tcp CONNECT stream: response headers gate the flow. A 2xx moves the
- * flow PENDING_STREAM -> ACTIVE (uplink may now flow); anything else is a
- * rejection routed to the lane (Task 12 does the real tcp_abort + removal;
- * this only signals it). */
+/* mqvpn-tcp response headers: a 2xx makes the flow ACTIVE (uplink may flow),
+ * anything else rejects it. */
 static void
 cli_connect_tcp_on_headers(cli_stream_t *stream, xqc_h3_request_t *h3_request)
 {
@@ -3059,23 +2820,9 @@ cli_connect_tcp_on_headers(cli_stream_t *stream, xqc_h3_request_t *h3_request)
     }
 }
 
-/* mqvpn-tcp CONNECT stream: response body. Routes to the per-flow downlink
- * pump (tcp_lane.c), which locates the flow by this stream's back-pointer
- * and drains xqc_h3_request_recv_body into lwIP via tcp_write.
- *
- * Return value contract — deliberately ALWAYS 0, never the pump's result:
- * verified against xquic (third_party/xquic src/http3/xqc_h3_stream.c)
- * that a negative return from h3_request_read_notify propagates up through
- * xqc_h3_stream_process_bidi -> xqc_h3_stream_process_in ->
- * XQC_H3_CONN_ERR, which closes the WHOLE H3/QUIC connection. That is the
- * correct behavior for cli_connect_ip_on_body's -1 (the CONNECT-IP request
- * IS the tunnel — if it's broken, the connection is dead anyway), but it
- * would be catastrophic here: one flow's relay error killing every other
- * TCP-lane flow AND the CONNECT-IP tunnel on the same connection. Fatal
- * downlink errors are instead handled entirely inside
- * mqvpn_tcp_lane_downlink_pump via mqvpn_tcp_lane_on_relay_error (routes
- * just this flow to CLOSING); Task 12 tears down only that flow's pcb/H3
- * request. */
+/* mqvpn-tcp response body: the lane's downlink pump drains it into lwIP.
+ * Always returns 0: a negative return from a read notify closes the whole
+ * connection in xquic, so the pump closes just the failing flow itself. */
 static int
 cli_connect_tcp_on_body(cli_stream_t *stream, xqc_h3_request_t *h3_request)
 {
@@ -3102,24 +2849,15 @@ cb_request_read(xqc_h3_request_t *h3_request, xqc_request_notify_flag_t flag,
     case CLI_STREAM_ROLE_CONNECT_TCP:
         if (flag & XQC_REQ_NOTIFY_READ_HEADER)
             cli_connect_tcp_on_headers(stream, h3_request);
-        /* READ_BODY is the common case; READ_EMPTY_FIN is the OTHER real
-         * wire shape for a downlink close (third_party/xquic
-         * src/http3/xqc_h3_request.c xqc_h3_request_on_recv_empty_fin):
-         * fired standalone, WITHOUT READ_BODY, when a bodiless FIN STREAM
-         * frame arrives after every previously-buffered body byte has
-         * already been drained (read_flag == NULL at that point). Missing
-         * this notify would mean a peer that FINs on an idle/fully-drained
-         * stream never gets its downlink half-close observed — the flow
-         * would hang forever waiting for a body notify that never comes.
-         * cli_connect_tcp_on_body's recv_body call correctly reports this
-         * as n==0 && *fin==1 either way (verified in the vendored source),
-         * so one handler covers both notify shapes. */
+        /* A FIN with no body after everything was read comes as READ_EMPTY_FIN
+         * alone; without it the downlink half-close would never be seen.
+         * recv_body reports it as n == 0 with fin set. */
         if (flag & (XQC_REQ_NOTIFY_READ_BODY | XQC_REQ_NOTIFY_READ_EMPTY_FIN))
             return cli_connect_tcp_on_body(stream, h3_request);
         return 0;
 #endif
     }
-    /* No default: -Wswitch-ready shape; unknown roles intentionally no-op. */
+    /* no default, so -Wswitch flags a new role */
     return 0;
 }
 
@@ -3130,13 +2868,11 @@ cb_request_write(xqc_h3_request_t *h3_request, void *user_data)
     cli_stream_t *stream = (cli_stream_t *)user_data;
     switch (stream->role) {
     case CLI_STREAM_ROLE_CONNECT_IP:
-        /* No consumer today — deliberately no plumbing (nothing withholds
-         * uplink writes on the CONNECT-IP tunnel stream). */
+        /* nothing withholds writes on the CONNECT-IP stream */
         return 0;
 #ifdef MQVPN_HYBRID_TCP_LANE_ENABLED
     case CLI_STREAM_ROLE_CONNECT_TCP:
-        /* Uplink re-arm: flush the flow's H3 retry queue and resume the
-         * withheld lwIP receive window (Task 10). */
+        /* flush the flow's retry queue and reopen its lwIP receive window */
         return mqvpn_tcp_lane_on_h3_writable(stream->conn->tcp_lane, stream);
 #endif
     }
@@ -3207,8 +2943,7 @@ forward_inner_ip(cli_conn_t *conn, const uint8_t *pkt, size_t len)
     if (fwd_pkt != stack_buf) free(fwd_pkt);
 }
 
-/* Reorder RX deliver() trampoline: routes in-order packets from the reorder
- * engine through the same forward_inner_ip post-processing. */
+/* Reorder RX deliver(): in-order packets go through forward_inner_ip. */
 static void
 cli_reorder_deliver(const uint8_t *pkt, size_t len, void *ctx)
 {
@@ -3401,14 +3136,11 @@ create_xquic_path(mqvpn_client_t *c, const path_entry_t *p, uint64_t *out_path_i
             c->conn->path_ids_exhausted = 0;
         }
         c->conn->path_id_refused_mask |= bit;
-        /* Usually the server's grant is on its way. A grant takes two round
-         * trips (MAX_PATH_ID, then the new path IDs' connection IDs both
-         * ways), and each frame lost on the way waits for a retransmission,
-         * so a lossy link or a short outage can hold it up for seconds. No
-         * frame says that a server grants no more (an mqvpn server stops at
-         * max_path_id_grant_max_value, its lifetime cap), so only
-         * PATH_ID_GRANT_TIMEOUT_US of refusals is taken to mean that it will
-         * not on this connection: tick_path_id_watchdog reconnects. */
+        /* Usually a grant is on its way: it takes two round trips
+         * (MAX_PATH_ID, then the new IDs' connection IDs), longer on a lossy
+         * link. No frame says a server grants no more (an mqvpn server stops
+         * at max_path_id_grant_max_value), so PATH_ID_GRANT_TIMEOUT_US of
+         * refusals is taken to mean that: tick_path_id_watchdog reconnects. */
         uint64_t now = client_now_us(c);
         if (c->conn->path_id_blocked_since_us == 0) {
             c->conn->path_id_blocked_since_us = now;
@@ -3420,7 +3152,7 @@ create_xquic_path(mqvpn_client_t *c, const path_entry_t *p, uint64_t *out_path_i
     return ret;
 }
 
-/* Classify an xqc_conn_create_path() result per spec §6.6. */
+/* Classify an xqc_conn_create_path() result. */
 static activate_result_t
 activate_classify(xqc_int_t ret)
 {
@@ -3542,22 +3274,15 @@ activate_via_xquic_classify(mqvpn_client_t *c, const path_entry_t *p, int reques
  * routes only FEC repair symbols to it), are created STANDBY: see
  * client_path_is_backup().
  *
- * xquic opens a new path only on the next unused path ID, and only once the
- * server has acknowledged a connection ID of ours for it
- * (xqc_conn_get_available_path_id): after the handshake, the server's ACKs
- * of the connection IDs we issue for every path ID make the path IDs usable
- * one after another, and past the path ID limit its MAX_PATH_ID grant adds
- * more. Until then xqc_conn_create_path() fails with
- * -XQC_EMP_NO_AVAIL_PATH_ID, and xquic calls ready_to_create_path_notify
- * again as soon as a path ID is usable. That is no failure of the path: the
- * slot stays PENDING for cb_ready_to_create_path, as before multipath was
- * ready, and spends neither a retry nor the retry delay on it. Returns -1
- * then, 0 otherwise.
+ * xquic opens a path only on a path ID for which the server has acknowledged
+ * one of our connection IDs (xqc_conn_get_available_path_id); past the limit,
+ * a MAX_PATH_ID grant adds more. Until then it fails with
+ * -XQC_EMP_NO_AVAIL_PATH_ID and calls ready_to_create_path_notify once an ID is
+ * usable. That is no path failure: the slot stays PENDING for
+ * cb_ready_to_create_path and spends no retry. Returns -1 then, 0 otherwise.
  *
- * A backup path (client_path_is_backup) is created in STANDBY (path_status=1):
- * xquic's backup_fec scheduler routes only FEC repair symbols to it, and the
- * failover one no data while an AVAILABLE path works. Per xquic's public
- * API: 1 = STANDBY, anything else = AVAILABLE (xqc_conn_create_path() in xquic.h). */
+ * A backup path (client_path_is_backup) is created STANDBY: backup_fec sends
+ * it only FEC repair symbols, failover no data while an AVAILABLE path works. */
 static int
 client_activate_path(mqvpn_client_t *c, path_entry_t *p, int idx)
 {
@@ -3719,14 +3444,8 @@ mqvpn_client_test_release_path_hold(mqvpn_client_t *c)
     client_release_path_hold(c);
 }
 
-/* PR4 — path_recreate_backoff relocated to path_state_machine.c
- * (declaration in path_state_machine.h). */
-
-/* Test-only wrapper: drives the synchronous activation failure path via
- * path_on_event(). Hidden from libmqvpn.so's dynamic export table (not
- * part of public ABI). The event chosen depends on current state — fresh
- * PENDING slots take ACTIVATE_REQUESTED, retry-armed slots (CREATE_WAIT /
- * DEGRADED) take RETRY_TIMER. */
+/* Test-only: a transient activation failure via path_on_event():
+ * ACTIVATE_REQUESTED on a PENDING slot, RETRY_TIMER otherwise. */
 MQVPN_INTERNAL
 int
 mqvpn_client_apply_path_activation_failure(mqvpn_client_t *c, mqvpn_path_handle_t handle,
@@ -3742,8 +3461,7 @@ mqvpn_client_apply_path_activation_failure(mqvpn_client_t *c, mqvpn_path_handle_
     return 0;
 }
 
-/* Test-only wrapper: drives the permanent path-create failure path via
- * path_on_event(). Hidden from libmqvpn.so's dynamic export table. */
+/* Test-only: the same with a permanent failure. */
 MQVPN_INTERNAL
 int
 mqvpn_client_test_apply_path_create_permanent_failure(mqvpn_client_t *c,
@@ -3760,13 +3478,8 @@ mqvpn_client_test_apply_path_create_permanent_failure(mqvpn_client_t *c,
     return 0;
 }
 
-/* PR3 test-only wrapper: forces a slot into VALIDATING with the given
- * xqc_path_id (so find_path_by_xqc_id can resolve later). Hidden from
- * libmqvpn.so's dynamic export table.
- *
- * §7.1 visibility=hidden test wrapper: seed VALIDATING-shape invariants
- * directly so tests can pin transitions without spinning up xquic. Each
- * direct write carries a LINT-ALLOW trailer for check_lifecycle_field_writes.sh. */
+/* Test-only: force a slot into VALIDATING on xqc_path_id without xquic. The
+ * direct writes carry LINT-ALLOW for check_lifecycle_field_writes.sh. */
 MQVPN_INTERNAL
 void
 mqvpn_client_test_validation_ok(mqvpn_client_t *c, mqvpn_path_handle_t h)
@@ -3787,20 +3500,9 @@ mqvpn_client_test_force_validating(mqvpn_client_t *c, mqvpn_path_handle_t handle
     if (!c) return -1;
     path_entry_t *p = find_path_by_handle(c, handle);
     if (!p) return -1;
-    /* Force the slot into VALIDATING — the invariants for VALIDATING
-     * require transport_attached=1, transport_released=0, xquic_path_live=1,
-     * recreate_after_us=0 (see path_invariant_check in path_state_machine.c).
-     * transport_released is the one input NOT seeded below: it comes from
-     * mqvpn_client_add_path, which every caller runs first (as it used to
-     * supply the fd). That needs no runtime guard. A caller that skipped
-     * add_path entirely has no slot at all, so find_path_by_handle above
-     * returns NULL and this returns -1 before anything is seeded. The
-     * reachable misuse is a slot whose transport is not attached — never
-     * added, or already released, which path_entry_init and the release path
-     * both leave at transport_released=1 — and that fails VALIDATING's
-     * attached_ok assertion in the path_invariant_check at the end of this
-     * function. The wrapper is test-only and its callers
-     * run from the Debug build, where that check is compiled in. */
+    /* Seed VALIDATING's invariants (path_invariant_check). transport_released
+     * is not seeded: it comes from mqvpn_client_add_path, and a released slot
+     * fails the check below. */
     p->transport_attached = 1;    /* LINT-ALLOW: test wrapper seed */
     p->xquic_path_live = 1;       /* LINT-ALLOW: test wrapper seed */
     p->xqc_path_id = xqc_path_id; /* LINT-ALLOW: test wrapper seed */
@@ -3836,10 +3538,7 @@ mqvpn_client_test_set_path_stable_us(mqvpn_client_t *c, mqvpn_path_handle_t hand
     return 0;
 }
 
-/* PR3 test-only wrapper: forces a slot into VALIDATING then dispatches
- * path_on_event(XQUIC_REMOVED). Used by test_api to pin the
- * VALIDATING -> CREATE_WAIT dispatch without spinning up a live xquic
- * engine. Hidden from libmqvpn.so's dynamic export table. */
+/* Test-only: force VALIDATING, then XQUIC_REMOVED (VALIDATING -> CREATE_WAIT). */
 MQVPN_INTERNAL
 int
 mqvpn_client_test_force_validating_then_remove(mqvpn_client_t *c,
@@ -3856,9 +3555,7 @@ mqvpn_client_test_force_validating_then_remove(mqvpn_client_t *c,
 
 static int path_xquic_abandon_due(const path_entry_t *p);
 
-/* Test-only: expose the shared abandon-emission predicate by handle so tests
- * can pin that a live primary (xqc_path_id 0) is abandoned on removal.
- * Hidden from libmqvpn.so's dynamic export table. */
+/* Test-only: path_xquic_abandon_due() by handle. */
 MQVPN_INTERNAL
 int
 mqvpn_client_test_abandon_due(mqvpn_client_t *c, mqvpn_path_handle_t handle)
@@ -3869,12 +3566,9 @@ mqvpn_client_test_abandon_due(mqvpn_client_t *c, mqvpn_path_handle_t handle)
     return path_xquic_abandon_due(p);
 }
 
-/* PR3 test-only getter: expose internal lifecycle state name + recreate_retries
- * by handle so tests can pin transitions that don't change the public
- * 5-state projection (e.g. CREATE_WAIT and PENDING both map to PENDING).
- * Returns the lifecycle name (static string, never NULL on success), writes
- * recreate_retries to *out_retries. Returns NULL on bad input. Hidden from
- * libmqvpn.so's dynamic export table. */
+/* Test-only: the internal lifecycle state name (static string; NULL on bad
+ * input) and recreate_retries, for transitions the public status hides
+ * (CREATE_WAIT and PENDING both show PENDING). */
 MQVPN_INTERNAL
 const char *
 mqvpn_client_test_get_path_state_name(mqvpn_client_t *c, mqvpn_path_handle_t handle,
@@ -3887,10 +3581,7 @@ mqvpn_client_test_get_path_state_name(mqvpn_client_t *c, mqvpn_path_handle_t han
     return path_lifecycle_name(p->state);
 }
 
-/* PR4 — cb_path_removed is a thin caller that dispatches
- * PATH_EVENT_XQUIC_REMOVED. State-aware retry-target dispatch (VALIDATING ->
- * CREATE_WAIT, ACTIVE/STANDBY -> DEGRADED, CLOSED_DROPPED -> FREE on cleanup)
- * is centralised in path_on_xquic_removed in path_state_machine.c. */
+/* xquic removed a path; path_on_xquic_removed picks the next state. */
 static void
 cb_path_removed(const xqc_cid_t *cid, uint64_t path_id, void *conn_user_data)
 {
@@ -3949,8 +3640,7 @@ cli_conn_destroy(mqvpn_client_t *c)
     conn->dgram_fq = NULL;
 
 #ifdef MQVPN_HYBRID_TCP_LANE_ENABLED
-    /* Teardown contract: tcp_lane BEFORE lwip_ctx — flow teardown will
-     * eventually abort pcbs, which needs the stack still alive. */
+    /* tcp_lane before lwip_ctx: freeing it aborts every flow's pcb */
     if (conn->tcp_lane) {
         mqvpn_tcp_lane_free(conn->tcp_lane);
         conn->tcp_lane = NULL;
@@ -3980,15 +3670,9 @@ mqvpn_check_scheduler_preconditions(mqvpn_scheduler_t scheduler, int n_paths)
 static int
 cli_start_connection(mqvpn_client_t *c)
 {
-    /* Invariant: starting requires no live connection. Every legitimate
-     * entry satisfies it — initial connect from IDLE never created one,
-     * and both reconnect entries (tick_reconnect, manual connect from
-     * RECONNECTING) run only after cb_h3_conn_close destroyed and NULLed
-     * c->conn. The reachable violation is a re-entrant lifecycle call: the
-     * pre-start slot reset fires path_event synchronously (documented
-     * contract), and an observer calling mqvpn_client_connect() from there
-     * would otherwise start a SECOND connection whose c->conn overwrite
-     * makes a later close notify free the wrong connection. Refuse instead. */
+    /* Only a re-entrant connect() (from a path_event of the pre-start slot
+     * reset) can get here with a connection; a second one would overwrite
+     * c->conn, and a later close notify would free the wrong one. */
     if (c->conn) {
         LOG_W(c, "connection start refused: a connection already exists");
         return -1;
@@ -4038,6 +3722,7 @@ cli_start_connection(mqvpn_client_t *c)
         .defer_send_flush = (c->tx_batch != 0),
         .disable_bbr2_fast_convergence = (c->config.bbr2_fast_convergence == 0),
         .disable_bbr2_rttvar_compensation = (c->config.bbr2_rttvar_compensation == 0),
+        .hybrid = c->config.hybrid.enabled != 0,
     };
     mqvpn_build_conn_settings(&cs_input, &cs);
     /* Read back from the built settings, so this is the flag set xquic is
@@ -4127,11 +3812,8 @@ cli_start_connection(mqvpn_client_t *c)
                      "second path stays on standby)");
     }
 
-    /* One owner of the certificate decision, readable from the config alone:
-     * insecure → none (xquic never calls cb_cert_verify); pin or verifier → the
-     * platform or pin, on every handshake (APP_VERIFY); otherwise the library's root
-     * store + hostname check. insecure must stay first: it takes precedence
-     * over a verifier (mqvpn_client_new warned about that). */
+    /* insecure, else pin or verifier (APP_VERIFY), else the library's root
+     * store and hostname check (mqvpn_client_cert_verify_flags). */
     xqc_conn_ssl_config_t ssl_cfg;
     memset(&ssl_cfg, 0, sizeof(ssl_cfg));
     ssl_cfg.cert_verify_flag = mqvpn_client_cert_verify_flags(&c->config);
@@ -4150,11 +3832,9 @@ cli_start_connection(mqvpn_client_t *c)
     memcpy(&conn->cid, (const void *)cid, sizeof(conn->cid));
     if (conn->h3_conn) xqc_h3_ext_datagram_set_user_data(conn->h3_conn, conn);
 
-    /* Primary path: xquic synchronously creates path_id 0 as part of conn
-     * creation. PR4 transitions PENDING -> VALIDATING via direct write
-     * (LINT-ALLOW marker) since no xqc_conn_create_path() is called and
-     * EVENT_ACTIVATE_REQUESTED would be a semantic mismatch (no activation
-     * attempt was made). Spec §8.1 "special invariant site". */
+    /* xquic creates path_id 0 with the connection, without
+     * xqc_conn_create_path(), so the primary goes to VALIDATING directly
+     * rather than through ACTIVATE_REQUESTED. */
     if (c->n_paths > 0 && c->primary_path_idx < c->n_paths) {
         path_entry_t *pp = &c->paths[c->primary_path_idx];
         pp->xqc_path_id = 0;     /* LINT-ALLOW: primary bootstrap */
@@ -4165,7 +3845,8 @@ cli_start_connection(mqvpn_client_t *c)
 
     c->conn = conn; /* ownership transfer — cleanup won't free */
 
-    conn->dgram_fq = mqvpn_dgram_fq_new(MQVPN_DGRAM_FQ_MAX_BYTES, MQVPN_DGRAM_FQ_QUANTUM);
+    conn->dgram_fq = mqvpn_dgram_fq_new(
+        MQVPN_DGRAM_FQ_MAX_BYTES, MQVPN_DGRAM_FQ_MAX_WAIT_US, MQVPN_DGRAM_FQ_QUANTUM);
     if (!conn->dgram_fq)
         LOG_W(c, "datagram queue alloc failed; dropping datagrams xquic cannot take");
 
@@ -4174,11 +3855,9 @@ cli_start_connection(mqvpn_client_t *c)
         if (!conn->redundant_tx)
             LOG_W(c, "redundant mode alloc failed; sending without redundancy");
     }
-    /* §5: create the reorder shim engines when locally enabled. TX stamping
-     * stays gated on peer_reorder_supported (set later by negotiation), so until
-     * then everything is sent RAW. RX is created so we can accept stamped
-     * datagrams as soon as the peer advertises support. The hash seeds need not
-     * match the peer (§6.2); derive them from the client clock + conn_id. */
+    /* Reorder engines when enabled locally. TX sends RAW until
+     * peer_reorder_supported; RX accepts stamped datagrams from the start. The
+     * hash seeds need not match the peer's. */
     if (c->config.reorder.mode != MQVPN_REORDER_OFF) {
         uint64_t seed_base = client_now_us(c) ^ ((uint64_t)c->conn_id << 32);
         conn->reorder_tx = mqvpn_reorder_tx_new(&c->config.reorder, seed_base);
@@ -4265,12 +3944,8 @@ init_xquic_engine(mqvpn_client_t *c)
     if (mqvpn_engine_keys_set_client(&xconfig) != 0) goto fail;
 
 #if defined(__linux__)
-    /* tx_batch is recorded rather than re-derived: cli_start_connection()
-     * feeds this same flag to conn_settings.defer_send_flush, so the deferred
-     * flush cannot outlive the batch callback it exists to fill. Running the
-     * GSO capability probe and emitting its "udp-gso: " marker are the POSIX
-     * bind's job (src/bind/posix.c); the kernel GSO sockopt itself and the
-     * per-send cmsg live beside it in posix_offload.c. */
+    /* cli_start_connection() sets defer_send_flush from tx_batch. The GSO probe
+     * and its "udp-gso: " marker belong to the POSIX bind (src/bind/posix.c). */
     if (mqvpn_tx_batch_register(cfg->udp_gso, cb_write_mmsg_ex, &tcbs, &xconfig))
         c->tx_batch = 1;
 #endif
@@ -4363,9 +4038,8 @@ mqvpn_client_new(const mqvpn_config_t *cfg, const mqvpn_client_callbacks_t *cbs,
             LOG_W(c, "tls: Insecure ignored, PinnedPubkey is enforced");
     }
 
-    /* insecure=1 means xquic never consults cert_verify_cb (verify_mode NONE),
-     * so a configured verifier is silently dead. Config is final here, so
-     * warn once at creation rather than on every (re)connect. */
+    /* insecure=1: xquic never calls cert_verify_cb, so a verifier or pin is
+     * ignored. Warned once here, not on every connect. */
     if (c->config.insecure && c->config.cert_verify_fn)
         LOG_W(c, "insecure=1 overrides the configured certificate verifier: "
                  "the server certificate will not be checked");
@@ -4374,12 +4048,9 @@ mqvpn_client_new(const mqvpn_config_t *cfg, const mqvpn_client_callbacks_t *cbs,
                  "the server certificate will not be checked");
 
 #ifdef MQVPN_HYBRID_TCP_LANE_ENABLED
-    /* Load-time visibility for the lane's pcb-pool clamp: the value is
-     * silently reduced at lane creation (by design — see tcp_lane.c), and
-     * the establishment-time warn is easy to miss in production. Surface
-     * the override where the operator reads startup logs. Judge the
-     * SANITIZED value — tunnel setup expands 0 to the library default,
-     * which on the iOS profile already exceeds the pool bound. */
+    /* Warn at startup, too, that the lane will clamp tcp_max_flows to the lwIP
+     * pcb pool. Judge the sanitized value: 0 becomes the default, which on
+     * the iOS profile already exceeds the bound. */
     {
         mqvpn_hybrid_config_t hcfg = c->config.hybrid;
         (void)mqvpn_hybrid_config_sanitize(&hcfg, NULL, 0);
@@ -4402,12 +4073,10 @@ mqvpn_client_new(const mqvpn_config_t *cfg, const mqvpn_client_callbacks_t *cbs,
     return c;
 }
 
-/* One definition of the client's deferred-flush gate (the server's twin is
- * svr_flush_deferred_sends): drive the engine once iff the batched send path
- * is engaged and something can be queued — tunnel_ok is exactly the
- * precondition on_tun_packet enforces, so nothing can be queued before it,
- * and running the engine mid-handshake can tear the connection down
- * (ASan-caught on test_client_disconnect_from_connecting). */
+/* Drive the engine once to send deferred datagrams (server twin:
+ * svr_flush_deferred_sends). Only with tunnel_ok: on_tun_packet queues
+ * nothing before it, and running the engine mid-handshake can tear the
+ * connection down. */
 static void
 cli_flush_deferred_sends(mqvpn_client_t *c)
 {
@@ -4420,32 +4089,18 @@ mqvpn_client_destroy(mqvpn_client_t *client)
 {
     if (!client) return;
 
-    /* The flush below can close the connection (send error, timer).
-     * shutting_down suppresses the reconnect branch of cb_h3_conn_close —
-     * NOT every callback: state_changed and tunnel_closed can still fire
-     * from inside this destroy, exactly as they can from inside
-     * mqvpn_client_disconnect. That is the documented contract (see
-     * mqvpn_client_destroy in libmqvpn.h): consumers must not touch the
-     * handle after calling destroy, including from callbacks it fires. */
+    /* The flush below can close the connection. shutting_down stops
+     * cb_h3_conn_close from reconnecting; state_changed and tunnel_closed may
+     * still fire during destroy (see mqvpn_client_destroy in libmqvpn.h). */
     client->shutting_down = 1;
 
-    /* Same reason as in mqvpn_client_disconnect: destroy must not silently
-     * drop datagrams the API already accepted but the caller has not ticked
-     * out yet. Best-effort, like the disconnect-time flush: one engine pass
-     * cannot drain what the socket refuses (EAGAIN residue is dropped by
-     * the engine teardown below) — see the disconnect comment. */
+    /* Best-effort send of accepted datagrams, as in mqvpn_client_disconnect. */
     cli_flush_deferred_sends(client);
 
-    /* Transmit-side offload summary — the TX counterpart of the "udp-rx: "
-     * line platform_linux.c emits at teardown. Emitted after the flush
-     * above so a short run's final deferred burst is counted; the engine
-     * teardown below sends nothing (xqc_engine_destroy destroys its queued
-     * connections outright rather than closing them), so no datagram can
-     * land after this line and the totals are final here. Unconditional —
-     * including udp_gso=0 — so e2e and bench parse one stable line per run
-     * regardless of configuration.
-     * Deliberately NOT prefixed "udp-gso: ": that prefix is an enablement
-     * marker whose absence is asserted when UdpGso=false. */
+    /* TX offload summary (twin of platform_linux.c's "udp-rx: " line). After
+     * the flush, and the engine teardown sends nothing, so the totals are
+     * final. Logged always, so scripts parse one line per run. Not prefixed
+     * "udp-gso: ", whose absence is asserted with UdpGso=false. */
     uint64_t tx_sends, tx_datagrams;
     client_tx_totals(client, &tx_sends, &tx_datagrams);
     LOG_I(client, MQVPN_UDP_TX_LINE_FMT, tx_sends, tx_datagrams, client->config.udp_gso);
@@ -4453,10 +4108,8 @@ mqvpn_client_destroy(mqvpn_client_t *client)
     client_destroy_engine(client);
     cli_conn_destroy(client);
 
-    /* Whole-object teardown finalises every ctx the platform still has
-     * attached (no released-notification is expected after destroy). The
-     * native sockets stayed open through the engine teardown above because
-     * the final flush may have sent on them; the platform closes them next. */
+    /* Finalise every transport still attached: no released notification
+     * comes after destroy. The platform closes the sockets next. */
     for (int i = 0; i < client->n_paths; i++) {
         path_entry_t *p = &client->paths[i];
         if (!p->transport_released) client_finalize_transport(client, p);
@@ -4470,9 +4123,7 @@ mqvpn_client_connect(mqvpn_client_t *c)
     if (!c) return MQVPN_ERR_INVALID_ARG;
     ASSERT_TICK_THREAD(c);
 
-    /* Re-entrancy fence: the reset/bootstrap below fire callbacks
-     * synchronously; a callback re-entering connect() mid-transaction must
-     * be refused (see the in_connect field comment). */
+    /* re-entrancy fence (see in_connect) */
     if (c->in_connect) {
         LOG_W(c, "connect() re-entered from a client callback; rejected");
         return MQVPN_ERR_INVALID_ARG;
@@ -4483,30 +4134,19 @@ mqvpn_client_connect(mqvpn_client_t *c)
 
     c->in_connect = 1;
 
-    /* Manual re-establishment from RECONNECTING (the transition table's only
-     * other entry into CONNECTING): run the same pre-start reset the internal
-     * retry path (tick_reconnect) runs. The dead connection's slots still
-     * carry xquic-side bindings — xquic never fires path_removed_notify on
-     * conn destroy — plus stale ACTIVE/DEGRADED states and multipath_ready=1.
-     * Starting on them force-writes a DEGRADED primary to VALIDATING (Debug
-     * invariant abort) and leaves stale-ACTIVE secondaries permanently
-     * un-activatable (activate_pending_paths is PENDING-only: silent
-     * multipath loss). Also disarm the pending retry so tick_reconnect cannot
-     * start a second connection on top of this one; on start failure below
-     * the timer is re-armed, so a failed manual attempt cannot strand a
-     * RECONNECTING client with automatic retry disabled. */
+    /* From RECONNECTING, run tick_reconnect's pre-start reset: the dead
+     * connection's slots keep their xquic bindings (xquic fires no
+     * path_removed_notify on conn destroy), stale states and multipath_ready,
+     * and secondaries left ACTIVE would never activate again. Disarm the
+     * retry so tick_reconnect cannot start a second connection; a failed
+     * start re-arms it below. */
     int from_reconnecting = (c->state == MQVPN_STATE_RECONNECTING);
     if (from_reconnecting) {
         c->reconnect_scheduled_us = 0;
         client_reset_paths_for_reconnect(c);
     }
 
-    /* Warn if the scheduler choice has unmet path-count preconditions.
-     * This is a snapshot at connect time — adding a second path later via
-     * mqvpn_client_add_path() resolves the underlying issue but does
-     * not retract the warning. Acceptable tradeoff: the warning is
-     * informational only and the typical backup_fec deployment configures
-     * both paths before connect(). */
+    /* A snapshot at connect: a path added later does not retract it. */
     if (mqvpn_check_scheduler_preconditions(c->config.scheduler, c->n_paths)) {
         LOG_W(c,
               "backup_fec scheduler is most effective with >=2 paths; "
@@ -4514,11 +4154,8 @@ mqvpn_client_connect(mqvpn_client_t *c)
               c->n_paths);
     }
 
-    /* Warn if backup_fec was selected via the public API on a build that
-     * lacks FEC — mqvpn_apply_scheduler() will silently downgrade to MINRTT.
-     * The CLI parser rejects "backup_fec" earlier in this case, but direct
-     * libmqvpn API consumers (e.g. JNI/Kotlin SDK in M3) don't go through
-     * the parser. */
+    /* Without FEC, mqvpn_apply_scheduler() falls back to minrtt. The CLI
+     * parser rejects backup_fec then, but API users skip the parser. */
 #if !defined(XQC_ENABLE_FEC) || !defined(XQC_ENABLE_XOR)
     if (c->config.scheduler == MQVPN_SCHED_BACKUP_FEC) {
         LOG_W(c, "backup_fec scheduler requested but library built without FEC "
@@ -4527,21 +4164,12 @@ mqvpn_client_connect(mqvpn_client_t *c)
 #endif
 
     int start_rc = cli_start_connection(c);
-    /* The unsafe window — slot reset + connection bootstrap — ends here.
-     * Callbacks fired below (reconnect_scheduled on failure, state_changed
-     * on success) observe committed, consistent state, so lifecycle calls
-     * from them are legitimate again: in particular an embedder cancelling
-     * the retry via disconnect() from reconnect_scheduled must keep
-     * working (it did before this fence existed). */
+    /* The callbacks below see committed state, so they may call disconnect(). */
     c->in_connect = 0;
 
     if (start_rc < 0) {
-        /* Restore the automatic retry disarmed above — otherwise a failed
-         * manual attempt leaves a RECONNECTING client with a zero timer and
-         * tick_reconnect never fires again (permanent reconnect loss).
-         * Mirrors tick_reconnect's own failure handling. The state re-check
-         * skips the re-arm when a re-entrant connect() already moved the
-         * client to CONNECTING (a connection IS underway then). */
+        /* Re-arm the retry disarmed above, as tick_reconnect does on failure;
+         * otherwise a RECONNECTING client never retries. */
         if (from_reconnecting && c->state == MQVPN_STATE_RECONNECTING) {
             int delay = client_arm_reconnect_timer(c);
             LOG_I(c, "manual reconnect failed, retrying in %ds (attempt %d)", delay,
@@ -4563,10 +4191,7 @@ mqvpn_client_disconnect(mqvpn_client_t *c)
     if (!c) return MQVPN_ERR_INVALID_ARG;
     ASSERT_TICK_THREAD(c);
 
-    /* Re-entrancy fence: disconnecting from inside a callback fired by an
-     * in-progress connect transaction would tear down mid-reset state
-     * (CLOSED->CONNECTING resurrection in release, transition assert in
-     * debug). Refused; disconnect after the connect call returns. */
+    /* re-entrancy fence (see in_connect) */
     if (c->in_connect) {
         LOG_W(c, "disconnect() re-entered from a client callback; rejected");
         return MQVPN_ERR_INVALID_ARG;
@@ -4576,25 +4201,11 @@ mqvpn_client_disconnect(mqvpn_client_t *c)
 
     c->shutting_down = 1;
     if (c->conn && c->engine) {
-        /* Flush before closing, not only after. With the deferred flush
-         * engaged (tx_batch), mqvpn_client_on_tun_packet returns MQVPN_OK
-         * once the datagram is queued, so a caller that disconnects before
-         * its next tick() would otherwise lose it: xqc_conn_close runs
-         * xqc_conn_shutdown immediately (mqvpn leaves xquic's linger off)
-         * and that drops the send queue. Without deferral each send had
-         * already been attempted at accept time, so this restores the
-         * pre-deferral behavior for the common case. Best-effort, not a
-         * guarantee: one engine pass cannot drain what the socket refuses —
-         * on EAGAIN xquic keeps the packets queued and the close below
-         * drops them, exactly as a blocked send could already lose packets
-         * before deferral existed. A real guarantee needs an async draining
-         * state (keep ticking until empty), which the synchronous
-         * disconnect/destroy API deliberately does not promise.
-         *
-         * The tunnel_ok/mid-handshake gating rationale lives on
-         * cli_flush_deferred_sends. The re-check below covers the
-         * established case, where an idle timeout or error can still close
-         * the conn inside this flush. */
+        /* Flush first: with tx_batch, on_tun_packet returns MQVPN_OK once a
+         * datagram is queued, and xqc_conn_close drops the send queue at once
+         * (xquic linger is off). Best-effort: what the socket refuses (EAGAIN)
+         * is still dropped; the synchronous API promises no drain. The flush
+         * itself may close the conn, hence the re-check. */
         cli_flush_deferred_sends(c);
         if (c->conn && c->engine) {
             xqc_conn_close(c->engine, &c->conn->cid);
@@ -4607,31 +4218,14 @@ mqvpn_client_disconnect(mqvpn_client_t *c)
 
 /* ─── Path management ─── */
 
-/* Map the slot's lifecycle state after the synchronous activation half of
- * mqvpn_client_add_path to the public add-path outcome.
- *
- * Called only when activation was attempted (multipath_ready was true).
- *
- * @invariant post-activate: s ∈ {
- *     VALIDATING, ACTIVE, STANDBY,    // sync success (xqc path live)
- *     PENDING,                         // no path ID yet: activates from
- *                                      // cb_ready_to_create_path
- *     CREATE_WAIT,                     // sync transient failure
- *     CLOSED_RECOVERABLE               // sync permanent failure (budget/OOM)
- * }
- * activate_pending_paths -> client_activate_path always lands the slot in
- * one of these 6 states. The other 3 (DEGRADED, CLOSED_DROPPED,
- * CLOSED_FREE) only occur if an upstream invariant is violated — fail
- * loud in debug/ASAN builds, fall back to OK in release so a freshly-
- * added handle still reports "stored, will activate later" semantics
- * rather than misclassifying as a hard failure. */
+/* The public add-path outcome for the slot's state after activation (called
+ * only when activation ran). Activation leaves the slot VALIDATING, ACTIVE or
+ * STANDBY (live), PENDING (no path ID yet), CREATE_WAIT (transient failure)
+ * or CLOSED_RECOVERABLE (permanent failure). Any other state is an FSM bug:
+ * assert in debug, OK in release. */
 static mqvpn_add_path_outcome_t
 add_path_outcome_from_state(path_lifecycle_t s)
 {
-    /* PR4 — function-local _Static_assert removed; the equivalent
-     * compile-time pin now lives at file scope in path_state_machine.h
-     * (consolidated to header). */
-
     switch (s) {
     case PATH_LC_VALIDATING:
     case PATH_LC_ACTIVE:
@@ -4642,16 +4236,11 @@ add_path_outcome_from_state(path_lifecycle_t s)
     case PATH_LC_DEGRADED:
     case PATH_LC_CLOSED_DROPPED:
     case PATH_LC_CLOSED_FREE:
-        /* Unreachable per the post-activate invariant above. Asserts
-         * trip in debug / ASAN / UBSan so FSM regressions surface in CI
-         * rather than silently degrading bench numbers. */
+        /* unreachable (see above) */
         assert(0 && "add_path_outcome_from_state: lifecycle invariant violated");
         return MQVPN_ADD_PATH_OK;
     }
-    /* Unreachable: compiler exhaustiveness (-Wswitch-enum) + the
-     * _Static_assert above cover every path_lifecycle_t value. Kept as
-     * a last-resort runtime guard in case either guard is locally
-     * disabled. */
+    /* unreachable: the switch has no default, so -Wswitch flags a new value */
     assert(0 && "add_path_outcome_from_state: unknown lifecycle value");
     return MQVPN_ADD_PATH_OK;
 }
@@ -4666,14 +4255,9 @@ mqvpn_client_add_path(mqvpn_client_t *c, const mqvpn_path_desc_t *desc,
     if (ops->struct_size < offsetof(mqvpn_path_ops_t, send) + sizeof(ops->send))
         return -1;
     if (!ops->send) return -1;
-    /* Validate before mutating any slot. An oversized local_addr_len used to
-     * be stored verbatim while its copy was skipped, and
-     * mqvpn_client_on_socket_recv() then copied that many bytes out of the
-     * slot into a stack sockaddr_storage on every received packet — an
-     * over-read and a stack overflow. Bound it by both ends of the copy
-     * (desc->local_addr is the source, the slot's sockaddr_storage the
-     * destination) and reject, as mqvpn_server_set_transport and
-     * mqvpn_client_set_server_addr do. */
+    /* Validate before touching a slot: mqvpn_client_on_socket_recv() copies
+     * local_addr_len bytes out of the slot into a stack sockaddr_storage, so
+     * bound it by both ends of the copy. */
     if (desc &&
         desc->struct_size >=
             offsetof(mqvpn_path_desc_t, local_addr_len) + sizeof(desc->local_addr_len) &&
@@ -4681,11 +4265,9 @@ mqvpn_client_add_path(mqvpn_client_t *c, const mqvpn_path_desc_t *desc,
          desc->local_addr_len > sizeof(((path_entry_t *)0)->local_addr)))
         return -1;
 
-    /* Reuse only a fully released slot. A CLOSED_DROPPED slot whose platform
-     * has not yet called on_platform_path_released still owns a ctx that is
-     * owed exactly one release; recycling it would orphan that ctx and make
-     * the late notification land on a recycled handle. Append instead; -1
-     * only when the table is full (documented behaviour of the re-add path). */
+    /* Reuse only a CLOSED_FREE slot: a CLOSED_DROPPED one still waits for its
+     * release notification, which would then hit the recycled handle.
+     * Otherwise append; -1 when the table is full. */
     int idx = -1;
     for (int i = 0; i < c->n_paths; i++) {
         if (c->paths[i].state == PATH_LC_CLOSED_FREE) {
@@ -4699,10 +4281,8 @@ mqvpn_client_add_path(mqvpn_client_t *c, const mqvpn_path_desc_t *desc,
     }
 
     path_entry_t *p = &c->paths[idx];
-    /* Slot init (§7.1 file-scope allow — slot has no prior state to preserve).
-     * path_entry_init leaves p->state at PATH_LC_CLOSED_FREE so EVENT_ADD
-     * transitions cleanly to PENDING; the attached/released flags are
-     * applied inside path_on_add. */
+    /* path_entry_init leaves the slot CLOSED_FREE, so EVENT_ADD moves it to
+     * PENDING; path_on_add sets the attached/released flags. */
     path_entry_init(p);
     c->wait_path_id_mask &= ~(1u << idx);
     if (c->conn) c->conn->path_id_refused_mask &= ~(1u << idx);
@@ -4742,12 +4322,9 @@ mqvpn_client_add_path(mqvpn_client_t *c, const mqvpn_path_desc_t *desc,
     return p->handle;
 }
 
-/* Abandon-emission predicate shared by REMOVE_API and PLATFORM_DROP: any
- * live xquic path must be abandoned toward the peer on removal. xqc_path_id 0
- * is the live initial path (primary bootstrap), not an unset sentinel, so the
- * id takes no part in the decision — skipping it left the server scheduling
- * downlink onto a dead primary for its full liveness timeout. engine/conn
- * availability is checked at the call sites (environmental, not path shape). */
+/* Whether removing the path (remove or drop) must abandon it toward the peer:
+ * any live xquic path. xqc_path_id 0 is the live initial path, not unset;
+ * skipping it would leave the server sending downlink to a dead primary. */
 static int
 path_xquic_abandon_due(const path_entry_t *p)
 {
@@ -4844,8 +4421,7 @@ mqvpn_client_remove_path(mqvpn_client_t *c, mqvpn_path_handle_t path)
 int
 mqvpn_client_drop_path(mqvpn_client_t *c, mqvpn_path_handle_t handle)
 {
-    /* PR5: thin wrapper of mqvpn_client_on_platform_path_dropped() with
-     * NULL info (no diagnostic context). Preserved for ABI compat. */
+    /* without a reason; kept for ABI */
     return mqvpn_client_on_platform_path_dropped(c, handle, NULL);
 }
 
@@ -4858,8 +4434,7 @@ mqvpn_client_on_platform_path_dropped(mqvpn_client_t *c, mqvpn_path_handle_t han
     path_entry_t *p = find_path_by_handle(c, handle);
     if (!p) return MQVPN_ERR_INVALID_ARG;
 
-    /* NULL info case is silent (preserve pre-PR5 drop_path log-free behavior).
-     * Only log when caller provided diagnostic context. */
+    /* logged only when the caller passes info (drop_path passes none) */
     if (info && info->iface[0]) {
         LOG_I(c, "platform path dropped: handle=%lld iface=%s reason=%d",
               (long long)handle, info->iface, (int)info->reason);
@@ -4906,9 +4481,8 @@ mqvpn_client_on_platform_path_released(mqvpn_client_t *c, mqvpn_path_handle_t ha
     if (p->transport_released || !p->ops.send)
         return MQVPN_OK; /* duplicate (or re-entered mid-finalise) */
 
-    /* Exactly once: harvest + release here (the FSM stays free of transport
-     * calls, mirroring how PATH_ABANDON is emitted by the caller of
-     * PLATFORM_DROP), then let the FSM flip the flag and re-evaluate the gate. */
+    /* Finalise here, as the FSM makes no transport calls, then let the FSM set
+     * transport_released. */
     client_finalize_transport(c, p);
     path_event_ctx_t ctx = {.now_us = client_now_us(c)};
     path_on_event(c, p, PATH_EVENT_TRANSPORT_RELEASED, &ctx);
@@ -4917,15 +4491,9 @@ mqvpn_client_on_platform_path_released(mqvpn_client_t *c, mqvpn_path_handle_t ha
 
 /* ─── Path re-activation (platform-triggered) ─── */
 
-/* Per-slot eligibility for platform-driven reactivation. Returns MQVPN_OK
- * if the slot is in a state where the next action would be a retry — i.e.
- * xquic-side dead and waiting (DEGRADED, CREATE_WAIT) or fully closed but
- * platform-restorable (CLOSED_RECOVERABLE). VALIDATING is excluded by the
- * xquic_path_live==1 check; PENDING (never tried) is excluded so the normal
- * cb_ready_to_create_path drain remains authoritative on first activation.
- *
- * CREATE_WAIT was added by PR3 as the post-VALIDATING-fail state; before
- * that split the same slot would have been in DEGRADED. */
+/* MQVPN_OK if the platform may reactivate the slot: attached, no live xquic
+ * path, and waiting for a retry (DEGRADED, CREATE_WAIT) or closed but
+ * restorable (CLOSED_RECOVERABLE). PENDING is left to cb_ready_to_create_path. */
 static int
 reactivate_slot_eligible(const path_entry_t *p)
 {
@@ -4943,16 +4511,13 @@ mqvpn_client_reactivate_path(mqvpn_client_t *c, mqvpn_path_handle_t handle)
     if (!c) return MQVPN_ERR_INVALID_ARG;
     ASSERT_TICK_THREAD(c);
 
-    /* Conn-level guards (preserved from main 433272f). */
     if (c->state != MQVPN_STATE_ESTABLISHED || !c->multipath_ready)
         return MQVPN_ERR_INVALID_STATE;
 
     path_entry_t *p = find_path_by_handle(c, handle);
     if (!p) return MQVPN_ERR_INVALID_ARG;
 
-    /* Per-slot eligibility: DEGRADED / CREATE_WAIT / CLOSED_RECOVERABLE only.
-     * Entry gate (live regression follow-up — main 433272f). Defense in depth
-     * with path_on_manual_reactivate's own 3-state check. */
+    /* path_on_manual_reactivate checks the state again */
     int gate = reactivate_slot_eligible(p);
     if (gate != MQVPN_OK) return gate;
 
@@ -4968,8 +4533,7 @@ mqvpn_client_reactivate_path(mqvpn_client_t *c, mqvpn_path_handle_t handle)
     };
     path_on_event(c, p, PATH_EVENT_MANUAL_REACTIVATE, &ctx);
 
-    /* path_on_event(MANUAL_REACTIVATE) lands the slot in VALIDATING on OK,
-     * or leaves state unchanged on TRANSIENT/PERMANENT. */
+    /* VALIDATING on OK; a failure leaves the state unchanged */
     if (p->state != PATH_LC_VALIDATING) return MQVPN_ERR_ENGINE;
 
     /* The reactivated path runs on a new xquic path_id: give it the slot's
@@ -4978,11 +4542,8 @@ mqvpn_client_reactivate_path(mqvpn_client_t *c, mqvpn_path_handle_t handle)
     return MQVPN_OK;
 }
 
-/* PR3 test-only helper: runs only the per-slot eligibility gate of
- * mqvpn_client_reactivate_path. Bypasses the c->state==ESTABLISHED +
- * multipath_ready guard and the live activation call so tests can pin
- * the gate without a real engine/conn. Hidden from libmqvpn.so's
- * dynamic export table. */
+/* Test-only: reactivate_slot_eligible() alone, without the connection
+ * guards of mqvpn_client_reactivate_path. */
 MQVPN_INTERNAL
 int
 mqvpn_client_test_reactivate_slot_eligible(mqvpn_client_t *c, mqvpn_path_handle_t handle)
@@ -5015,11 +4576,8 @@ typedef enum {
     TUN_INGRESS_DROP, /* consumed (silent drop or ICMP emitted): return MQVPN_OK */
 } tun_ingress_verdict_t;
 
-/* Src-address validation. ip_ver is computed by the CALLER (pkt[0] >> 4) and
- * passed by value; the caller also keeps the IPv4 len < IPV4_MIN_HDR check
- * (its return value differs). All failures here are silent drops.
- * PRECONDITION: for ip_ver == 4 the caller has ensured len >= IPV4_MIN_HDR
- * (the memcmp below reads pkt[12..15]). */
+/* Source-address check; failures are silent drops. For IPv4 the caller has
+ * already checked len >= IPV4_MIN_HDR (its return value differs). */
 static tun_ingress_verdict_t
 tun_validate_src(mqvpn_client_t *c, cli_conn_t *conn, const uint8_t *pkt, size_t len,
                  uint8_t ip_ver)
@@ -5047,10 +4605,8 @@ tun_validate_src(mqvpn_client_t *c, cli_conn_t *conn, const uint8_t *pkt, size_t
 }
 
 #ifdef MQVPN_HYBRID_TCP_LANE_ENABLED
-/* Paths a new TCP-lane flow could actually be striped across right now.
- * Same slot array mqvpn_client_get_paths() aggregates; only PATH_LC_ACTIVE
- * counts — VALIDATING/STANDBY/DEGRADED paths carry no scheduled traffic,
- * so they don't justify the TCP-lane detour under tcp=auto. */
+/* Paths a new TCP-lane flow could be spread over now: ACTIVE only, as the
+ * others carry no scheduled traffic. */
 static int
 active_paths_count(const mqvpn_client_t *c)
 {
@@ -5060,10 +4616,8 @@ active_paths_count(const mqvpn_client_t *c)
     return n;
 }
 
-/* SYN-time lane verdict (spec: snapshot at flow creation, never
- * re-evaluated mid-flow — callers invoke this exactly once per new flow,
- * right before mqvpn_tcp_lane_on_syn commits it). Returns 1 = TCP lane,
- * 0 = sticky RAW. */
+/* Lane verdict for a new flow, taken once at its SYN and kept for the flow:
+ * 1 = TCP lane, 0 = sticky RAW. */
 static int
 hybrid_tcp_syn_policy(const mqvpn_client_t *c)
 {
@@ -5100,106 +4654,66 @@ tun_decide_lane(mqvpn_client_t *c, cli_conn_t *conn, const uint8_t *pkt, size_t 
                 uint8_t ip_ver, int *do_stamp, mqvpn_reorder_tx_peek_t *peek,
                 int *redundant)
 {
-    /* Hybrid H2: classify, then route TCP-lane candidates through the
-     * sticky per-flow table — feed lwIP or fall to RAW. `break` out of the
-     * switch IS the RAW fallthrough (continues to the reorder gating
-     * below). DGRAM verdicts fall through to the existing reorder
-     * STAMP/RAW gating unchanged. Skipped entirely when hybrid is
-     * disabled (default) — zero hot-path cost. */
+    /* Hybrid: TCP-lane candidates go through the sticky per-flow table, to
+     * lwIP or RAW. `break` out of the switch is the RAW fallback, on to the
+     * reorder gate like DGRAM. */
     if (c->config.hybrid.enabled) {
         mqvpn_flow_key_t flow_key;
-        /* Set on entry to the LANE_TCP case; every exit from it EXCEPT the
-         * lwIP hand-off (which returns TUN_INGRESS_DROP before reaching the
-         * post-switch bump) is a fall-back to the RAW lane, so this flag
-         * lets those packets land in pkts_lane_raw — keeping the
-         * tcp+dgram+raw partition total. Without it, a TCP candidate that
-         * fell back to RAW (sticky-RAW marker, cap-rejected SYN, non-SYN on
-         * an unknown flow, marker-cap refusal, or a lane-less build) would
-         * be transmitted RAW yet counted in no lane at all. */
+        /* Every exit from LANE_TCP but the lwIP hand-off falls back to RAW;
+         * this counts those in pkts_lane_raw, so each packet is in one lane. */
         int tcp_candidate_to_raw = 0;
         switch (mqvpn_hybrid_classify(pkt, len, &c->config.hybrid, &flow_key)) {
         case MQVPN_LANE_TCP:
-            /* pkts_lane_tcp is deliberately NOT incremented here: at this
-             * point the packet is only TCP-shaped (IPv4 TCP, hybrid
-             * enabled, tcp mode != raw) — whether it actually reaches the
-             * TCP lane still depends on the per-flow sticky verdict below
-             * (an established sticky-RAW flow, a cap-rejected new flow, or
-             * a non-SYN packet on an unknown flow all `break` out to RAW
-             * without ever touching lwIP). Counting here would make
-             * pkts_lane_tcp indistinguishable between a sticky-RAW flow and
-             * a real TCP-lane flow under tcp=auto. The counter is bumped
-             * instead right before the lwIP hand-off below, once the
-             * verdict has actually resolved to "feed lwIP"; every OTHER
-             * exit from this case is a RAW fall-back (tcp_candidate_to_raw,
-             * counted in pkts_lane_raw after the switch). */
+            /* Counted as TCP only at the lwIP hand-off: a TCP packet may still
+             * go RAW (sticky-RAW flow, rejected SYN, non-SYN on an unknown
+             * flow). */
             tcp_candidate_to_raw = 1;
 #ifdef MQVPN_HYBRID_TCP_LANE_ENABLED
-            if (conn->tcp_lane) { /* implies lwip_ctx != NULL (coherence
-                                   * rule at the creation site) */
+            if (conn->tcp_lane) { /* implies lwip_ctx */
                 int is_raw = 0, is_closing = 0;
                 int found = mqvpn_tcp_lane_lookup(conn->tcp_lane, &flow_key, &is_raw,
                                                   &is_closing);
 
-                /* Flags parse: needed whenever the entry is unknown OR is a
-                 * CLOSING routing-residency marker (C1) OR a sticky-RAW
-                 * marker (I2) — a pure SYN in any of those cases needs
-                 * re-evaluating for tuple reuse. The common established-
-                 * flow case (found, ACTIVE / PENDING-anything) skips this
-                 * parse (and the ISN parse below) entirely. */
+                /* SYN check only for an unknown flow or a CLOSING or sticky-RAW
+                 * marker, where a SYN may be a new connection on a reused
+                 * tuple; established flows skip it. */
                 int is_syn = 0;
                 uint32_t pkt_isn = 0;
                 if (!found || is_closing || is_raw) {
-                    /* mqvpn_tcp_syn_flag is family-aware (v4 IHL-derived
-                     * offset, v6 fixed offset 40) — no ip_ver gate needed
-                     * here. The classifier already excluded ext-header/
-                     * fragmented v6 (MQVPN_LANE_TCP only fires for
-                     * base-NH==TCP), so a v6 is_syn here is always
-                     * lane-terminable. */
+                    /* family-aware; the classifier already excluded IPv6
+                     * extension headers and fragments */
                     is_syn = mqvpn_tcp_syn_flag(pkt, len);
                     if (is_syn) pkt_isn = mqvpn_tcp_syn_isn(pkt, len);
                 }
                 if (found && is_syn) {
                     if (is_closing) {
-                        /* C1: tuple reuse after close. The prior connection
-                         * on this 5-tuple already finished (CLOSING grace-
-                         * sweep residency, see tcp_lane_finish_clean_close)
-                         * — this is a genuinely new connection. Evaluate it
-                         * as brand-new; mqvpn_tcp_lane_on_syn removes the
-                         * stale CLOSING marker itself (see its own comment)
-                         * before committing the fresh verdict. */
+                        /* The tuple's last connection has closed: this is a
+                         * new one. mqvpn_tcp_lane_on_syn replaces the CLOSING
+                         * marker. */
                         found = 0;
                     } else if (is_raw && pkt_isn != mqvpn_tcp_lane_marker_isn(
                                                         conn->tcp_lane, &flow_key)) {
-                        /* I2: a different ISN on a sticky-RAW marker means a
-                         * genuinely new connection reusing this 5-tuple
-                         * (ephemeral port recycling under tcp=auto) — the
-                         * old RAW verdict must not apply to it forever.
-                         * Same-ISN (the common case: a SYN retransmit of the
-                         * SAME still-forming/RAW-committed handshake) stays
-                         * sticky-RAW below without ever reaching here. */
+                        /* A new ISN on a sticky-RAW marker is a new connection
+                         * on a recycled port; a retransmitted SYN (same ISN)
+                         * stays sticky RAW. */
                         found = 0;
                     }
                 }
 
                 if (!found) {
                     if (!is_syn) {
-                        /* Non-SYN for an unknown flow: evicted, mid-stream
-                         * (hybrid just enabled), or inbound-connection
-                         * traffic (SYN|ACK is deliberately not
-                         * flow-starting — see mqvpn_tcp_syn_flag). No
-                         * sticky decision to honor — RAW. Do NOT call
-                         * on_syn: committing a NEW flow is a SYN-only
-                         * action. */
+                        /* Non-SYN on an unknown flow (evicted, mid-stream, or
+                         * an inbound connection: SYN|ACK starts no flow): RAW.
+                         * Only a SYN commits a flow. */
                         break;
                     }
                     int want_tcp = hybrid_tcp_syn_policy(c);
                     if (mqvpn_tcp_lane_on_syn(conn->tcp_lane, &flow_key, want_tcp,
                                               pkt_isn) < 0) {
-                        /* Cap hit BEFORE lwIP saw the SYN — safe RAW
-                         * fallback (on_syn contract in tcp_lane.h; Task 8's
-                         * post-accept rejection point must abort instead).
-                         * A want_tcp=0 refusal is just the marker cap: the
-                         * flow stays unsticky, not a TCP-lane rejection. */
+                        /* Cap hit before lwIP saw the SYN, so RAW is safe
+                         * (after accept a rejection must abort). With
+                         * want_tcp=0 it is the marker cap: the flow is just
+                         * not sticky. */
                         if (want_tcp) c->tcp_flows_rejected++;
                         break;
                     }
@@ -5208,16 +4722,8 @@ tun_decide_lane(mqvpn_client_t *c, cli_conn_t *conn, const uint8_t *pkt, size_t 
                 } else if (is_raw) {
                     break; /* sticky RAW: same-ISN retransmit (or non-SYN) */
                 }
-                /* found && is_closing && !is_syn falls through here too:
-                 * routing residency (C1) — feed whatever this packet is
-                 * (the LAST_ACK final ACK, a TIME_WAIT-era stray, ...) to
-                 * lwIP, which demuxes it against its OWN pcb/TIME_WAIT
-                 * state; we are only routing, not relaying. */
-
-                /* The verdict has resolved to "feed lwIP" — this IS the TCP
-                 * lane, count it here (see the case-entry comment above for
-                 * why counting at classify-time instead would conflate
-                 * sticky-RAW/rejected packets with real TCP-lane ones). */
+                /* A CLOSING flow's non-SYN packets (the final ACK, TIME_WAIT
+                 * strays) reach here too: lwIP matches them to its own pcbs. */
                 c->pkts_lane_tcp++;
                 if (mqvpn_lwip_input(conn->lwip_ctx, pkt, len) < 0)
                     c->pkts_lane_tcp_dropped++;
@@ -5227,25 +4733,17 @@ tun_decide_lane(mqvpn_client_t *c, cli_conn_t *conn, const uint8_t *pkt, size_t 
                 return TUN_INGRESS_DROP;
             }
 #endif
-            /* No tcp_lane (build flag off or alloc failed): RAW, as H1. */
+            /* no tcp_lane (build flag off or alloc failed): RAW */
             break;
         case MQVPN_LANE_DGRAM: c->pkts_lane_dgram++; break;
         case MQVPN_LANE_RAW: c->pkts_lane_raw++; break;
         }
-        /* A TCP candidate that fell back to RAW (see tcp_candidate_to_raw's
-         * declaration): count it in the raw lane exactly once here. Cannot
-         * double-count with the MQVPN_LANE_RAW case above — that case never
-         * sets the flag — nor with the lwIP hand-off, which returns before
-         * reaching this point. */
         if (tcp_candidate_to_raw) c->pkts_lane_raw++;
     }
 
-    /* §5/§9: reorder gating decides STAMP vs RAW vs DROP_MTU. Stamping is
-     * additionally gated on peer support (§19.3/§19.4): until the peer advertises
-     * mqvpn-reorder, everything stays RAW (wire-compatible with non-reorder
-     * peers). udp_mss is the max inner IP that fits the DATAGRAM; with reorder a
-     * STAMP consumes the reorder header's bytes of those (§9), so the peek uses udp_mss
-     * as the "max inner without reorder" budget. */
+    /* Reorder gate: STAMP, RAW or DROP_MTU. Stamping also needs the peer's
+     * support; until then all goes RAW. udp_mss is the largest inner packet a
+     * DATAGRAM fits without the reorder header. */
     size_t udp_mss = 0;
     if (conn->dgram_mss > 0)
         udp_mss = xqc_h3_ext_masque_udp_mss(conn->dgram_mss, conn->masque_stream_id,
@@ -5392,9 +4890,8 @@ cli_fq_send(void *ctx, uint32_t flow_hash, size_t stamp_off, uint8_t *frame, siz
 static void
 cli_fq_drain(mqvpn_client_t *c, cli_conn_t *conn)
 {
-    (void)c;
     if (!conn->dgram_fq || mqvpn_dgram_fq_empty(conn->dgram_fq)) return;
-    mqvpn_dgram_fq_drain(conn->dgram_fq, cli_fq_send, conn);
+    mqvpn_dgram_fq_drain(conn->dgram_fq, client_now_us(c), cli_fq_send, conn);
 }
 
 /* Usable slots for a redundant copy; also keeps the tracker's slot bindings in
@@ -5542,8 +5039,8 @@ tun_send_datagram(mqvpn_client_t *c, cli_conn_t *conn, const uint8_t *pkt, size_
          * (cli_fq_send), so one dropped from the queue leaves no gap. */
         uint32_t key = flow_hash_pkt(pkt, (int)len, true);
         size_t stamp_off = ext_len ? frame_written - len - ext_len : 0;
-        mqvpn_dgram_fq_enqueue(conn->dgram_fq, key, fh, stamp_off, frame_buf,
-                               frame_written);
+        mqvpn_dgram_fq_enqueue(conn->dgram_fq, client_now_us(c), key, fh, stamp_off,
+                               frame_buf, frame_written);
         if (frame_buf != stack_buf) free(frame_buf);
         uint64_t dropped = mqvpn_dgram_fq_dropped(conn->dgram_fq);
         if (dropped >= conn->dgram_fq_dropped_logged + 1024 ||
@@ -5628,10 +5125,9 @@ mqvpn_client_on_socket_recv(mqvpn_client_t *c, mqvpn_path_handle_t path,
     ASSERT_TICK_THREAD(c);
     if (!c->engine) return MQVPN_ERR_ENGINE;
 
-    /* Local address for this path, if the platform supplied one. Length 0 is
-     * how xquic is told "unknown" (it keeps conn->local_addrlen == 0 and
-     * retries on the next packet); handing it sizeof(sockaddr_storage) with a
-     * zeroed buffer would instead record a bogus all-zero local address. */
+    /* The path's local address if the platform gave one. Length 0 tells xquic
+     * it is unknown (it retries on the next packet); a zeroed full-size one
+     * would be recorded as an all-zero address. */
     struct sockaddr_storage local_addr;
     socklen_t local_len = 0;
     memset(&local_addr, 0, sizeof(local_addr));
@@ -5655,11 +5151,9 @@ mqvpn_client_on_socket_recv(mqvpn_client_t *c, mqvpn_path_handle_t path,
 
 /* ─── Tick: path recovery ─── */
 
-/* PR4 — drive retry timer for both CREATE_WAIT (never validated) and
- * DEGRADED (was validated). Spec §5.1 / §6.1: shared retry counter, shared
- * backoff, shared activation entrypoint. Dispatches PATH_EVENT_RETRY_TIMER;
- * path_on_retry_timer in path_state_machine.c handles the state-aware
- * retry_target dispatch + retry counter bookkeeping. */
+/* Retry timer of CREATE_WAIT (never validated) and DEGRADED (was validated):
+ * one retry counter, backoff and entry point; path_on_retry_timer does the
+ * rest. */
 static void
 tick_drive_retry_timer(mqvpn_client_t *c, path_entry_t *p, int idx, uint64_t now)
 {
@@ -5704,9 +5198,8 @@ tick_drive_retry_timer(mqvpn_client_t *c, path_entry_t *p, int idx, uint64_t now
 static void
 tick_check_all_validations(mqvpn_client_t *c, uint64_t now)
 {
-    /* multipath_ready guards against c->conn->cid being garbage before
-     * cb_conn_create populates it, AND against cb_ready_to_create_path not
-     * yet having created any paths (paths_info would be empty sentinels). */
+    /* Nothing to poll before cb_ready_to_create_path sets multipath_ready;
+     * the primary (path id 0) stays VALIDATING until then. */
     if (!c->multipath_ready || !c->conn) return;
 
     /* Quick scan: any VALIDATING slot at all? Avoid the get_stats call when
@@ -5728,16 +5221,11 @@ tick_check_all_validations(mqvpn_client_t *c, uint64_t now)
 
         const xqc_path_metrics_t *pm = xqc_find_path_metrics(&st, p->xqc_path_id);
         if (!pm) continue;
-        /* Skip paths not yet xquic-ACTIVE (still validating below). The
-         * value is pinned to xquic's enum by tests/test_xquic_abi_pin.c. */
+        /* xquic is still validating it */
         if (pm->path_state != MQVPN_XQC_PATH_STATE_ACTIVE) continue;
 
-        /* Backup paths created under backup_fec or failover are STANDBY
-         * (spec §10.1.1); the scheduler is immutable per-connection and the
-         * flag per path, so the result is stable for the lifetime of this
-         * path. Dispatched via VALIDATION_OK; the handler sets
-         * path_stable_since_us = now and transitions to the carried
-         * target. */
+        /* A backup path validates to STANDBY. VALIDATION_OK also sets
+         * path_stable_since_us. */
         path_lifecycle_t target = client_path_is_backup(c, p, p->xqc_path_id == 0)
                                       ? PATH_LC_STANDBY
                                       : PATH_LC_ACTIVE;
@@ -5748,10 +5236,6 @@ tick_check_all_validations(mqvpn_client_t *c, uint64_t now)
     }
     free(st.paths_info);
 }
-
-/* PR4 — tick_confirm_stable_path relocated to path_state_machine.c as
- * path_fsm_tick_confirm_stable() (§7.1 file-scope allow for path_stable_since_us
- * and recreate_retries direct writes). */
 
 static void
 tick_path_recovery(mqvpn_client_t *c)
@@ -5781,9 +5265,7 @@ tick_reconnect(mqvpn_client_t *c)
     c->reconnect_scheduled_us = 0;
     LOG_I(c, "attempting reconnection (attempt %d)...", c->reconnect_attempts);
 
-    /* Same re-entrancy fence as mqvpn_client_connect(): the reset below
-     * fires callbacks synchronously, and a callback calling
-     * connect()/disconnect() mid-transaction must be refused. */
+    /* re-entrancy fence (see in_connect) */
     c->in_connect = 1;
 
     /* Reset path state for a fresh connection attempt. */
@@ -5808,8 +5290,6 @@ tick_reconnect(mqvpn_client_t *c)
     }
 
     int start_rc = cli_start_connection(c);
-    /* Unsafe window over (see mqvpn_client_connect): callbacks below run
-     * against committed state and may call lifecycle APIs again. */
     c->in_connect = 0;
 
     if (start_rc < 0) {
@@ -5958,21 +5438,16 @@ tick_retry_path_abandon(mqvpn_client_t *c)
 
 /* ─── Tick: path ID watchdog ─── */
 
-/* A server grants new path IDs only up to its lifetime cap for the
- * connection (an mqvpn server: max_path_id_grant_max_value = 128), and a
- * closed path keeps its ID until the connection ends, so every remove/add of
- * a path (a WAN that failed and came back) uses one up. Past the cap a path
- * can no longer be added to this connection; reconnect so it can join a new
- * one (the slots are re-added as after any reconnect).
+/* A server grants path IDs only up to a lifetime cap per connection (an mqvpn
+ * server: MQVPN_MAX_PATH_ID_GRANT, 255), and a closed path keeps its ID until
+ * the connection ends, so every remove/add of a path uses one up. Past the cap
+ * reconnect, so the paths can join a new connection.
  *
- * A path on its retry timer tries again by itself, but a PENDING path and a
- * refused reactivation wait for the ready_to_create_path that a grant brings
- * (client_activate_path, reactivate_waiting_paths). So
+ * A PENDING path and a refused reactivation wait for the ready_to_create_path
+ * a grant brings (a path on its retry timer retries by itself), so
  * PATH_ID_GRANT_TIMEOUT_US after the first refusal they are tried once more
- * here, as that callback would. A refusal that late (create_xquic_path marks
- * it) means the server will not grant on this connection. The wait ends when
- * a path ID becomes usable (cb_ready_to_create_path) or no refused path waits
- * any more: then nothing is closed for it, and the next refusal starts anew. */
+ * here. A refusal that late (create_xquic_path marks it) means no grant is
+ * coming. The wait ends when a path ID is usable or no refused path waits. */
 static void
 tick_path_id_watchdog(mqvpn_client_t *c)
 {
@@ -6033,8 +5508,7 @@ client_report_redundant_mode(mqvpn_client_t *c, int mode)
     if (c->cbs.redundant_copies) c->cbs.redundant_copies(mode > 0, c->user_ctx);
 }
 
-/* Test-only entry to the report above (tests/test_api.c); hidden from
- * libmqvpn.so's dynamic export table. */
+/* Test-only entry to the report above. */
 MQVPN_INTERNAL
 void
 mqvpn_client_test_report_redundant_mode(mqvpn_client_t *c, int mode)
@@ -6094,16 +5568,14 @@ mqvpn_client_tick(mqvpn_client_t *c)
 
     tick_redundant_refresh(c);
 
-    /* §5/§11.1: drive reorder RX gap timeouts + idle eviction. */
+    /* reorder RX gap timeouts and idle eviction */
     if (c->conn && c->conn->reorder_rx)
         mqvpn_reorder_rx_tick(c->conn->reorder_rx, client_now_us(c));
 
 #ifdef MQVPN_HYBRID_TCP_LANE_ENABLED
-    /* H2: drive lwIP's manual timers (tcp_tmr cadence lives in the glue). */
+    /* lwIP's timers (the glue keeps the tcp_tmr cadence) */
     if (c->conn && c->conn->lwip_ctx) mqvpn_lwip_tick(c->conn->lwip_ctx);
-    /* H2/Task 13: TCP-lane idle-timeout eviction sweep. Order relative to
-     * mqvpn_lwip_tick above is irrelevant (both run every tick; neither
-     * depends on the other having just run). */
+    /* TCP-lane idle eviction; independent of mqvpn_lwip_tick */
     if (c->conn && c->conn->tcp_lane)
         mqvpn_tcp_lane_tick(c->conn->tcp_lane, client_now_us(c));
 #endif
@@ -6175,17 +5647,11 @@ mqvpn_client_get_stats(const mqvpn_client_t *c, mqvpn_stats_t *out_user)
     out->pkts_lane_dgram = c->pkts_lane_dgram;
     out->pkts_lane_raw = c->pkts_lane_raw;
     out->pkts_lane_tcp_dropped = c->pkts_lane_tcp_dropped;
-    /* tcp_flows_rejected's authoritative source is c->tcp_flows_rejected
-     * (pre-lwIP SYN rejections, cap and alloc-failure alike) — see the
-     * field comment on c->pkts_lane_tcp above for why this must not be
-     * summed with the lane's internal flows_rejected_cap. */
+    /* the client's own count only (see the field) */
     out->tcp_flows_rejected = c->tcp_flows_rejected;
     client_tx_totals(c, &out->udp_tx_sends, &out->udp_tx_datagrams);
 #ifdef MQVPN_HYBRID_TCP_LANE_ENABLED
-    /* tcp_flows_active/total and raw_markers_active are gauges/counters
-     * the TCP-lane flow table already maintains (mqvpn_tcp_lane_get_stats)
-     * — surface them verbatim rather than re-deriving. Stay 0 (memset
-     * above) when hybrid is disabled or the lane never came up. */
+    /* the flow table's own counters; 0 without a lane */
     if (c->conn && c->conn->tcp_lane) {
         mqvpn_tcp_lane_stats_t lane_stats;
         mqvpn_tcp_lane_get_stats(c->conn->tcp_lane, &lane_stats);
@@ -6524,12 +5990,10 @@ mqvpn_client_get_interest(const mqvpn_client_t *c, mqvpn_interest_t *out_user)
 
     int ms = (int)(c->next_wake_us / 1000);
 
-    /* RECONNECTING / CONNECTING blocks below legitimately extend `ms`
-     * when xquic hasn't requested a wake (`ms <= 0`): the tunnel is not
-     * live in those states, there is no pacing to protect, and we MUST
-     * wake at the reconnect / handshake-stall deadline or the FSM stalls.
-     * The Recovery / Stability blocks further down are different — there
-     * the tunnel is live and extending `ms` would starve BBR pacing. */
+    /* The RECONNECTING / CONNECTING blocks may extend `ms`: no tunnel, no
+     * pacing, and the FSM needs its deadline. The later blocks only shorten
+     * it: the tunnel is live and a longer sleep starves BBR pacing. ms <= 0
+     * becomes a 1 ms wake at the end. */
 
     /* During reconnect, wake up for the reconnect timer */
     if (c->state == MQVPN_STATE_RECONNECTING && c->reconnect_scheduled_us > 0) {
@@ -6542,15 +6006,16 @@ mqvpn_client_get_interest(const mqvpn_client_t *c, mqvpn_interest_t *out_user)
         }
     }
 
-    /* During CONNECTING, wake up no later than the handshake stall deadline
-     * so tick_handshake_watchdog can fire even if no packets arrive (a dead
-     * primary path produces zero recv events). */
+    /* During CONNECTING, wake by the handshake stall deadline so
+     * tick_handshake_watchdog fires even with no packets arriving. ms == 0
+     * with next_wake_us set is a sub-millisecond xquic wake: keep it, or the
+     * loss timer that resends a lost Initial is slept through. */
     if (c->state == MQVPN_STATE_CONNECTING && c->handshake_started_us > 0) {
         uint64_t deadline =
             c->handshake_started_us + (uint64_t)HANDSHAKE_STALL_TIMEOUT_MS * 1000;
         uint64_t now_val = client_now_us(c);
         int hms = (deadline > now_val) ? (int)((deadline - now_val) / 1000) : 1;
-        if (ms <= 0 || hms < ms) ms = hms;
+        if (c->next_wake_us == 0 || hms < ms) ms = hms;
     }
 
     /* During AUTHENTICATING, wake up no later than the tunnel setup deadline
@@ -6570,15 +6035,8 @@ mqvpn_client_get_interest(const mqvpn_client_t *c, mqvpn_interest_t *out_user)
         uint64_t now_val = client_now_us(c);
         for (int i = 0; i < c->n_paths; i++) {
             const path_entry_t *p = &c->paths[i];
-            /* Recovery timer — shorten `ms` only, never extend. Same shape as
-             * Stability timer below. Unlike the RECONNECTING / CONNECTING
-             * blocks above, the tunnel is live here and BBR pacing depends
-             * on near-term ticks.
-             *
-             * recreate_after_us != 0 exactly in CREATE_WAIT (public PENDING)
-             * and DEGRADED — both carry a retry deadline the tick must honor.
-             * Gating on the public DEGRADED status alone left CREATE_WAIT
-             * retries waiting for an unrelated timer. */
+            /* Recovery timer: recreate_after_us is set in CREATE_WAIT and
+             * DEGRADED, the retry deadline. */
             if (p->recreate_after_us > 0) {
                 if (p->recreate_after_us > now_val) {
                     int pms = (int)((p->recreate_after_us - now_val) / 1000);
@@ -6587,14 +6045,7 @@ mqvpn_client_get_interest(const mqvpn_client_t *c, mqvpn_interest_t *out_user)
                     ms = 1;
                 }
             }
-            /* Stability timer — same shape as Recovery timer above. The
-             * earlier `ms <= 0 || sms < ms` form was a latent bug: when
-             * `path_stable_since_us` is set (PR3+ starts doing this on
-             * VALIDATING -> ACTIVE), this block extended `ms` from 0 to
-             * ~30000 (PATH_STABLE_THRESHOLD_US in ms), pinning the next
-             * libevent tick 30 seconds out. Without periodic ticks, BBR
-             * pacing stalled between I/O events, tanking multipath
-             * throughput ~3-4x in the WLB aggregate bench. */
+            /* Stability timer (PATH_STABLE_THRESHOLD_US after ACTIVE). */
             if (p->path_stable_since_us > 0 && p->xquic_path_live) {
                 uint64_t stable_at = p->path_stable_since_us + PATH_STABLE_THRESHOLD_US;
                 if (stable_at > now_val) {
@@ -6608,16 +6059,7 @@ mqvpn_client_get_interest(const mqvpn_client_t *c, mqvpn_interest_t *out_user)
     }
 
 #ifdef MQVPN_HYBRID_TCP_LANE_ENABLED
-    /* H2: lwIP TCP-lane timer (retransmits, TIME-WAIT reaping). Shorten-only,
-     * same shape as the Recovery / Stability blocks above: `ms <= 0` here
-     * means xquic requested a SUB-MILLISECOND wake (next_wake_us/1000
-     * truncates to 0), which the final `ms > 0 ? ms : 1` clamp below
-     * services in 1ms — overwriting it with up to 250ms (TCP_TMR_INTERVAL)
-     * would delay that imminent pacing wake, the exact BBR stall the
-     * Stability comment above records. The lone-TCP-flow-while-xquic-quiet
-     * case is covered by that same clamp (ms <= 0 always yields a 1ms
-     * wake), so shorten-only is sufficient AND protects pacing. Returns -1
-     * when no lwIP timer is pending, leaving `ms` untouched. */
+    /* lwIP TCP-lane timer (retransmits, TIME-WAIT); -1 = none pending. */
     if (c->conn && c->conn->lwip_ctx) {
         int lwip_ms = mqvpn_lwip_next_timeout_ms(c->conn->lwip_ctx);
         if (lwip_ms >= 0 && ms > 0 && lwip_ms < ms) ms = lwip_ms;
@@ -6651,25 +6093,18 @@ mqvpn_client_set_server_addr(mqvpn_client_t *c, const struct sockaddr *addr,
                              socklen_t addrlen)
 {
     if (!c || !addr) return MQVPN_ERR_INVALID_ARG;
-    /* Reject an oversized addrlen instead of copying: this is an exported
-     * FFI/JNI entry point, so a miscomputed socklen_t (or a corrupted
-     * addrinfo ai_addrlen) larger than sockaddr_storage would otherwise
-     * overrun c->server_addr into adjacent fields. Rejecting (rather than
-     * clamping) also avoids memcpy over-reading the caller's real sockaddr
-     * object, which is typically far smaller than the bogus length; every
-     * legitimate sockaddr fits in sockaddr_storage, so an oversized length
-     * is always a caller bug. Mirrors mqvpn_server_set_transport. A length
-     * too short for any IP sockaddr is refused too, before sa_family or any
-     * state is touched: the server address is always IPv4 or IPv6. */
-    if (addrlen > sizeof(c->server_addr) || addrlen < sizeof(struct sockaddr_in))
+    /* Exported FFI entry: a bad addrlen is refused, not copied. Too long would
+     * overrun server_addr and over-read the caller's sockaddr (and xquic
+     * refuses a peer address longer than sockaddr_in6); too short fits no IP
+     * address. */
+    if (addrlen > sizeof(struct sockaddr_in6) || addrlen < sizeof(struct sockaddr_in))
         return MQVPN_ERR_INVALID_ARG;
     memcpy(&c->server_addr, addr, addrlen);
     c->server_addrlen = addrlen;
 
-    /* The classifier keeps TCP to the dialed address on the RAW lane
-     * (client_server_addr in classifier.h); learned here, from the address
-     * the QUIC connection dials, so every platform and every re-resolve
-     * that comes through this call keeps it current. */
+    /* The classifier keeps TCP to the dialed address RAW (client_server_addr
+     * in classifier.h); learned here so every platform and re-resolve keeps
+     * it current. */
     const uint8_t *bytes = NULL;
     uint8_t family = 0;
     if (addr->sa_family == AF_INET) {

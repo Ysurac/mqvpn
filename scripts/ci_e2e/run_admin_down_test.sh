@@ -4,39 +4,22 @@
 # run_admin_down_test.sh — E2E test for LOCAL admin down/up recovery
 # (ip link set <local> down + ip addr flush → ip link set up + addr re-add).
 #
-# Testing principle: idle recovery.
-#   No iperf/ping runs during the recovery-measurement window (re-add ->
-#   activation); the survivability ping during the fault phase is fine.
-#   Background socket reads would drive the xquic engine and mask a
-#   missing tick() wake-up (that masking hid a 13s recovery latency for
-#   months), so the recovery-latency assertions depend on the tunnel
-#   staying idle while recovery is measured.
+# Idle recovery: no iperf/ping during the recovery window (re-add ->
+# activation). Background socket reads would drive the xquic engine and hide
+# a missing tick() wake-up, so the latency assertions need an idle tunnel.
+# The survivability ping during the fault phase is fine.
 #
-# Companion to run_carrier_flap_test.sh: that test takes the PEER (server)
-# side of the veth pair down, so the client sees a carrier loss
-# (operstate LOWERLAYERDOWN with IFF_UP still set) — the case
-# is_carrier_loss() in platform_linux.c is designed to catch. This test
-# instead admin-downs the CLIENT-side interface itself, which clears
-# IFF_UP and is deliberately ignored by the carrier-loss gate.
+# Companion to run_carrier_flap_test.sh, which downs the server side of the
+# veth (carrier loss: IFF_UP still set, see is_carrier_loss() in
+# netlink_mon.c). This test downs the client interface itself, clearing
+# IFF_UP, which is handled as admin down.
 #
-# Regression test for the admin-down/up recovery contract. After
-# `ip link set <iface> down` the kernel clears IFF_UP; the platform
-# treats this as an immediate administrative path drop (PLATFORM_DROP)
-# and logs "netlink: interface <iface> admin down, closing path <n>"
-# at WRN level, rather than letting the path bleed out slowly through
-# write errors.
-#
-# On the later `ip link set <iface> up` the interface has NO address yet
-# (on a real box DHCP/NetworkManager re-adds it seconds later), so the
-# re-add is gated on the interface regaining a usable address of the
-# server's family: the platform waits for the RTM_NEWADDR instead of
-# firing a re-add against an addressless interface. Once the address is
-# restored the re-added path completes PATH_CHALLENGE validation within
-# ~1s and returns to ACTIVE/STANDBY. This test deliberately re-adds the
-# address only AFTER `link up` to exercise that addressless window — if
-# the address were restored in the same instant as `link up`, the gate
-# would be satisfied immediately and the delayed-address path would not
-# be exercised.
+# Admin down drops the path at once (logged at WRN as "netlink: interface
+# <iface> admin down, closing path <n>") instead of letting it bleed out via
+# write errors. After `link up` the interface has no address yet (on a real
+# box DHCP re-adds it later), so the re-add waits for RTM_NEWADDR of the
+# server's family; then the path validates within ~1s. The address is
+# re-added only after `link up` so that addressless window is exercised.
 #
 # Topology (dual-path multipath):
 #   vpn-client-ad                 vpn-server-ad
@@ -241,11 +224,8 @@ echo "OK: dual-path active"
 #          -> Path A dropped immediately, Path B survives
 # =================================================================
 #
-# Admin down clears IFF_UP; the platform treats this as an immediate
-# administrative drop and closes Path A right away (logged by
-# remove_path_by_slot at WRN level). Path B keeps carrying tunnel
-# traffic. The addr flush mimics what NetworkManager/netplan does on a
-# real box when an interface is admin-downed.
+# Admin down closes Path A at once (WRN from remove_path_by_slot); Path B
+# keeps carrying traffic. The addr flush mimics NetworkManager.
 
 echo ""
 echo "=== Test 1: Local admin down (ip link set down + addr flush) — Path B survives ==="
@@ -272,11 +252,8 @@ else
     exit 1
 fi
 
-# Hold the interface down ~12s total (the short version of the ~30s
-# down window in the user report) to prove the drop is stable and
-# quiet: the slot is CLOSED_DROPPED with no retry timer armed, so
-# nothing should fire (no spurious re-adds) while the interface stays
-# down.
+# Hold the interface down ~12s: the slot is CLOSED_DROPPED with no retry
+# timer, so no re-add may fire meanwhile.
 NOW_TS=$(date +%s)
 REMAIN=$((12 - (NOW_TS - DOWN_TS)))
 if [ "$REMAIN" -gt 0 ]; then
@@ -288,13 +265,8 @@ fi
 #  Test 2: admin up, then addr re-add -> path re-added, reactivates
 # =================================================================
 #
-# `ip link set up` sets IFF_UP again, but the interface has NO address
-# yet (on a real system DHCP/NetworkManager re-adds it seconds later;
-# we mimic that by re-adding the address only after link-up). The
-# re-add is gated on the interface regaining a usable address of the
-# server's family, so nothing fires until the address is restored via
-# RTM_NEWADDR. Once it is, the re-added path validates and returns to
-# ACTIVE/STANDBY within a second or two.
+# Link up without an address; the re-add waits for RTM_NEWADDR, then the
+# path validates and returns to ACTIVE/STANDBY within a second or two.
 
 echo ""
 echo "=== Test 2: Admin up (ip link set up, addr re-added after) — path must reactivate ==="
@@ -302,9 +274,7 @@ echo "=== Test 2: Admin up (ip link set up, addr re-added after) — path must r
 UP_MARK=$(wc -l <"${WORK_DIR}/client.log")
 
 ip netns exec "$NS_CLIENT" ip link set "$VETH_A0" up
-# NOTE: address deliberately NOT re-added yet — the re-add is gated on
-# the interface regaining a usable address, so it will not fire until
-# the RTM_NEWADDR below. This mimics the DHCP/NetworkManager delay.
+# The address is not re-added yet (mimics the DHCP delay).
 
 READD_PATTERN="path ${VETH_A0} re-added|timer re-added path ${VETH_A0}|reactivated path ${VETH_A0}"
 
@@ -337,9 +307,8 @@ if ! wait_for_log_after "${WORK_DIR}/client.log" "$READD_PATTERN" "$UP_MARK" 20;
 fi
 echo "OK: path re-added after address restore (verification A)"
 
-# Record where the re-add happened so verification B only looks at
-# activation lines AFTER it (the initial connect also logged
-# "activated ... state=ACTIVE" for this iface).
+# Only look at activation lines after the re-add: the initial connect also
+# logged "activated ... state=ACTIVE" for this iface.
 READD_LINE=$(grep -nE "$READD_PATTERN" "${WORK_DIR}/client.log" | tail -1 | cut -d: -f1)
 
 # ─── Verification B: re-added path returns to ACTIVE within 45s ───
@@ -357,11 +326,9 @@ else
 fi
 
 # ─── Recovery-latency assertion: re-add -> ACTIVE within 5s ───
-# Pins the "drive engine after netlink-driven path changes" fix: before
-# that fix, the re-added path only reactivated when an unrelated timer
-# happened to fire, taking ~13s here (and still passing under the loose
-# 45s window above). The engine must now be driven immediately after
-# the netlink-triggered re-add, so the real latency budget is tight.
+# The engine must be driven right after a netlink-triggered re-add. Without
+# that, reactivation waits for an unrelated timer (~13s here), which the 45s
+# window above would still accept.
 ts_to_ms() {  # HH:MM:SS.mmm -> ms since midnight
     local h=${1%%:*} rest=${1#*:}
     local m=${rest%%:*} s_ms=${rest#*:}

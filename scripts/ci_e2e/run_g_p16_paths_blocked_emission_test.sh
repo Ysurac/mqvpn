@@ -1,39 +1,19 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 mp0rta and mqvpn contributors
-# run_g_p16_paths_blocked_emission_test.sh — E2E test for the
-# PR7 (receive auto-grant) + PR8 (G-P16 PATHS_BLOCKED send-side)
-# closed loop, exercised via a deterministic 4-path startup scenario
-# (Option E: low init_max_path_id).
+# run_g_p16_paths_blocked_emission_test.sh — E2E test for the PATHS_BLOCKED
+# -> MAX_PATH_ID auto-grant loop (draft-ietf-quic-multipath-21 §3.2.1, G-P16),
+# using a 4-path client against a low init_max_path_id.
 #
-# Background
-# ----------
-# xquic Stage 1 reject in xqc_path_create:
-#   if (path_id > conn->remote_settings.init_max_path_id
-#       && path_id > conn->local_max_path_id) { reject + G-P16 fire }
-#
-# This is an AND condition: the effective accept-cap is
-#   max(remote_init_max_path_id, local_max_path_id).
-# To trigger G-P16 deterministically in a mqvpn-only scenario, BOTH
-# endpoints must advertise init_max_path_id = 2. With both = 2:
-#   - path_id 0,1,2 → accept
-#   - path_id 3     → 3 > 2 && 3 > 2 → Stage 1 reject → G-P16 fires
-#
-# 2 is the only value that works within MQVPN_MAX_PATHS=4: it lets
-# the first 3 paths succeed and traps the 4th at startup, no carrier
-# flap timing required.
-#
-# The closed loop being validated:
-#   1. mqvpn client adds path_id 3 → xquic Stage 1 reject
-#   2. xquic G-P16 send-side emits PATHS_BLOCKED toward server
+# Both endpoints advertise init_max_path_id = 2, so path IDs 0..2 are usable
+# and the client's 4th path finds no available path ID at startup, with no
+# carrier-flap timing needed. The loop:
+#   1. xqc_conn_create_path() finds no path ID and sends PATHS_BLOCKED
 #      (log marker: "|PATHS_BLOCKED sent|")
-#   3. xquic server PR7 auto-grant observes PATHS_BLOCKED and emits
-#      MAX_PATH_ID grant (mqvpn-server enables this via
-#      conn_settings.max_path_id_grant_max_value = 64 since PR8).
-#      Log marker: "|MAX_PATH_ID auto-grant|new_local_max:..."
-#   4. Client recv processes MAX_PATH_ID; tunnel remains alive on
-#      paths 0..2 and (eventually) path 3 succeeds on retry.
-#
+#   2. the server auto-grants MAX_PATH_ID (enabled by
+#      max_path_id_grant_max_value, mqvpn_conn_settings.c)
+#      (log marker: "|MAX_PATH_ID auto-grant|new_local_max:...")
+#   3. the tunnel stays up on paths 0..2; path 3 may succeed on retry.
 # Topology (4 paths, 2 netns):
 #   vpn-client                   vpn-server
 #     veth-a0 ─────────────────── veth-a1       Path A (10.10.0.0/24)
@@ -51,10 +31,8 @@ source "$(dirname "$0")/e2e_lib.sh"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 MQVPN=""
-# debug required: mqvpn INFO -> xquic WARN per project_log_level_xquic_mapping.md,
-# so xquic XQC_LOG_INFO markers ("|PATHS_BLOCKED sent|", "|MAX_PATH_ID auto-grant|")
-# are filtered out unless mqvpn runs at debug. Per-packet log flood cliff (5x
-# Windows perf hit) does not apply under Linux netns CI.
+# debug required: mqvpn INFO maps to xquic WARN [DD §5], so the xquic INFO
+# markers ("|PATHS_BLOCKED sent|", "|MAX_PATH_ID auto-grant|") need debug.
 LOG_LEVEL="debug"
 
 while [ $# -gt 0 ]; do
@@ -172,7 +150,7 @@ ip netns exec "$NS_CLIENT" ping -c 1 -W 2 10.20.0.1 >/dev/null
 ip netns exec "$NS_CLIENT" ping -c 1 -W 2 10.30.0.1 >/dev/null
 ip netns exec "$NS_CLIENT" ping -c 1 -W 2 10.40.0.1 >/dev/null
 
-# ─── Server (init_max_path_id=2: caps Stage 1 at path_id 2) ───
+# ─── Server (init_max_path_id=2: path IDs 0..2) ───
 ip netns exec "$NS_SERVER" "$MQVPN" \
     --mode server \
     --listen "0.0.0.0:4433" \
@@ -225,12 +203,8 @@ if [ "$ELAPSED" -ge 15 ]; then
 fi
 echo "OK: tunnel up (${ELAPSED}s)"
 
-# Wait for the closed-loop markers to settle. We don't strictly require
-# all 4 paths to be ACTIVE — what we want is:
-#   - path_id 3 attempted on the client (Stage 1 reject)
-#   - PATHS_BLOCKED emitted (A1)
-#   - MAX_PATH_ID auto-grant emitted on server (A2)
-# Give the engines ~12s to round-trip these.
+# Give the engines ~12s for the loop. All 4 paths need not be ACTIVE; the
+# assertions below check PATHS_BLOCKED (A1) and the server grant (A2).
 echo "Waiting up to 12s for PATHS_BLOCKED closed loop..."
 wait_for_log "${WORK_DIR}/client.log" '\|PATHS_BLOCKED sent\|' 12 || true
 wait_for_log "${WORK_DIR}/server.log" '\|MAX_PATH_ID auto-grant\|' 5 || true
@@ -245,9 +219,8 @@ echo "=== Assertions ==="
 PASS=0
 FAIL=0
 
-# A1 (hard) — G-P16 client-side PATHS_BLOCKED emission. The exact
-# substring is load-bearing per xquic L5e Task 1.4 log wording at
-# xqc_conn_create_path() in src/transport/xqc_multipath.c.
+# A1 (hard) — client PATHS_BLOCKED, logged by xqc_conn_create_path()
+# (xquic src/transport/xqc_multipath.c).
 if grep -q '|PATHS_BLOCKED sent|' "${WORK_DIR}/client.log"; then
     echo "A1 PASS: G-P16 PATHS_BLOCKED sent (client emit)"
     PASS=$((PASS + 1))
@@ -260,10 +233,8 @@ else
     FAIL=$((FAIL + 1))
 fi
 
-# A2 (hard) — server-side MAX_PATH_ID auto-grant (PR7 receive-side
-# closed-loop counterpart). mqvpn-server enables this in PR8 via
-# conn_settings.max_path_id_grant_max_value = 64 (mqvpn_server.c).
-# Log wording in xqc_process_paths_blocked_frame() in xqc_frame.c:
+# A2 (hard) — server MAX_PATH_ID auto-grant, logged by
+# xqc_process_paths_blocked_frame() (xqc_frame.c):
 #   "|MAX_PATH_ID auto-grant|new_local_max:%ui|"
 if grep -q '|MAX_PATH_ID auto-grant|' "${WORK_DIR}/server.log"; then
     echo "A2 PASS: server PR7 MAX_PATH_ID auto-grant fired"
@@ -276,9 +247,8 @@ else
     FAIL=$((FAIL + 1))
 fi
 
-# A3 (hard) — tunnel must stay alive throughout the closed loop.
-# Auto-grant closes the loop; even if path_id 3 stays PENDING, paths
-# 0..2 carry the data plane and the tunnel ping must succeed.
+# A3 (hard) — tunnel stays alive: even if path_id 3 stays PENDING, paths
+# 0..2 carry the data plane.
 if ip netns exec "$NS_CLIENT" ping -c 3 -W 2 "$TUNNEL_IP" >/dev/null 2>&1; then
     echo "A3 PASS: tunnel still reachable after auto-grant"
     PASS=$((PASS + 1))
