@@ -3,24 +3,22 @@
 
 import Foundation
 
-/// The fixed stop order (spec D8), as a pure function so host tests can pin
-/// it. Only `stopPaths` is asynchronous: it receives a completion the
-/// callee invokes once every path's fd is closed and its release reported;
-/// `destroy` and `complete` run only after that. The caller supplies real
-/// closures and runs the whole thing on the tick thread.
+/// The fixed stop order (spec D8), as a pure function so the tests can pin
+/// it. Every step is synchronous and runs in the order of the parameters.
+/// The caller supplies real closures and runs the whole thing on the tick
+/// thread, as one task.
 enum TeardownSequence {
     static func run(detach: () -> Void,
                     disconnect: () -> Void,
                     resolveStart: () -> Void,
-                    stopPaths: (@escaping () -> Void) -> Void,
-                    destroy: @escaping () -> Void,
-                    complete: @escaping () -> Void) {
+                    stopPaths: () -> Void,
+                    destroy: () -> Void,
+                    complete: () -> Void) {
         detach()
         disconnect()
         resolveStart()
-        stopPaths {
-            destroy()
-            complete()
-        }
+        stopPaths()
+        destroy()
+        complete()
     }
 }

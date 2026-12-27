@@ -26,8 +26,13 @@ class ParkWaiter : Waiter {
     @Volatile
     var awaitCount = 0
 
+    /** The timeout of the latest [await], -1 before the first. */
+    @Volatile
+    var lastTimeoutMs = -1
+
     override fun await(client: Long, timeoutMs: Int): Int {
         awaitCount++
+        lastTimeoutMs = timeoutMs
         sem.tryAcquire(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
         sem.drainPermits()
         return 0

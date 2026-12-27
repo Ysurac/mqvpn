@@ -3,10 +3,10 @@
 
 /* Contract tests for the bundled POSIX bind: constructor failure classes,
  * borrowed-fd rule, opts prefix copy / non-retention, per-scope sticky state,
- * get_stats struct_size prefix, a datagram the kernel turns away counted as
- * sent (lost), RX budget accounting, the receive-queue drop count, and the
- * once-per-process "udp-gso: " marker (checked by the ctest wrapper on this
- * binary's output). */
+ * get_stats struct_size prefix, the send-failure line when the errno changes,
+ * a datagram the kernel turns away counted as sent (lost),
+ * RX budget accounting, the receive-queue drop count, and the once-per-process
+ * "udp-gso: " marker (checked by the ctest wrapper on this binary's output). */
 #define _GNU_SOURCE
 #undef NDEBUG
 #include <arpa/inet.h>
@@ -380,6 +380,46 @@ test_send_contract_prefix_and_codes(void)
 }
 
 static void
+count_batch_send_lines(mqvpn_log_level_t level, const char *msg, void *user_ctx)
+{
+    if (level == MQVPN_LOG_ERROR && strncmp(msg, "bind-posix: batch send on ", 26) == 0)
+        ++*(int *)user_ctx;
+}
+
+/* A path whose interface is down fails on every burst: the hard-failure line
+ * is logged only when the errno differs from the last one logged on the
+ * socket (A, A, B, B, A gives three lines), not once per failure. */
+static void
+test_send_failure_logged_when_errno_changes(void)
+{
+    int fd = make_udp_fd();
+    void *ctx = NULL;
+    mqvpn_bind_posix_opts_t o = opts_default(0, 0); /* GSO off: sendmmsg path */
+    assert(mqvpn_bind_posix_path_new(fd, &o, &ctx) == MQVPN_OK);
+    const mqvpn_path_ops_t *ops = mqvpn_bind_posix_path_ops();
+    struct sockaddr_in p = peer4();
+    uint8_t pkt[100] = {0};
+    mqvpn_datagram_t d[2] = {{pkt, sizeof(pkt)}, {pkt, sizeof(pkt)}};
+    static const int errs[] = {ENETUNREACH, ENETUNREACH, EHOSTUNREACH, EHOSTUNREACH,
+                               ENETUNREACH};
+    static const int lines_after[] = {1, 1, 2, 2, 3};
+    int lines = 0;
+    mqvpn_log_fn old_fn;
+    void *old_ctx;
+    mqvpn_log_swap_sink(count_batch_send_lines, &lines, &old_fn, &old_ctx);
+    for (int i = 0; i < 5; i++) {
+        seam_reset();
+        seam_fail_errno = errs[i];
+        assert(ops->send(ctx, d, 2, (struct sockaddr *)&p, sizeof(p)) == MQVPN_TX_FAILED);
+        assert(lines == lines_after[i]);
+    }
+    mqvpn_log_swap_sink(old_fn, old_ctx, NULL, NULL);
+    mqvpn_bind_posix_path_free(ctx);
+    close(fd);
+    printf("  test_send_failure_logged_when_errno_changes: OK\n");
+}
+
+static void
 count_dropped_lines(mqvpn_log_level_t level, const char *msg, void *user_ctx)
 {
     if (level == MQVPN_LOG_WARN && strstr(msg, ", datagram dropped") != NULL)
@@ -700,6 +740,7 @@ main(void)
     test_gro_unsupported_still_constructs();
     test_gro_on_udp_socket_is_consistent();
     test_send_contract_prefix_and_codes();
+    test_send_failure_logged_when_errno_changes();
     /* GSO-allowed; the probe/marker already ran in the NO_MEMORY test */
     test_send_dropped_datagram_counts_as_sent();
     test_server_scope_sticky_state();
