@@ -322,6 +322,7 @@ test_defaults_agree(void)
     SAME(f.tun_mtu, l->tun_mtu, "tun_mtu");
     SAME(f.path_mtu, l->path_mtu, "path_mtu");
     SAME(f.pmtud, l->pmtud, "pmtud");
+    SAME(f.routed_lan, l->routed_lan, "routed_lan");
     SAME(f.recv_rate_limit, l->recv_rate_limit, "recv_rate_limit");
     SAME(f.udp_gso, l->udp_gso, "udp_gso");
     char host[64];

@@ -43,7 +43,7 @@ struct TunnelSessionCoordinator<Info> {
     enum Action {
         case applySettings(Info)
         case tunActive
-        case resumeStart              // resolve startTunnel + arm readLoop/collectors
+        case resumeStart              // resolve startTunnel + arm collectors
         case failStart(StartFailure)  // resolve startTunnel as failed
         case enterReasserting
         case exitReasserting
