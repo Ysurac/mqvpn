@@ -1,3 +1,16 @@
+mqvpn (0.24.0) unstable; urgency=medium
+
+  The mqvpn deb no longer contains mqvpn-desktop.service and
+  /usr/share/mqvpn/desktop.conf. The mqvpn-desktop deb, from 0.2.0, carries
+  its own mqvpn and installs the unit itself. apt removes an older
+  mqvpn-desktop when you install this package.
+
+  If you turned mqvpn-desktop.service on without the app, this upgrade
+  deletes the unit file. The release tarball contains the unit and
+  desktop.conf: see https://docs.mqvpn.org/guide/desktop-service
+
+ -- mp0rta <contact@mp0rta.dev>  Sun, 13 Dec 2026 00:00:00 +0000
+
 mqvpn (0.22.0) unstable; urgency=medium
 
   The client now accepts only IPv4 and IPv6 addresses as DNS servers
