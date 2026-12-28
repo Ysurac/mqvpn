@@ -143,7 +143,7 @@ JSON は構造化された設定管理や自動化ツールとの連携に便利
 }
 ```
 
-上の例にない `[Interface]` と `[Multipath]` のキーも、JSON では最上位に書きます。JSON での名前は `mtu` (`MTU`)、`path_mtu` (`PathMTU`)、`pmtud` (`PMTUD`)、`manage_routes` (`ManageRoutes`)、`init_max_path_id` (`InitMaxPathId`)、`bbr2_fast_convergence` (`Bbr2FastConvergence`)、`bbr2_rttvar_compensation` (`Bbr2RttvarCompensation`)、`reinjection` (`Reinjection`)、`reinjection_srtt_factor_pct` (`ReinjectionSrttFactorPct`)、`reinjection_hard_deadline_ms` (`ReinjectionHardDeadlineMs`)、`reinjection_deadline_lower_bound_ms` (`ReinjectionDeadlineLowerBoundMs`)、`redundant` (`Redundant`)、`redundant_ports` (`RedundantPorts`)、`redundant_dedup` (`RedundantDedup`) です。
+上の例にない `[Interface]` と `[Multipath]` のキーも、JSON では最上位に書きます。JSON での名前は `mtu` (`MTU`)、`path_mtu` (`PathMTU`)、`pmtud` (`PMTUD`)、`routed_lan` (`RoutedLan`)、`manage_routes` (`ManageRoutes`)、`init_max_path_id` (`InitMaxPathId`)、`bbr2_fast_convergence` (`Bbr2FastConvergence`)、`bbr2_rttvar_compensation` (`Bbr2RttvarCompensation`)、`reinjection` (`Reinjection`)、`reinjection_srtt_factor_pct` (`ReinjectionSrttFactorPct`)、`reinjection_hard_deadline_ms` (`ReinjectionHardDeadlineMs`)、`reinjection_deadline_lower_bound_ms` (`ReinjectionDeadlineLowerBoundMs`)、`redundant` (`Redundant`)、`redundant_ports` (`RedundantPorts`)、`redundant_dedup` (`RedundantDedup`) です。
 
 ## マルチユーザー認証
 
@@ -193,7 +193,7 @@ sudo mqvpn --config /etc/mqvpn/server.json
 | `TunName` | TUN デバイス名。Windows では `"` を含む名前は受け付けない | `mqvpn0` |
 | `DNS` | DNS サーバーの IPv4 または IPv6 アドレス（カンマ区切り、クライアントのみ、最大 4 個）。ホスト名を指定するとクライアントは起動しない。Windows では名前解決ポリシー（NRPT）のルールも追加し、すべての DNS 問い合わせをこれらのサーバーに送り、他のネットワークアダプターの DNS サーバーには送らないようにする。このルールは mqvpn の終了時に削除され、異常終了で残ったルールは次回の起動時（または再起動時）に削除される | — |
 | `LogLevel` | ログレベル（`debug`、`info`、`warn`、`error`） | `info` |
-| `KillSwitch` | VPN 外への通信を遮断（クライアントのみ）。起動時からプロセス終了まで有効で、切断中・再接続中や、接続を諦めた後（`Reconnect = false`）も遮断し続ける。トンネルが IPv4 のみでも、トンネル外の IPv6 は常に遮断する。DHCP と IPv6 近隣探索は許可される。特定のネットワークアダプタに bind するアプリケーションがトンネルを迂回するのも防ぐ。キルスイッチ有効時、再接続でサーバーのホスト名を再解決できるのは、遮断中でも DNS リゾルバに到達できる場合のみで、そうでなければ前回解決したアドレスを使い続ける。遮断するのはこのコンピューター自身が送信する通信だけで、他の機器のために中継する通信は対象外のため、ルーターでの使用は想定していない。別のプログラムがファイアウォールを書き換えると（ファイアウォールの再読み込みなど）、次にクライアントが接続または再接続するまで遮断は外れる。`[ClientManagement] Persistent` を有効にした場合、遮断は接続ごとに終わり、接続していない間は何も遮断しない。Linux のクライアントは `iptables` と `ip6tables` の両方を必要とし、遮断を設定できない場合は起動しない（カーネルが IPv6 に対応していないシステムでは `ip6tables` は不要） | `false` |
+| `KillSwitch` | VPN 外への通信を遮断（クライアントのみ）。Linux では起動時からプロセス終了まで有効で、切断中・再接続中や、接続を諦めた後（`Reconnect = false`）も遮断し続ける。macOS と Windows では最初の接続が確立した時点から遮断が始まり、再接続中も続く。トンネルが IPv4 のみでも、トンネル外の IPv6 は常に遮断する。DHCP と IPv6 近隣探索は許可される。特定のネットワークアダプタに bind するアプリケーションがトンネルを迂回するのも防ぐ。キルスイッチ有効時、再接続でサーバーのホスト名を再解決できるのは、遮断中でも DNS リゾルバに到達できる場合のみで、そうでなければ前回解決したアドレスを使い続ける。遮断するのはこのコンピューター自身が送信する通信だけで、他の機器のために中継する通信は対象外のため、ルーターでの使用は想定していない。遮断している間は、LAN からの SSH など、同じネットワークからの接続にも応答しなくなる。別のプログラムがファイアウォールを書き換えると（ファイアウォールの再読み込みなど）、次にクライアントが接続または再接続するまで遮断は外れる。`[ClientManagement] Persistent` を有効にした場合、遮断は接続ごとに終わり、接続していない間は何も遮断しない。Linux のクライアントは `iptables` と `ip6tables` の両方を必要とし、遮断を設定できない場合は起動しない（カーネルが IPv6 に対応していないシステムでは `ip6tables` は不要） | `false` |
 | `Reconnect` | 自動再接続を有効化（クライアントのみ） | `true` |
 | `ReconnectInterval` | 最初の再接続試行までの待ち時間（秒、クライアントのみ）。失敗するたびに待ち時間が 2 倍になり、上限は 60 秒（60 を超える値は 60 として扱う）。接続に成功すると、次はこの値から数え直す | `5` |
 | `StatusInterval` | クライアントが `info` レベルで出力する `[STATUS]` 行（接続とパスごとのカウンタ）の間隔（秒）。`0` で出力しない | `30` |
@@ -203,6 +203,7 @@ sudo mqvpn --config /etc/mqvpn/server.json
 | `MTU` | TUN MTU（1280–9000）。クライアント: 上限指定。ネゴシエーション値のほうが小さい場合はそちらが使われる。サーバー: TUN MTU を直接設定。 | auto（クライアント ~1382 ネゴシエーション、サーバー 1382） |
 | `PathMTU` | クライアントとサーバー間のネットワークがフラグメントなしで運べる最大の IP パケットサイズ（1280–9000）。mqvpn はこれに収まるように QUIC パケットのサイズを決める。IPv6 ヘッダを前提に計算するので IPv4 でも安全。1500 未満の値は相手にも伝わるため、クライアントの小さい値はサーバーから届くパケットのサイズも制限する。[より大きなトンネル MTU を使う](#using-a-larger-tunnel-mtu) を参照 | `0`（1400 バイトのパケット） |
 | `PMTUD` | 固定サイズに頼らず経路 MTU を探索する。パケットは小さいサイズから始まり、より大きなプローブが届く間は大きくしていく。`PathMTU` を設定した場合はそれが上限になる。両端で有効にする必要がある。[経路 MTU の探索](#discovering-the-path-mtu) を参照 | `false` |
+| `RoutedLan` | クライアントのみ。送信元がトンネルアドレスでないパケットも送る（NAT なしで LAN をトンネルに流すルーターの LAN など）。サーバーが受け入れるのは、そのユーザーにルーティングしているプレフィックス（`user_routes`）だけ | `false` |
 
 `Subnet` と `Subnet6` にはネットワークアドレスを指定してください（`10.0.0.0/24`、`2001:db8:1::/112`）。ネットワークの先頭でないアドレスは切り捨てられずにそのまま使われ、サーバーはその次のアドレス、クライアントはさらにその後のアドレスを使うため、プール全体がずれます。IPv6 では、ずれたプールがプレフィックスに収まらない場合は起動時に拒否されます。IPv4 ではプールがプレフィックスの最後のホストアドレスで打ち切られ（警告が出ます）、使えるクライアントアドレスが少なくなります。
 
@@ -260,7 +261,7 @@ JSON ではクライアント・サーバーとも `auth_key` を使います（
 | `AllowClientScheduler` | サーバーのみ (JSON では `allow_client_scheduler`、コマンドラインでは `--allow-client-scheduler`)。`true` にすると、スケジューラを指定してきたクライアントには、そのクライアント自身の接続のダウンロード方向でそのスケジューラを使います。ほかのクライアントはサーバーの `Scheduler` のままです。クライアントが `backup_fec` を指定した場合、サーバーの `Scheduler` が `backup_fec` の場合、同じ接続ですでに一度スケジューラを変更した場合、接続がすでに複数のパスを使っている場合は、リクエストは適用されず、その接続は現在のスケジューラ（最初はサーバーの `Scheduler`）のままです。 | `false` |
 | `RequestServerScheduler` | クライアントのみ (JSON では `request_server_scheduler`、コマンドラインでは `--request-server-scheduler`)。`true` にすると、このクライアントの `Scheduler` をダウンロード方向にも使うようサーバーに依頼します。`Scheduler` だけを設定した場合は、従来どおりアップロード方向にのみ影響します。`AllowClientScheduler = true` のサーバーでのみ有効です。 | `false` |
 | `CC`（別名 `CongestionControl`） | 輻輳制御アルゴリズム: `bbr2`, `bbr`, `cubic`, `new_reno`, `copa`, `unlimited`, `none` のいずれか | `bbr2` |
-| `Path` | バインドするネットワークインターフェース（複数指定可、クライアントのみ、最大 8 個） | デフォルトインターフェース |
+| `Path` | バインドするネットワークインターフェース（複数指定可、クライアントのみ、最大 8 個） | Linux ではデフォルトインターフェース。Windows では指定が必須 |
 | `BackupPath` | フェイルオーバー用のインターフェース（複数指定可、クライアントのみ。JSON では `backup_paths`、コマンドラインでは `--backup-path`）。`Path` と同じですが、スタンバイ状態で接続され、動作している `Path` がある間はトラフィックを流しません。すべての `Path` がダウンまたは不調になると引き継ぎます。例外：`redundant` はこのインターフェースにも複製を送信し、`backup_fec` は修復用データを送信します。`backup` は `Path` が低速または過負荷のときにも使用することがあります。`BackupPath` がない場合、`backup_fec` または `Scheduler = failover` では最初のパス以外がすべてバックアップです。[フェイルオーバー](./multipath#failover)を参照してください。 | — |
 | `Fec` / `FecEnable` | 前方誤り訂正（FEC）を有効化（FEC 有効ビルドが必要） | `false` |
 | `FecScheme` | FEC 方式: `galois_calculation`, `packet_mask`, `reed_solomon`, `xor` のいずれか | `reed_solomon` |
@@ -294,7 +295,7 @@ JSON ではクライアント・サーバーとも `auth_key` を使います（
 
 内側 UDP トラフィック向けの、フロー単位の reorder バッファです。mqvpn のマルチパス集約によって複数経路に分散される単一の内側コネクション（例: 内側 QUIC）を対象とし、順序が乱れたデータグラムを短時間だけ保持して順序どおりに配送することで、内側エンドポイントが受け取る順序の乱れを軽減します。デフォルトは無効（`Enabled = false`）で、無効時はこのセクションは効果を持たず、パケットはそのまま転送されます。サーバーとクライアントの両方で `Enabled = true` のときだけ有効になり、そのときクライアントのログに `peer advertised mqvpn-reorder` が出ます。また、両端が同じ Reorder の形式を使うバージョンで動いている必要があります。異なる場合でもトンネルは動作しますが、並べ替えは行われません。
 
-> **対象範囲:** reorder バッファは **内側 UDP フローのみ** に適用されます。**内側 TCP は reorder バッファでは扱いません。** 内側 TCP には、代わりに後述する hybrid mode（[`[Hybrid]`](#hybrid)）を有効化してください。QUIC stream によって reordering されます。
+> **対象範囲:** reorder バッファは **内側 UDP フローのみ** に適用されます。**内側 TCP は reorder バッファでは扱いません。** 内側 TCP には、代わりに後述する TCP boost（[`[Hybrid]`](#hybrid)）を有効化してください。QUIC ストリーム層が順序を元に戻します。
 
 | キー | 説明 | デフォルト |
 |------|------|-----------|
@@ -309,8 +310,8 @@ JSON ではクライアント・サーバーとも `auth_key` を使います（
 | `ResetIdleGraceMs` | フローがこの時間以上アイドルだった場合のみ FLOW_RESET を尊重する（ms） | `10000` |
 | `MaxFlows` | 追跡する最大フロー数 | `65536` |
 | `GlobalMaxBytes` | 全フロー共有のバッファバイト予算。reorder のインデックス用メモリ（使用中のウィンドウスロットあたり最大 32 バイト）も含む | `67108864` |
-| `IngressIdleSec` | 受信側のアイドル退避タイムアウト（`EgressIdleSec` より小さい必要あり） | `30` |
-| `EgressIdleSec` | 送信側のアイドル退避タイムアウト | `300` |
+| `IngressIdleSec` | 受信側で、通信のないフローを追跡対象から外すまでの秒数（`EgressIdleSec` より小さい必要あり） | `30` |
+| `EgressIdleSec` | 送信側で、通信のないフローを追跡対象から外すまでの秒数 | `300` |
 
 ACK 方向のデモートは自動です。ACK / 制御ストリームのように見える（ほとんどが小さいパケットの）フローはパススルーへ移され、遅延されることがなくなります。これは内部的な挙動で、直接の設定項目はありません。`ClassifyWindow` / `AckDemoteMaxLarge` / `SmallPacketThreshold` を通じて間接的に調整します。
 
@@ -359,7 +360,7 @@ JSON でも同様に設定できます。`reorder` オブジェクトは上記 I
 
 ### プロファイルプリセット
 
-各プロファイルは実測でチューニングした `(MaxWaitMs, CapPackets)` のプリセットを持ちます。これらの値は 16 種類のリンク環境にわたる `netem` マルチパス実測スイープから選定したもので、手法と環境別データの詳細は[reorder-only マルチパス実測レポート](https://github.com/mp0rta/mqvpn/blob/main/docs/report/2026-06-18-reorder-only-datagram-multipath-connect-ip-en.md)にあります。
+各プロファイルは実測でチューニングした `(MaxWaitMs, CapPackets)` のプリセットを持ちます。これらの値は 16 種類のリンク環境にわたる `netem` マルチパス実測スイープから選定したもので、手法と環境別データの詳細は[reorder-only マルチパス実測レポート](https://github.com/mqvpn/mqvpn/blob/main/docs/report/2026-06-18-reorder-only-datagram-multipath-connect-ip-en.md)にあります。
 
 | プロファイル | `MaxWaitMs` | `CapPackets` | 備考 |
 |--------------|------------:|-------------:|------|
@@ -397,7 +398,7 @@ reorder は**デフォルトで無効**であり、有効な範囲の中での�
 
 ### `[Hybrid]`
 
-内側 TCP をクライアントでローカル終端し、HTTP/3 リクエストストリームで中継することで、単一の TCP フローでも複数パスの帯域を集約できるようにします。デフォルトは無効です。レーン図・egress ACL の挙動・既知の制限は[ハイブリッドモード](./hybrid-mode)を参照してください。
+TCP boost の設定です。内側 TCP をクライアントでローカル終端し、HTTP/3 リクエストストリームで中継することで、単一の TCP フローでも複数パスの帯域を集約できるようにします。デフォルトは無効です。レーン図・egress ACL の挙動・既知の制限は [TCP boost](./hybrid-mode) を参照してください。
 
 | キー | 説明 | 対象 | デフォルト |
 |------|------|------|-----------|
@@ -443,7 +444,7 @@ JSON では `"hybrid"` オブジェクトに snake_case キーで指定します
 > ループバック・リンクローカル宛（NAT64 の `64:ff9b::/96` や 6to4 の `2002::/16` のアドレスで書かれた場合も含む。それ以外の NAT64 プレフィックスは認識しない）と、
 > サーバのホスト自身に設定されているアドレス宛をデフォルト拒否します。侵害された
 > クライアントがサーバを内部ネットワークへの踏み台に使うことへの安全側デフォルトです。
-> 詳しくは[ハイブリッドモード → サーバ側 egress ACL](./hybrid-mode#サーバ側-egress-acl)を参照してください。
+> 詳しくは[TCP boost → サーバ側 egress ACL](./hybrid-mode#サーバ側-egress-acl)を参照してください。
 
 ### `[Advanced]`
 
@@ -488,7 +489,9 @@ JSON の設定は（上記の `reorder`、`hybrid`、`advanced` オブジェク�
 | `[Multipath]` `InitMaxPathId`, `Reinjection`, `ReinjectionSrttFactorPct`, `ReinjectionHardDeadlineMs`, `ReinjectionDeadlineLowerBoundMs` | `init_max_path_id`, `reinjection`, `reinjection_srtt_factor_pct`, `reinjection_hard_deadline_ms`, `reinjection_deadline_lower_bound_ms` |
 | `[Multipath]` `Fec` / `FecEnable`, `FecScheme`, `SyncPathLabels`, `PushPathLabels` | `fec` / `fec_enable`, `fec_scheme`, `sync_path_labels`, `push_path_labels` |
 
-`mode`（`"client"` または `"server"`）は JSON のみのキーです。指定がなければ `listen` があるとサーバーモードになりますが、`mode` を明示した場合は常にそちらが優先されます。`path_policy`（サーバー側で永続化するパスごとの weight）と `reorder_rules` は JSON のみの配列です。
+`mode`（`"client"` または `"server"`）は JSON のみのキーです。指定がなければ `listen` があるとサーバーモードになりますが、`mode` を明示した場合は常にそちらが優先されます。`path_policy`（サーバー側で永続化するパスごとの weight）、`user_routes`、`reorder_rules` は JSON のみの配列です。
+
+`user_routes`（サーバーのみ）は、プレフィックスをユーザーのトンネルにルーティングします。NAT なしで LAN をトンネルに流すルーター向けです（そのクライアントでは `RoutedLan` を有効にします）: `"user_routes": [{"user": "alice", "prefix": "192.168.1.0/24"}]`。サーバーはそのユーザーのセッションからの送信元として受け入れ、プレフィックス宛てのパケットは最後にそこから送信したセッションへ送ります。LAN を共有する 2 台のルーターのように、2 人のユーザーが同じプレフィックスを持つこともでき、最後に送信した方に従います。/8（IPv4）や /16（IPv6）より短いプレフィックスや、トンネルのサブネットと重なるものは警告を出して無視します。実行中は制御 API の `set_user_routes` で変更できます。
 
 ## MTU ガイドライン
 
@@ -524,7 +527,7 @@ max_pkt_out_size           1400 bytes
  = TUN MTU                  1382 bytes
 ```
 
-このネゴシエーションは**クライアント**側で接続確立時に行われ、クライアントの TUN MTU はそれに追従します。**サーバー**は起動時に TUN MTU を一度だけ設定します（デフォルト 1382、または設定値）。ネゴシエーション MSS が 1382 より小さいクライアント宛の超過パケットは、サーバーがそのクライアントの MSS を MTU 値として ICMP Packet Too Big を送信元へ返します。送信元はこれを受けてパケットサイズを下げるため（Path MTU Discovery）、サーバーの TUN MTU を全クライアント共通で縮める必要はありません。
+このネゴシエーションは**クライアント**側で接続確立時に行われ、クライアントの TUN MTU はそれに追従します。**サーバー**は起動時に TUN MTU を一度だけ設定します（デフォルト 1382、または設定値）。あるクライアントのネゴシエーション MSS を超えるパケットに対しては、サーバーがそのクライアントの MSS を MTU 値として ICMP Packet Too Big を送信元へ返します。送信元はこれを受けてパケットサイズを下げるため（Path MTU Discovery）、サーバーの TUN MTU を全クライアント共通で縮める必要はありません。
 
 ### より大きなトンネル MTU を使う {#using-a-larger-tunnel-mtu}
 
@@ -557,7 +560,7 @@ PathMTU                    1500 bytes
 - 経路がそれより小さい場合、mqvpn は QUIC の最小パケットサイズ（1200 バイト）まで下げてそこから探索するので、IPv4 のみのトンネルは TUN MTU 1280 未満で動作し続けます。IPv6 を運ぶトンネルはそうはいかず、クライアントは IPv6 には内側 MTU 1280 が必要というエラーで接続を閉じます。
 - より大きなプローブパケットを段階的に送ります。届いたプローブはパケットサイズを引き上げ、失われたプローブは「収まらない」という意味にしかならず、接続を遅くしません。探索は試すサイズごとに数往復かかり、収まる最大サイズの 4 バイト以内で止まります。上限は `PathMTU` を設定していればそのサイズ、なければ 1436 バイト（TUN MTU 1418）です。
 - UDP ソケットは Don't Fragment ビットを立てて送信するので、途中でフラグメントされることはありません。探索に ICMP は不要で、ICMP をフィルタするネットワークでも動作します。
-- 接続中に経路が小さくなると、大きなパケットは届かなくなり、小さなパケットは届き続けます。mqvpn は現在のサイズで数個のプローブを送って確認し、それも失われた場合は数往復（100 ms の経路で約 1 秒）で開始サイズに戻り、探索をやり直します。古いサイズで送って失われたデータは、収まるパケットで再送されます。
+- 接続中に経路が小さくなると、大きなパケットは届かなくなり、小さなパケットは届き続けます。mqvpn は現在のサイズで数個のプローブを送って確認し、それも失われた場合は数往復（100 ms の経路で約 1 秒）で開始サイズに戻り、探索をやり直します。古いサイズで送って失われた QUIC ストリームのデータ（TCP boost の通信を含む）は、収まるパケットで再送されます。失われた CONNECT-IP データグラムは QUIC では再送されず、回復はトンネル内のプロトコルに任されます。
 - 探索が上限より下で終わった場合、10 分後に経路が大きくなっていないか、上限から探索し直します。
 
 クライアントの TUN MTU は探索したサイズに合わせて上下します。サーバーは TUN MTU を変えず、あるクライアントにとって大きすぎるパケットには、そのクライアントのサイズを載せた ICMP Packet Too Big を返します。

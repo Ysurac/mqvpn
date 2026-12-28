@@ -8,6 +8,7 @@
  *
  *   {"cmd":"add_user",    "name":"alice","key":"alice-secret"[,"fixed_ip":"10.0.0.5"]}
  *   {"cmd":"set_user_fixed_ip", "name":"alice","fixed_ip":"10.0.0.5"}  ("" clears)
+ *   {"cmd":"set_user_routes", "name":"alice","routes":["192.168.1.0/24"]}  ([] clears)
  *   {"cmd":"remove_user", "name":"alice"}
  *   {"cmd":"list_users"}
  *   {"cmd":"get_stats"}
@@ -358,6 +359,42 @@ ctrl_cmd_set_user_fixed_ip(yyjson_val *req, char *resp, size_t resp_len,
     if (rc != MQVPN_OK) {
         char m[48];
         snprintf(m, sizeof(m), "set_user_fixed_ip failed (%d)", rc);
+        return ctrl_error(resp, resp_len, m);
+    }
+    return ctrl_ok(resp, resp_len);
+}
+
+/* Replace the prefixes routed to a user's tunnel (routed mode). All or
+ * nothing: a bad entry refuses the whole list. */
+static int
+ctrl_cmd_set_user_routes(yyjson_val *req, char *resp, size_t resp_len, ctrl_socket_t *cs)
+{
+    char name[64] = {0};
+    yyjson_val *name_val = yyjson_obj_get(req, "name");
+    if (json_copy_str(name_val, name, sizeof(name)) < 0)
+        return ctrl_error(resp, resp_len, "name required");
+    if (yyjson_get_len(name_val) >= sizeof(name))
+        return ctrl_error(resp, resp_len, "name exceeds 63 bytes");
+    yyjson_val *arr = yyjson_obj_get(req, "routes");
+    if (!yyjson_is_arr(arr) || yyjson_arr_size(arr) > MQVPN_MAX_USER_ROUTES)
+        return ctrl_error(resp, resp_len, "routes must be an array of prefixes");
+
+    char bufs[MQVPN_MAX_USER_ROUTES][64];
+    const char *prefixes[MQVPN_MAX_USER_ROUTES];
+    int n = 0;
+    yyjson_arr_iter it = yyjson_arr_iter_with(arr);
+    yyjson_val *el;
+    while ((el = yyjson_arr_iter_next(&it)) != NULL) {
+        if (yyjson_get_len(el) >= sizeof(bufs[0]) ||
+            json_copy_str(el, bufs[n], sizeof(bufs[0])) < 0)
+            return ctrl_error(resp, resp_len, "routes must be an array of prefixes");
+        prefixes[n] = bufs[n];
+        n++;
+    }
+    int rc = mqvpn_server_set_user_routes(cs->server, name, prefixes, n);
+    if (rc != MQVPN_OK) {
+        char m[48];
+        snprintf(m, sizeof(m), "set_user_routes failed (%d)", rc);
         return ctrl_error(resp, resp_len, m);
     }
     return ctrl_ok(resp, resp_len);
@@ -975,6 +1012,7 @@ static const struct {
 } ctrl_cmds[] = {
     {"add_user", ctrl_cmd_add_user},
     {"set_user_fixed_ip", ctrl_cmd_set_user_fixed_ip},
+    {"set_user_routes", ctrl_cmd_set_user_routes},
     {"remove_user", ctrl_cmd_remove_user},
     {"list_users", ctrl_cmd_list_users},
     {"get_stats", ctrl_cmd_get_stats},
