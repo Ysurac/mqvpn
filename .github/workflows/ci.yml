@@ -149,7 +149,7 @@ jobs:
           # The Azure mirror is often throttled and stalls apt for 10+ minutes.
           sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
           sudo apt-get update
-          sudo apt-get install -y cmake golang gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf qemu-user qemu-user-binfmt
+          sudo apt-get install -y cmake gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf qemu-user qemu-user-binfmt
 
       - name: Compute xquic SHA
         id: xqsha
@@ -206,7 +206,7 @@ jobs:
           path: |
             third_party/xquic/build
             third_party/xquic/include/xquic/xqc_configure.h
-          key: xquic-${{ steps.xqsha.outputs.sha }}-linux-armhf-gcc-release-bssl-${{ steps.bssl-pin.outputs.sha }}-v1-${{ hashFiles('scripts/xquic-cmake-flags') }}
+          key: xquic-${{ steps.xqsha.outputs.sha }}-linux-armhf-gcc-release-bssl-${{ steps.bssl-pin.outputs.sha }}-v2-${{ hashFiles('scripts/xquic-cmake-flags') }}
 
       # shortcut: the fork is not 32-bit warning-clean (xqc_log.c prints a
       # 64-bit tv_usec with %ld, xqc_send_ctl.c casts a pointer to a packet
@@ -219,7 +219,7 @@ jobs:
           mkdir -p build && cd build
           cmake $XC -DCMAKE_BUILD_TYPE=Release \
                 $(cat "$GITHUB_WORKSPACE/scripts/xquic-cmake-flags") \
-                -DCMAKE_C_FLAGS="-Wno-dangling-pointer -Wno-error=format -Wno-error=pointer-to-int-cast" ..
+                -DCMAKE_C_FLAGS="-Wno-error=format -Wno-error=pointer-to-int-cast" ..
           make -j$(nproc)
 
       # -Werror catches 32-bit-only warnings (printf widths, pointer casts);
@@ -259,7 +259,7 @@ jobs:
           # The Azure mirror is often throttled and stalls apt for 10+ minutes.
           sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
           sudo apt-get update
-          sudo apt-get install -y cmake libevent-dev golang iptables conntrack clang iperf3 jq netcat-openbsd iproute2 curl python3 tcpdump nftables ethtool
+          sudo apt-get install -y cmake libevent-dev iptables conntrack clang iperf3 jq netcat-openbsd iproute2 curl python3 tcpdump nftables ethtool
 
       - name: BoringSSL and xquic (clang Debug)
         uses: ./.github/actions/boringssl-xquic-clang-debug
@@ -333,7 +333,7 @@ jobs:
           # The Azure mirror is often throttled and stalls apt for 10+ minutes.
           sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
           sudo apt-get update
-          sudo apt-get install -y cmake libevent-dev golang iptables conntrack clang iperf3 jq netcat-openbsd iproute2 curl python3 tcpdump nftables ethtool
+          sudo apt-get install -y cmake libevent-dev iptables conntrack clang iperf3 jq netcat-openbsd iproute2 curl python3 tcpdump nftables ethtool
 
       - name: BoringSSL and xquic (clang Debug)
         uses: ./.github/actions/boringssl-xquic-clang-debug
@@ -454,7 +454,7 @@ jobs:
           # The Azure mirror is often throttled and stalls apt for 10+ minutes.
           sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
           sudo apt-get update
-          sudo apt-get install -y cmake libevent-dev golang iptables conntrack clang iperf3 jq netcat-openbsd iproute2 curl python3 tcpdump nftables ethtool
+          sudo apt-get install -y cmake libevent-dev iptables conntrack clang iperf3 jq netcat-openbsd iproute2 curl python3 tcpdump nftables ethtool
 
       - name: BoringSSL and xquic (clang Debug)
         uses: ./.github/actions/boringssl-xquic-clang-debug
@@ -643,7 +643,7 @@ jobs:
           # The Azure mirror is often throttled and stalls apt for 10+ minutes.
           sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
           sudo apt-get update
-          sudo apt-get install -y cmake libevent-dev golang iptables conntrack clang iperf3 jq netcat-openbsd iproute2 curl python3 tcpdump nftables ethtool
+          sudo apt-get install -y cmake libevent-dev iptables conntrack clang iperf3 jq netcat-openbsd iproute2 curl python3 tcpdump nftables ethtool
 
       - name: BoringSSL and xquic (clang Debug)
         uses: ./.github/actions/boringssl-xquic-clang-debug
@@ -737,7 +737,7 @@ jobs:
           # The Azure mirror is often throttled and stalls apt for 10+ minutes.
           sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
           sudo apt-get update
-          sudo apt-get install -y cmake golang iptables clang
+          sudo apt-get install -y cmake iptables clang
 
       - name: Compute xquic SHA
         id: xqsha
@@ -990,7 +990,7 @@ jobs:
       - name: Download the mqvpn 0.19.2 deb
         run: |
           mkdir -p old-deb && cd old-deb
-          base=https://github.com/mp0rta/mqvpn/releases/download/v0.19.2
+          base=https://github.com/mqvpn/mqvpn/releases/download/v0.19.2
           curl -fsSL --retry 3 -o mqvpn_0.19.2_amd64.deb "$base/mqvpn_0.19.2_amd64.deb"
           curl -fsSL --retry 3 -o SHA256SUMS "$base/SHA256SUMS"
           grep -F '  mqvpn_0.19.2_amd64.deb' SHA256SUMS | sha256sum -c --strict
@@ -1109,7 +1109,7 @@ jobs:
                      mqvpn test_route_parse_darwin test_dns_backup_darwin \
                      test_dns_state_darwin test_routing_seq_darwin test_killswitch_rules_darwin \
                      test_tcp_lane test_tcp_lane_rto test_config test_conn_settings \
-                     test_bind_posix_socket test_path_line \
+                     test_bind_posix_socket test_path_line test_mobile_reactor \
                      mqvpnctl mgmt_endpoint_host mgmt_raw_client test_cmp_error test_cmp_endpoint \
                      test_mgmt_dispatch test_mgmt_session test_mgmt_status test_mgmt_paths test_mgmt_stats test_mgmt_events test_mgmt_obs \
                      test_mgmt_provider_common test_mgmt_conn test_mgmt_listen test_mgmt_group test_log_file test_ctl_rpc test_session_ctl \
@@ -1303,11 +1303,6 @@ jobs:
       - name: Install NASM
         uses: ilammy/setup-nasm@v1
 
-      - name: Setup Go
-        uses: actions/setup-go@v7.1.0
-        with:
-          go-version: 'stable'
-
       - name: Install libevent via vcpkg
         run: vcpkg install libevent:x64-windows-static
 
@@ -1467,6 +1462,43 @@ jobs:
           python scripts/ci_transport_smoke.py --path "$lo" build/Release/mqvpn.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      # Adapter names are UTF-8 end to end: a path named with 40 Japanese
+      # characters in a UTF-8 config file (no BOM) reaches the adapter lookup
+      # whole. No adapter has that name, so the lookup fails and the client
+      # exits 1 at session start, before anything that needs Wintun or admin
+      # rights.
+      - name: UTF-8 adapter name (40 Japanese characters) in config and log
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          # "イーサネット" six times, then "イーサネ", from code points so the
+          # encoding of this script does not matter
+          $cp = @(0x30A4, 0x30FC, 0x30B5, 0x30CD, 0x30C3, 0x30C8) * 6 + @(0x30A4, 0x30FC, 0x30B5, 0x30CD)
+          $name = -join ($cp | ForEach-Object { [char]$_ })
+          if ($name.Length -ne 40) { throw "the name has $($name.Length) characters, not 40" }
+          $utf8 = New-Object System.Text.UTF8Encoding $false
+          $cfg = Join-Path $PWD 'utf8-iface.json'
+          $log = Join-Path $PWD 'utf8-iface.log'
+          [IO.File]::WriteAllText($cfg, "{`"server_addr`":`"127.0.0.1:4433`",`"auth_key`":`"ci-utf8-iface`",`"insecure`":true,`"paths`":[`"$name`"]}", $utf8)
+          & build/Release/mqvpn.exe --config $cfg --log-file $log
+          $rc = $LASTEXITCODE
+          Write-Host "exit code: $rc (want 1: the session start fails; a crash is another code)"
+          if (-not (Test-Path $log)) { throw "no log file was written" }
+          $bytes = [IO.File]::ReadAllBytes($log)
+          # logged by win_pin_socket_to_iface only after the name converted to
+          # UTF-16; the closing quote right after it shows the name is whole
+          $want = "ConvertInterfaceAliasToLuid('$name') failed"
+          $wantHex = [BitConverter]::ToString($utf8.GetBytes($want))
+          Write-Host "want in the log, as UTF-8: $wantHex"
+          Write-Host "---- client log (read as UTF-8) ----"
+          Write-Host $utf8.GetString($bytes)
+          if ($rc -ne 1) { throw "mqvpn.exe exited $rc, not 1" }
+          if (-not [BitConverter]::ToString($bytes).Contains($wantHex)) {
+            throw "the log does not contain the lookup line with the whole name"
+          }
+          Write-Host "ok: the whole name reached the adapter lookup and was logged as UTF-8"
+          exit 0
+
       # For on-machine checks the runner cannot do (real certificate stores,
       # a real server). Needs wintun.dll next to it: take it from a release zip.
       - name: Upload mqvpn.exe
@@ -1509,16 +1541,21 @@ jobs:
           path: android/sdk-native/prebuilt
           key: ${{ steps.ndk-cache-key.outputs.key }}
 
+      - name: Install the NDK and CMake
+        # Runs on a cache hit too: the Gradle steps build the JNI wrapper
+        # with both, and do not download them (android.builder.sdkDownload
+        # is false). The script retries an install that is not whole.
+        run: |
+          CMAKE_PIN=$(sed -n 's/^[[:space:]]*version = "\(.*\)"$/\1/p' android/sdk-native/build.gradle.kts)
+          test -n "$CMAKE_PIN" || { echo "CMake version pin not found"; exit 1; }
+          scripts/ci_install_android_sdk.sh "ndk;${{ steps.ndk-cache-key.outputs.ndk-version }}" "cmake;${CMAKE_PIN}"
+
       - name: NDK cross-compile (arm64-v8a)
         if: steps.ndk-cache.outputs.cache-hit != 'true'
         run: |
           # Use the gradle-pinned NDK (not the mutable runner default), so
           # the .a archives and the JNI wrapper are built by one toolchain.
-          NDK_VERSION="${{ steps.ndk-cache-key.outputs.ndk-version }}"
-          NDK_PATH="${ANDROID_HOME}/ndk/${NDK_VERSION}"
-          if [ ! -d "$NDK_PATH" ]; then
-            "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}"
-          fi
+          NDK_PATH="${ANDROID_HOME}/ndk/${{ steps.ndk-cache-key.outputs.ndk-version }}"
           echo "Using NDK: ${NDK_PATH}"
           scripts/build_android.sh --abi arm64-v8a --ndk "$NDK_PATH"
 
@@ -1539,13 +1576,18 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
 
+      - name: Look up Maven Central's files on Google's mirror
+        # Maven Central answers some runners with 429 Too Many Requests; see
+        # .github/maven-central-mirror.init.gradle.kts.
+        run: install -D -m 644 .github/maven-central-mirror.init.gradle.kts "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/maven-central-mirror.init.gradle.kts"
+
       - name: Gradle build
         working-directory: android
-        run: ./gradlew assembleDebug --no-daemon --stacktrace
+        run: ./gradlew assembleDebug --no-daemon --stacktrace -Pandroid.builder.sdkDownload=false
 
       - name: Unit tests
         working-directory: android
-        run: ./gradlew test --no-daemon --stacktrace
+        run: ./gradlew test --no-daemon --stacktrace -Pandroid.builder.sdkDownload=false
 
       - name: Upload test reports
         if: always()
@@ -1597,16 +1639,19 @@ jobs:
           path: android/sdk-native/prebuilt
           key: ${{ steps.ndk-cache-key.outputs.key }}
 
+      - name: Install the NDK and CMake
+        # Runs on a cache hit too; see the arm64 twin above.
+        run: |
+          CMAKE_PIN=$(sed -n 's/^[[:space:]]*version = "\(.*\)"$/\1/p' android/sdk-native/build.gradle.kts)
+          test -n "$CMAKE_PIN" || { echo "CMake version pin not found"; exit 1; }
+          scripts/ci_install_android_sdk.sh "ndk;${{ steps.ndk-cache-key.outputs.ndk-version }}" "cmake;${CMAKE_PIN}"
+
       - name: NDK cross-compile (x86_64)
         if: steps.ndk-cache.outputs.cache-hit != 'true'
         run: |
           # Use the gradle-pinned NDK (not the mutable runner default), so
           # the .a archives and the JNI wrapper are built by one toolchain.
-          NDK_VERSION="${{ steps.ndk-cache-key.outputs.ndk-version }}"
-          NDK_PATH="${ANDROID_HOME}/ndk/${NDK_VERSION}"
-          if [ ! -d "$NDK_PATH" ]; then
-            "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}"
-          fi
+          NDK_PATH="${ANDROID_HOME}/ndk/${{ steps.ndk-cache-key.outputs.ndk-version }}"
           echo "Using NDK: ${NDK_PATH}"
           scripts/build_android.sh --abi x86_64 --ndk "$NDK_PATH"
 
@@ -1627,6 +1672,11 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
 
+      - name: Look up Maven Central's files on Google's mirror
+        # Maven Central answers some runners with 429 Too Many Requests; see
+        # .github/maven-central-mirror.init.gradle.kts.
+        run: install -D -m 644 .github/maven-central-mirror.init.gradle.kts "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/maven-central-mirror.init.gradle.kts"
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
@@ -1646,7 +1696,7 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot
           working-directory: android
-          script: ./gradlew :sdk-native:connectedAndroidTest :sdk-core:connectedAndroidTest -PmqvpnAbiFilters=x86_64 --no-daemon --stacktrace
+          script: ./gradlew :sdk-native:connectedAndroidTest :sdk-core:connectedAndroidTest -PmqvpnAbiFilters=x86_64 --no-daemon --stacktrace -Pandroid.builder.sdkDownload=false
 
       - name: Upload instrumented test reports
         if: always()
@@ -1736,7 +1786,7 @@ jobs:
           # The Azure mirror is often throttled and stalls apt for 10+ minutes.
           sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
           sudo apt-get update
-          sudo apt-get install -y cmake libevent-dev golang iptables conntrack clang iperf3 jq netcat-openbsd curl python3
+          sudo apt-get install -y cmake libevent-dev iptables conntrack clang iperf3 jq netcat-openbsd curl python3
 
       - name: BoringSSL and xquic (clang Debug)
         uses: ./.github/actions/boringssl-xquic-clang-debug
@@ -1811,7 +1861,7 @@ jobs:
           # The Azure mirror is often throttled and stalls apt for 10+ minutes.
           sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
           sudo apt-get update
-          sudo apt-get install -y cmake libevent-dev golang iptables conntrack clang iperf3 jq netcat-openbsd curl python3
+          sudo apt-get install -y cmake libevent-dev iptables conntrack clang iperf3 jq netcat-openbsd curl python3
 
       - name: BoringSSL and xquic (clang Debug)
         uses: ./.github/actions/boringssl-xquic-clang-debug
