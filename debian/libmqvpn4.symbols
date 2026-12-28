@@ -39,6 +39,7 @@ libmqvpn.so.4 libmqvpn4 #MINVER#
  mqvpn_config_add_path_policy@Base 0.16.3
  mqvpn_config_add_reorder_rule@Base 0.16.3
  mqvpn_config_add_user@Base 0.16.3
+ mqvpn_config_add_user_route@Base 0.24.0
  mqvpn_config_free@Base 0.16.3
  mqvpn_config_load_json@Base 0.16.3
  mqvpn_config_new@Base 0.16.3
@@ -77,6 +78,7 @@ libmqvpn.so.4 libmqvpn4 #MINVER#
  mqvpn_config_set_reorder_limits@Base 0.16.3
  mqvpn_config_set_reorder_reset@Base 0.16.3
  mqvpn_config_set_reorder_wait@Base 0.16.3
+ mqvpn_config_set_routed_lan@Base 0.24.0
  mqvpn_config_set_scheduler@Base 0.16.3
  mqvpn_config_set_server@Base 0.16.3
  mqvpn_config_set_subnet@Base 0.16.3
@@ -110,6 +112,7 @@ libmqvpn.so.4 libmqvpn4 #MINVER#
  mqvpn_server_set_path_weight_by_iface@Base 0.16.3
  mqvpn_server_set_transport@Base 0.16.3
  mqvpn_server_set_user_fixed_ip@Base 0.16.3
+ mqvpn_server_set_user_routes@Base 0.24.0
  mqvpn_server_start@Base 0.16.3
  mqvpn_server_stop@Base 0.16.3
  mqvpn_server_tick@Base 0.16.3
