@@ -595,31 +595,175 @@ func runPureCases() -> Int {
               && ProtectionSettings(killSwitch: false, autoReconnect: true).reconnects, "reconnects = auto || kill switch")
     }
 
-    // TunBacklog: a refused packet holds back the rest of its batch and the next read
+    // TeardownSequence: one run, every step in order
     do {
-        let b = TunBacklog()
-        var sent: [UInt8] = []
-        var refuse: UInt8? = nil   // the fake core refuses this packet
-        var rearms = 0
-        let send = { (p: Data) -> Bool in sent.append(p[0]); return p[0] != refuse }
-        let batch = (0..<4).map { Data([UInt8($0)]) }
-        b.feed(batch, send: send) { rearms += 1 }
-        check(sent == [0, 1, 2, 3] && rearms == 1 && !b.waiting, "backlog: all fed, then rearm")
-        sent = []; refuse = 1
-        b.feed(batch, send: send) { rearms += 1 }
-        check(sent == [0, 1] && rearms == 1 && b.waiting, "backlog: refused mid-batch holds rest and rearm")
-        refuse = 2
-        b.resume(send: send)
-        check(sent == [0, 1, 2] && rearms == 1 && b.waiting, "backlog: refused again on resume, still held")
-        refuse = nil
-        b.resume(send: send)
-        check(sent == [0, 1, 2, 3] && rearms == 2 && !b.waiting, "backlog: resume feeds the rest in order, then rearm")
-        sent = []; refuse = 3
-        b.feed(batch, send: send) { rearms += 1 }
-        check(sent == [0, 1, 2, 3] && rearms == 2 && b.waiting, "backlog: refused last packet still holds rearm")
-        refuse = nil
-        b.resume(send: send)
-        check(sent == [0, 1, 2, 3] && rearms == 3 && !b.waiting, "backlog: resume with nothing left rearms")
+        var order: [String] = []
+        TeardownSequence.run(
+            detach: { order.append("detach") },
+            disconnect: { order.append("disconnect") },
+            resolveStart: { order.append("resolveStart") },
+            stopPaths: { order.append("stopPaths") },
+            destroy: { order.append("destroy") },
+            complete: { order.append("complete") })
+        check(order == ["detach", "disconnect", "resolveStart", "stopPaths", "destroy", "complete"],
+              "teardown: linear order: \(order)")
+    }
+
+    // TickLoop: tasks, stop and close, periodics and step against a fake
+    // platform (FakeTickPlatform). Every await is bounded by 2 s.
+    do {
+        func awaitSem(_ s: DispatchSemaphore) -> Bool { s.wait(timeout: .now() + 2) == .success }
+        @Sendable func awaitCond(_ cond: () -> Bool) -> Bool {
+            let deadline = DispatchTime.now() + 2
+            while !cond() { if DispatchTime.now() > deadline { return false }; usleep(1000) }
+            return true
+        }
+        /// Stops the loop and waits for close, so no case leaves a thread behind.
+        func finish(_ loop: TickLoop, _ f: FakeTickPlatform) -> Bool {
+            loop.stop {}
+            return awaitSem(f.closed)
+        }
+        let me = ObjectIdentifier(Thread.current)
+
+        // 1: 100 tasks from another thread run in order on one loop thread
+        do {
+            let f = FakeTickPlatform(), loop = TickLoop(name: "mqvpn.tick")
+            f.start(loop)
+            let done = DispatchSemaphore(value: 0)
+            let enq = Thread {
+                f.with { f.ids["enq"] = ObjectIdentifier(Thread.current) }
+                for i in 0..<100 {
+                    loop.perform {
+                        f.with { f.order.append(i); f.taskThreads.insert(ObjectIdentifier(Thread.current)) }
+                        if i == 99 { done.signal() }
+                    }
+                }
+            }
+            enq.start()
+            check(awaitSem(done), "TickLoop 1: 100 tasks ran")
+            // A late-starting loop runs all 100 in its first batch, before its first wait.
+            check(awaitCond { f.with { !f.timeouts.isEmpty } }, "TickLoop 1: loop waits")
+            f.with {
+                check(f.order == Array(0..<100), "TickLoop 1: FIFO")
+                check(f.taskThreads.count == 1, "TickLoop 1: one thread")
+                let t = f.taskThreads.first
+                check(t != nil && t != me && t != f.ids["enq"], "TickLoop 1: the loop's own thread")
+                check(!f.timeouts.isEmpty && f.timeouts.allSatisfy { $0 == -1 }, "TickLoop 1: waits with no timeout")
+            }
+            check(finish(loop, f), "TickLoop 1: closed")
+        }
+        // 2: tasks queued before stop run before the finalizer
+        do {
+            let f = FakeTickPlatform(), loop = TickLoop(name: "mqvpn.tick")
+            f.start(loop)
+            loop.perform { f.with { f.log.append("A") } }
+            loop.perform { f.with { f.log.append("B") } }
+            check(loop.stop { f.with { f.log.append("F") } }, "TickLoop 2: stop accepted")
+            check(awaitSem(f.closed), "TickLoop 2: closed")
+            f.with {
+                check(f.tasks == ["A", "B", "F", "close"], "TickLoop 2: A, B, F, close: \(f.log)")
+                check(f.log.suffix(2) == ["F", "close"], "TickLoop 2: nothing between F and close: \(f.log)")
+            }
+        }
+        // 3: perform after stop is refused and never runs
+        do {
+            let f = FakeTickPlatform(), loop = TickLoop(name: "mqvpn.tick")
+            f.start(loop)
+            check(loop.stop {}, "TickLoop 3: stop accepted")
+            check(!loop.perform { f.with { f.log.append("X") } }, "TickLoop 3: perform refused")
+            usleep(200_000)
+            f.with { check(!f.log.contains("X"), "TickLoop 3: refused body never ran") }
+            check(awaitSem(f.closed), "TickLoop 3: closed")
+        }
+        // 4: close runs once, after the finalizer, on the loop thread; no wake after it
+        do {
+            let f = FakeTickPlatform(), loop = TickLoop(name: "mqvpn.tick")
+            f.start(loop)
+            loop.stop { f.with { f.log.append("F"); f.ids["F"] = ObjectIdentifier(Thread.current) } }
+            check(awaitSem(f.closed), "TickLoop 4: closed")
+            check(!loop.perform {} && !loop.stop {}, "TickLoop 4: refused after close")
+            f.with {
+                check(f.tasks == ["F", "close"] && f.closes == 1, "TickLoop 4: close once after F: \(f.log)")
+                check(f.log.suffix(2) == ["F", "close"], "TickLoop 4: nothing between F and close: \(f.log)")
+                check(f.ids["close"] != nil && f.ids["close"] == f.ids["F"] && f.ids["F"] != me, "TickLoop 4: close on the loop thread")
+                check(!f.wakeAfterClose, "TickLoop 4: no wake after close")
+            }
+        }
+        // 5: a loop that was never started refuses
+        do {
+            let f = FakeTickPlatform(), loop = TickLoop(name: "mqvpn.tick")
+            check(!loop.perform { f.with { f.log.append("X") } } && !loop.stop {}, "TickLoop 5: refused before start")
+            f.with { check(f.log.isEmpty && f.timeouts.isEmpty, "TickLoop 5: nothing ran") }
+        }
+        // 6: a 50 ms periodic fires repeatedly and caps the wait
+        do {
+            let f = FakeTickPlatform(), loop = TickLoop(name: "mqvpn.tick")
+            f.start(loop)
+            loop.perform {
+                f.with { f.timeouts.removeAll(); f.registeredAt = DispatchTime.now().uptimeNanoseconds }
+                loop.every(0.05) { f.with { f.fires += 1 } }
+            }
+            check(awaitCond { f.with { f.fires >= 3 } }, "TickLoop 6: fires repeatedly")
+            f.with {
+                let elapsed = DispatchTime.now().uptimeNanoseconds - f.registeredAt
+                // Each fire comes at least one interval after the previous one (the first after every).
+                check(UInt64(f.fires) * 50_000_000 <= elapsed, "TickLoop 6: \(f.fires) fires in \(elapsed / 1_000_000) ms")
+                // Per fire: the capped wait, and at most one more if the semaphore returns
+                // just before the due time; plus the one in progress and one woken by the
+                // registering perform's wake. A loop polling with wait(0) exceeds it.
+                check(f.timeouts.count <= 2 * f.fires + 2, "TickLoop 6: \(f.timeouts.count) waits for \(f.fires) fires")
+                check(!f.timeouts.isEmpty && f.timeouts.allSatisfy { (0...50).contains($0) }, "TickLoop 6: waits capped: \(f.timeouts)")
+            }
+            check(finish(loop, f), "TickLoop 6: closed")
+        }
+        // 7: step's timeout is used as is; a task runs before the next step
+        do {
+            let f = FakeTickPlatform(), loop = TickLoop(name: "mqvpn.tick")
+            f.stepMs = 5
+            f.start(loop)
+            check(awaitCond { f.with { f.timeouts.count >= 3 } }, "TickLoop 7: loop waits")
+            loop.perform { f.with { f.log.append("T") } }
+            check(awaitCond { f.with { f.log.firstIndex(of: "T").map { $0 + 1 < f.log.count } ?? false } }, "TickLoop 7: T ran")
+            f.with {
+                let i = f.log.firstIndex(of: "T")!
+                check(f.log[i + 1] == "step", "TickLoop 7: T before the next step: \(f.log[i...])")
+                check(f.timeouts.allSatisfy { $0 == 5 }, "TickLoop 7: waits of 5 ms")
+            }
+            check(finish(loop, f), "TickLoop 7: closed")
+        }
+        // 8: four threads perform while a fifth stops
+        do {
+            let f = FakeTickPlatform(), loop = TickLoop(name: "mqvpn.tick")
+            f.start(loop)
+            let senders = DispatchSemaphore(value: 0)
+            var threads: [Thread] = []
+            for t in 0..<4 {
+                threads.append(Thread {
+                    for i in 0..<1000 {
+                        let id = t * 1000 + i
+                        let ok = loop.perform { f.with { f.order.append(id) } }
+                        f.with { if ok { f.accepted.append(id) } else { f.refused += 1 } }
+                    }
+                    senders.signal()
+                })
+            }
+            threads.append(Thread {
+                // Spins rather than sleeps, so stop lands while the senders still run.
+                let deadline = DispatchTime.now() + 2
+                while f.with({ f.order.count < 100 }) && DispatchTime.now() < deadline {}
+                loop.stop { f.with { f.ranBeforeF = f.order.count } }
+            })
+            threads.forEach { $0.start() }
+            var sent = true
+            for _ in 0..<4 { sent = awaitSem(senders) && sent }
+            check(sent && awaitSem(f.closed), "TickLoop 8: senders done and closed")
+            f.with {
+                check(f.ranBeforeF == f.order.count, "TickLoop 8: nothing ran after F")
+                check(f.order.sorted() == f.accepted.sorted(), "TickLoop 8: accepted tasks ran exactly once, refused never")
+                check(f.accepted.count + f.refused == 4000, "TickLoop 8: every perform answered")
+                check(f.closes == 1, "TickLoop 8: close once")
+            }
+        }
     }
 
     // SnapshotIngestState: boot change ordering
@@ -696,6 +840,48 @@ func runPureCases() -> Int {
     runDraftServerCases()
 
     return failures
+}
+
+/// TickLoop's platform for the pure cases: wait blocks on a semaphore with
+/// the timeout (none when < 0) and wake signals it, so a wake before the wait
+/// is not lost. Every field is read and written under `with`.
+private final class FakeTickPlatform {
+    private let lock = NSLock()
+    private let sem = DispatchSemaphore(value: 0)
+    let closed = DispatchSemaphore(value: 0)
+    var stepMs: Int32 = -1
+    var timeouts: [Int32] = []
+    var log: [String] = []
+    var order: [Int] = []
+    var accepted: [Int] = []
+    var ranBeforeF = -1
+    var refused = 0
+    var registeredAt: UInt64 = 0
+    var fires = 0
+    var closes = 0
+    var wakeAfterClose = false
+    var taskThreads = Set<ObjectIdentifier>()
+    var ids: [String: ObjectIdentifier] = [:]
+
+    /// `log` without the loop's own "step" and "wait" entries.
+    var tasks: [String] { log.filter { $0 != "step" && $0 != "wait" } }
+
+    func with<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
+
+    func start(_ loop: TickLoop) {
+        loop.start(wait: { t in
+            self.with { self.timeouts.append(t); self.log.append("wait") }
+            if t < 0 { self.sem.wait() } else { _ = self.sem.wait(timeout: .now() + .milliseconds(Int(t))) }
+        }, wake: {
+            self.with { if self.closes > 0 { self.wakeAfterClose = true } }
+            self.sem.signal()
+        }, step: {
+            self.with { self.log.append("step"); return self.stepMs }
+        }, close: {
+            self.with { self.closes += 1; self.log.append("close"); self.ids["close"] = ObjectIdentifier(Thread.current) }
+            self.closed.signal()
+        })
+    }
 }
 
 // MARK: - SettingsCore (async, @MainActor)

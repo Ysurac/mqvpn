@@ -194,9 +194,9 @@ address and only the key changes.
 
 ### 5.2 `remove_user`
 
-Remove a user from the auth table. Active sessions authenticated with that
-username are disconnected immediately, and the user's fixed IP reservation
-(if any) is released.
+Remove a user from the auth table. The user's active sessions end before the
+reply is sent, so `get_status` no longer shows them, and the server closes
+their connections. Removing a user also frees its fixed address (§5.1 `ip`).
 
 Removing the last credential does not turn authentication off: a server that
 started with any key or user keeps requiring one, so with no key and no user
@@ -729,6 +729,41 @@ re-creation and may be sent before the path exists) or `path_id` from
 
 Additional errors: `"user required"`, `"iface or path_id required"`,
 `"user not found"`, `"path not found"`.
+
+---
+
+### 5.12 `set_user_routes`
+
+Replace the prefixes routed to an existing user's tunnel (routed mode, see
+`user_routes` in the configuration guide). The server takes those sources
+from the user's sessions and sends packets for a prefix to the session that
+last sent from it. A prefix the user keeps keeps the session it follows.
+
+**Request**
+
+```json
+{"cmd":"set_user_routes","name":"carol","routes":["192.168.1.0/24","fd00:1::/64"]}
+{"cmd":"set_user_routes","name":"carol","routes":[]}
+```
+
+| Field    | Type             | Required | Description                                   |
+|----------|------------------|----------|-----------------------------------------------|
+| `name`   | string           | yes      | Existing username                             |
+| `routes` | array of strings | yes      | IPv4 or IPv6 prefixes; `[]` removes them all  |
+
+**Response**
+
+```json
+{"ok":true}
+{"ok":false,"error":"name required"}
+{"ok":false,"error":"routes must be an array of prefixes"}
+{"ok":false,"error":"set_user_routes failed (-N)"}
+```
+
+All or nothing: `"set_user_routes failed (-N)"` covers an unknown user, a
+malformed prefix, one shorter than /8 (IPv4) or /16 (IPv6), one that overlaps
+the tunnel subnet, and more than 64 routed prefixes on the server; nothing is
+changed then. Routes set here are not written back to the configuration file.
 
 ---
 

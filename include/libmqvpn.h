@@ -5,7 +5,7 @@
  * libmqvpn — Multipath QUIC VPN library
  *
  * Public API header (single file).
- * Version: 0.22.0 (callback ABI version 3)
+ * Version: 0.24.0 (callback ABI version 3)
  *
  * Thread safety: All functions must be called from a single thread
  * (the "tick thread"). Debug builds assert this (ASSERT_TICK_THREAD inside the library).
@@ -38,7 +38,7 @@ extern "C" {
 /* ─── Version ─── */
 
 #define MQVPN_VERSION_MAJOR 0
-#define MQVPN_VERSION_MINOR 22
+#define MQVPN_VERSION_MINOR 24
 #define MQVPN_VERSION_PATCH 0
 
 /* ─── ABI ─── */
@@ -75,6 +75,9 @@ extern "C" {
  * since in practice only a handful of paths are ever pinned; see
  * mqvpn_server_set_path_policy() / config.h's mqvpn_path_policy_t. */
 #define MQVPN_MAX_PATH_POLICY 128
+/* Prefixes routed to users' tunnels (server-only, routed mode; config.h's
+ * "user_routes" JSON array), across all users. */
+#define MQVPN_MAX_USER_ROUTES 64
 
 /* ─── Opaque handles ─── */
 
@@ -798,6 +801,15 @@ MQVPN_API int mqvpn_config_add_path_policy(mqvpn_config_t *cfg, const char *user
                                            const char *iface, int has_weight,
                                            uint32_t weight, int has_dscp_mask,
                                            uint64_t dscp_mask);
+/* Route a prefix to a user's tunnel (server-only, routed mode): an IPv4 or
+ * IPv6 CIDR such as "192.168.100.0/24", at least /8 in IPv4 and /16 in IPv6.
+ * The server then takes that source from the user's sessions, and sends a
+ * packet for the prefix to the session that last sent from it. Several users
+ * may route the same prefix (two routers sharing a LAN): it follows the one
+ * that sent from it last. A prefix that overlaps the tunnel subnet is refused
+ * by the server. */
+MQVPN_API int mqvpn_config_add_user_route(mqvpn_config_t *cfg, const char *username,
+                                          const char *prefix);
 MQVPN_API int mqvpn_config_load_json(mqvpn_config_t *cfg, const char *json_text);
 MQVPN_API int mqvpn_config_set_insecure(mqvpn_config_t *cfg, int insecure);
 /* Pin the server's public key (client). pins is the base64 SHA-256 of the
@@ -911,6 +923,12 @@ MQVPN_API int mqvpn_config_set_path_mtu(mqvpn_config_t *cfg, int mtu);
  * it (mqvpn_bind_posix_opts_t / mqvpn_bind_winsock_opts_t dont_fragment); a
  * caller with its own transport must set DF on its sockets itself. */
 MQVPN_API int mqvpn_config_set_pmtud(mqvpn_config_t *cfg, int enable);
+
+/* Client: send packets whose source is not the tunnel address, such as a
+ * router's LAN in routed mode (see mqvpn_config_add_user_route()). The server
+ * still drops a source outside the prefixes routed to the user. Default 0:
+ * such a packet is dropped by the client. */
+MQVPN_API int mqvpn_config_set_routed_lan(mqvpn_config_t *cfg, int enable);
 
 /* Override TUN MTU. 0 = auto (derived from MASQUE datagram MSS, floor 1280).
  * Positive values pin the TUN MTU on both client and server. Valid range: 68–65535. */
@@ -1489,9 +1507,11 @@ MQVPN_API int mqvpn_server_egress_fd_budget(mqvpn_server_t *server);
  * as mqvpn_client_on_tun_packet: with the batched send path engaged the
  * datagram may wait for the caller's next mqvpn_server_tick() — feed, then
  * tick promptly. The TUN is shared by every client, so a packet xquic cannot
- * take for its client right now is dropped and only that client is marked
- * blocked; it returns MQVPN_ERR_AGAIN (and get_interest reports the TUN not
- * readable) only while every client is blocked. */
+ * take for its client right now waits in that client's queue, which drops
+ * from its largest flow when full, and the TUN keeps being read. Only when a
+ * client's queue cannot be allocated is the packet dropped and that client
+ * marked blocked; it returns MQVPN_ERR_AGAIN (and get_interest reports the
+ * TUN not readable) only while every client is blocked. */
 MQVPN_API int mqvpn_server_on_tun_packet(mqvpn_server_t *server, const uint8_t *pkt,
                                          size_t len);
 
@@ -1526,6 +1546,14 @@ MQVPN_API int mqvpn_server_remove_user(mqvpn_server_t *server, const char *usern
  * Pass ip="" to remove the fixed IP (address returns to the dynamic pool). */
 MQVPN_API int mqvpn_server_set_user_fixed_ip(mqvpn_server_t *server, const char *username,
                                              const char *ip);
+
+/* Replace the prefixes routed to a user's tunnel at runtime (see
+ * mqvpn_config_add_user_route()); n = 0 removes them. All or nothing: an
+ * unknown user, an invalid prefix, one overlapping the tunnel subnet, or more
+ * than MQVPN_MAX_USER_ROUTES in all returns MQVPN_ERR_INVALID_ARG and changes
+ * nothing. */
+MQVPN_API int mqvpn_server_set_user_routes(mqvpn_server_t *server, const char *username,
+                                           const char *const *prefixes, int n);
 
 /* Fill names[0..max-1] with current user names. Returns the count. */
 MQVPN_API int mqvpn_server_list_users(const mqvpn_server_t *server, char names[][64],

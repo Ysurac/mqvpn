@@ -6,7 +6,7 @@
  *
  * Bridges libmqvpn (sans-I/O) with Windows-specific I/O:
  *   - libevent event loop driving tick()
- *   - Wintun TUN device via reader thread + socketpair
+ *   - Direct Wintun ring reads on the event loop
  *   - UDP path sockets, one slot each (the path slot mechanics below);
  *     datagrams go through the bundled Winsock transport (mqvpn_bind_winsock)
  *   - Ctrl+C handling via SetConsoleCtrlHandler, or the service control
@@ -24,9 +24,11 @@
 #  include "log.h"
 #  include "mgmt_runtime.h"
 #  include "session_ctl.h"
+#  include "mgmt_provider_common.h"
 #  include "mgmt_listen.h"
 #  include "cmp_endpoint.h"
 #  include "platform/path_line.h"
+#  include "utf8_trunc.h"
 #  include "mqvpn_internal.h" /* mqvpn_config_apply_hybrid (INI [Hybrid] bridge) */
 #  include "compat/socket_compat.h"
 
@@ -36,7 +38,7 @@
 #  include <stdlib.h>
 #  include <string.h>
 
-/* UDP receive budget per readable event */
+/* UDP and TUN receive budget per readable event */
 #  define BULK_READ_COUNT 64
 
 /* ── Global for Ctrl+C handler (single-instance) ── */
@@ -61,11 +63,8 @@ static evutil_socket_t g_wake_fd = (evutil_socket_t)-1;
  * order; IPV6_UNICAST_IF takes it in HOST byte order. This is asymmetric
  * by design, not a bug — be careful when refactoring.
  *
- * FriendlyName comes from argv; MSVC's CRT gives argv strings in the
- * system ANSI code page (CP_ACP), not UTF-8. CP_ACP also equals CP_UTF8
- * when "Use Unicode UTF-8 for worldwide language support" is enabled in
- * Region settings, so this works in both default JP/CN/etc systems and
- * UTF-8-enabled systems.
+ * FriendlyName is UTF-8, as every name inside the engine (main.c converts
+ * argv from the ANSI code page); it becomes UTF-16 only here.
  *
  * Internal log level is WRN; the caller decides whether failure is fatal.
  */
@@ -73,10 +72,10 @@ int
 win_pin_socket_to_iface(SOCKET sock, const char *friendly_name, ADDRESS_FAMILY af)
 {
     wchar_t wname[IF_MAX_STRING_SIZE + 1];
-    int wlen = MultiByteToWideChar(CP_ACP, 0, friendly_name, -1, wname,
-                                   (int)(sizeof(wname) / sizeof(wname[0])));
-    if (wlen <= 0) {
-        LOG_WRN("MultiByteToWideChar('%s') failed: %lu", friendly_name, GetLastError());
+    if (mgmt_win_utf8_to_wide(friendly_name, wname, sizeof(wname) / sizeof(wname[0])) <
+        0) {
+        LOG_WRN("adapter name '%s' is not UTF-8 or longer than %d characters",
+                friendly_name, IF_MAX_STRING_SIZE);
         return -1;
     }
 
@@ -196,7 +195,7 @@ platform_path_fill_desc(const platform_win_ctx_t *p, const platform_path_t *s,
 {
     memset(desc, 0, sizeof(*desc));
     desc->struct_size = sizeof(*desc);
-    snprintf(desc->iface, sizeof(desc->iface), "%s", s->iface);
+    mqvpn_utf8_copy_trunc(desc->iface, sizeof(desc->iface), s->iface);
     if (s->backup) desc->flags |= MQVPN_PATH_FLAG_BACKUP;
     struct sockaddr_storage ss;
     int len = wildcard_addr(p->server_addr.ss_family, &ss);
@@ -338,14 +337,8 @@ cb_tunnel_config_ready(const mqvpn_tunnel_info_t *info, void *user_ctx)
             LOG_WRN("DNS override failed (continuing without DNS override)");
     }
 
-    /* Start reader thread */
-    if (mqvpn_tun_win_start_reader(&p->tun) < 0) {
-        LOG_ERR("TUN reader thread start failed");
-        goto fail;
-    }
-
-    /* Register TUN pipe read event */
-    p->ev_tun = event_new(p->eb, p->tun.pipe_rd, EV_READ | EV_PERSIST, on_tun_read, p);
+    if (mqvpn_tun_win_start_wait(&p->tun) < 0) goto fail;
+    p->ev_tun = event_new(p->eb, p->tun.wake_rd, EV_READ | EV_PERSIST, on_tun_read, p);
     if (!p->ev_tun) {
         LOG_ERR("failed to create TUN event");
         goto fail;
@@ -375,14 +368,14 @@ fail:
     if (p->tun.adapter) mqvpn_tun_win_destroy(&p->tun);
     p->tun_up = 0;
     /* Tunnel-setup failures here (TUN create, addr/MTU, routes, killswitch,
-     * reader thread, event registration) are local-side problems that
+     * event registration) are local-side problems that
      * reconnecting won't fix. Mark fatal so the event loop exits non-zero
      * once the disconnect-induced state change reaches CLOSED. */
     p->fatal_error = PLATFORM_FATAL_TUNNEL_SETUP;
     p->shutting_down = 1;
     /* Record it now: the disconnect reaches CLOSED at once, but tunnel_closed
      * fires only when the client is destroyed. */
-    session_ctl_on_tunnel_closed(p->sctl, MQVPN_ERR_CLOSED, 1);
+    session_ctl_on_tunnel_closed(p->sctl, MQVPN_ERR_CLOSED, 1, NULL);
     mqvpn_client_disconnect(p->client);
 }
 
@@ -390,8 +383,15 @@ static void
 cb_tunnel_closed(mqvpn_error_t reason, void *user_ctx)
 {
     platform_win_ctx_t *p = (platform_win_ctx_t *)user_ctx;
-    session_ctl_on_tunnel_closed(p->sctl, reason,
-                                 p->fatal_error == PLATFORM_FATAL_TUNNEL_SETUP);
+    int setup_failed = p->fatal_error == PLATFORM_FATAL_TUNNEL_SETUP;
+    mqvpn_path_status_t st;
+    if (session_ctl_on_tunnel_closed(p->sctl, reason, setup_failed,
+                                     mgmt_prov_timeout_message(p->client)))
+        for (int i = 0; i < p->n_paths; i++) /* no state change reports these */
+            if (mgmt_prov_path_attempt_failed(p->client, p->paths[i].handle, setup_failed,
+                                              &st))
+                mgmt_prov_record_path_event(&p->obs, p->client, p->paths[i].handle, st, 0,
+                                            p->paths[i].iface);
     LOG_INF("tunnel closed: %s", mqvpn_error_string(reason));
 }
 
@@ -455,6 +455,10 @@ cb_state_changed(mqvpn_client_state_t old_state, mqvpn_client_state_t new_state,
     }
 }
 
+/* "path " + 20-character handle + " (" + ") -> " + "degraded" = 40 */
+_Static_assert(PLATFORM_PATH_LINE_MAX >= MQVPN_WIN_IFNAME_MAX + 40,
+               "a path line must hold the longest slot name");
+
 static void
 cb_path_event(mqvpn_path_handle_t path, mqvpn_path_status_t status, void *user_ctx)
 {
@@ -464,12 +468,7 @@ cb_path_event(mqvpn_path_handle_t path, mqvpn_path_status_t status, void *user_c
     char line[PLATFORM_PATH_LINE_MAX];
     platform_fmt_path_line(line, sizeof(line), path, iface, status);
     LOG_INF("%s", line);
-    if (p->obs.events) {
-        char iface_utf8[MGMT_IFACE_UTF8_MAX];
-        if (iface) mgmt_win_acp_to_utf8(iface, iface_utf8, sizeof(iface_utf8));
-        mgmt_obs_on_path_event(&p->obs, path, status, iface ? iface_utf8 : NULL,
-                               mgmt_obs_now_ms());
-    }
+    mgmt_prov_record_path_event(&p->obs, p->client, path, status, 1, iface);
 }
 
 static void
@@ -546,29 +545,13 @@ on_tick_timer(evutil_socket_t fd, short what, void *arg)
     schedule_next_tick(p);
 }
 
-/*
- * Read framed packets from the TUN reader thread socketpair.
- * Frame format: [2-byte big-endian length][IP packet payload]; partial
- * frames are reassembled by mqvpn_tun_win_read across calls.
- */
 static void
 on_tun_read(evutil_socket_t fd, short what, void *arg)
 {
     (void)fd;
     (void)what;
     platform_win_ctx_t *p = (platform_win_ctx_t *)arg;
-
-    for (int i = 0; i < 64; i++) {
-        const uint8_t *pkt = NULL;
-        int n = mqvpn_tun_win_read(&p->tun, &pkt);
-        if (n <= 0) break;
-
-        int ret = mqvpn_client_on_tun_packet(p->client, pkt, (size_t)n);
-        if (ret == MQVPN_ERR_AGAIN) {
-            event_del(p->ev_tun);
-            break;
-        }
-    }
+    mqvpn_tun_win_drain(&p->tun, p->client, BULK_READ_COUNT);
 
     /* The sends above updated the engine's requested wake (pacing flush,
      * PTO) — drive the engine and re-arm the tick from it, exactly as
@@ -901,7 +884,8 @@ client_session_start(platform_win_ctx_t *ctx, const mqvpn_client_cfg_t *cfg)
         mqvpn_bind_winsock_opts_t bopts = {0};
         bopts.struct_size = sizeof(bopts);
         bopts.socket_buf_bytes = 0;
-        snprintf(bopts.tag, sizeof(bopts.tag), "%s", s->iface[0] ? s->iface : "path");
+        mqvpn_utf8_copy_trunc(bopts.tag, sizeof(bopts.tag),
+                              s->iface[0] ? s->iface : "path");
         bopts.dont_fragment = mqvpn_client_pmtud_enabled(ctx->client);
         void *tctx = NULL;
         if (mqvpn_bind_winsock_path_new(s->sock, &bopts, &tctx) != MQVPN_OK) {
