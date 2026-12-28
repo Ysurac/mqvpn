@@ -44,6 +44,19 @@ static char seam_ops[64];     /* op trace: 'm' = sendmsg, 'M' = sendmmsg
 static int seam_last_was_gso; /* last sendmsg carried a VALID UDP_SEGMENT cmsg */
 static uint16_t seam_last_seg;
 static size_t seam_bytes;
+static struct in_addr seam_last_src; /* IP_PKTINFO source of the last send; 0 = none */
+
+/* The IP_PKTINFO source a send carries, after checking its ABI; 0 = none. */
+static uint32_t
+seam_pktinfo(const struct cmsghdr *cm)
+{
+    assert(cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_PKTINFO);
+    assert(cm->cmsg_len == CMSG_LEN(sizeof(struct in_pktinfo)));
+    struct in_pktinfo pi;
+    memcpy(&pi, CMSG_DATA(cm), sizeof(pi));
+    assert(pi.ipi_ifindex == 0); /* routed as usual, only the source is set */
+    return pi.ipi_spec_dst.s_addr;
+}
 
 ssize_t
 mqvpn_seam_sendmsg(int fd, const struct msghdr *msg, int flags)
@@ -62,16 +75,28 @@ mqvpn_seam_sendmsg(int fd, const struct msghdr *msg, int flags)
     assert(((const struct sockaddr_in *)msg->msg_name)->sin_port == htons(4433));
     seam_ops[seam_calls++] = 'm';
     seam_last_was_gso = 0;
+    seam_last_src.s_addr = 0;
     if (msg->msg_controllen != 0) {
-        /* full TX cmsg ABI check: level/type/exact len/payload value */
+        /* full TX cmsg ABI check: level/type/exact len/payload value. A
+         * UDP_SEGMENT comes first, a source (IP_PKTINFO) after it. */
         struct cmsghdr *cm = CMSG_FIRSTHDR((struct msghdr *)msg);
         assert(cm != NULL);
-        assert(cm->cmsg_level == SOL_UDP);
-        assert(cm->cmsg_type == UDP_SEGMENT);
-        assert(cm->cmsg_len == CMSG_LEN(sizeof(uint16_t)));
-        memcpy(&seam_last_seg, CMSG_DATA(cm), sizeof(seam_last_seg));
-        assert(seam_last_seg == msg->msg_iov[0].iov_len);
-        seam_last_was_gso = 1;
+        size_t used = 0;
+        if (cm->cmsg_level == SOL_UDP) {
+            assert(cm->cmsg_type == UDP_SEGMENT);
+            assert(cm->cmsg_len == CMSG_LEN(sizeof(uint16_t)));
+            memcpy(&seam_last_seg, CMSG_DATA(cm), sizeof(seam_last_seg));
+            assert(seam_last_seg == msg->msg_iov[0].iov_len);
+            seam_last_was_gso = 1;
+            used += CMSG_SPACE(sizeof(uint16_t));
+            cm = CMSG_NXTHDR((struct msghdr *)msg, cm);
+        }
+        if (used < msg->msg_controllen) {
+            assert(cm != NULL);
+            seam_last_src.s_addr = seam_pktinfo(cm);
+            used += CMSG_SPACE(sizeof(struct in_pktinfo));
+        }
+        assert(used == msg->msg_controllen); /* nothing else, nothing left over */
     }
     if (seam_fail_call == seam_calls || seam_fail_call2 == seam_calls) {
         errno = seam_fail_errno;
@@ -89,6 +114,14 @@ mqvpn_seam_sendmmsg(int fd, struct mmsghdr *mv, unsigned int vlen, int flags)
     assert(fd == 3);
     assert(flags & MSG_DONTWAIT);
     seam_ops[seam_calls++] = 'M';
+    seam_last_src.s_addr = 0;
+    for (unsigned int i = 0; i < vlen; i++) {
+        /* every datagram of the batch carries the same source, or none */
+        const struct msghdr *h = &mv[i].msg_hdr;
+        uint32_t src = h->msg_controllen ? seam_pktinfo(CMSG_FIRSTHDR(h)) : 0;
+        if (i == 0) seam_last_src.s_addr = src;
+        assert(src == seam_last_src.s_addr);
+    }
     if (seam_fail_call == seam_calls) {
         errno = seam_fail_errno;
         return -1;
@@ -120,6 +153,50 @@ seam_reset(void)
     seam_calls = seam_last_was_gso = 0;
     seam_last_seg = 0;
     seam_bytes = 0;
+    seam_last_src.s_addr = 0;
+}
+
+/* A source address (mqvpn_udp_send_*_from) rides along with or without GSO,
+ * and none is sent without one. */
+static void
+test_send_from_src(void)
+{
+    struct sockaddr_in peer;
+    memset(&peer, 0, sizeof peer);
+    peer.sin_family = AF_INET;
+    peer.sin_port = htons(4433);
+    mqvpn_udp_local_t src;
+    memset(&src, 0, sizeof src);
+    src.family = AF_INET;
+    src.ifindex = 5;
+    src.addr.v4.s_addr = htonl(0xC0000207); /* 192.0.2.7 */
+    struct iovec iov[3] = {iv(1400), iv(1400), iv(300)};
+    int sticky = 0;
+    mqvpn_tx_counters_t tx = {0};
+
+    seam_reset();
+    assert(mqvpn_udp_send_batch_from(3, iov, 3, (struct sockaddr *)&peer, sizeof peer, 1,
+                                     &sticky, &tx, &src) == 3);
+    assert(seam_calls == 1 && seam_ops[0] == 'm');
+    assert(seam_last_was_gso && seam_last_src.s_addr == src.addr.v4.s_addr);
+
+    seam_reset();
+    assert(mqvpn_udp_send_batch_from(3, iov, 3, (struct sockaddr *)&peer, sizeof peer, 0,
+                                     &sticky, &tx, &src) == 3);
+    assert(seam_calls == 1 && seam_ops[0] == 'M');
+    assert(seam_last_src.s_addr == src.addr.v4.s_addr);
+
+    seam_reset();
+    assert(mqvpn_udp_send_one_from(3, "x", 1, (struct sockaddr *)&peer, sizeof peer,
+                                   &src) == 1);
+    assert(!seam_last_was_gso && seam_last_src.s_addr == src.addr.v4.s_addr);
+
+    src.family = 0; /* none: no cmsg at all, as before */
+    seam_reset();
+    assert(mqvpn_udp_send_one_from(3, "x", 1, (struct sockaddr *)&peer, sizeof peer,
+                                   &src) == 1);
+    assert(seam_last_src.s_addr == 0);
+    printf("test_send_from_src OK\n");
 }
 
 static void
@@ -862,7 +939,8 @@ static int rx_cmsg_val;
 static int rx_emit_ovfl;      /* 1 = also emit a SO_RXQ_OVFL cmsg */
 static socklen_t rx_ovfl_len; /* 0 = the correct CMSG_LEN(sizeof(uint32_t)) */
 static uint32_t rx_ovfl_val;
-static int rx_msg_flags; /* flags the fake kernel reports back */
+static int rx_msg_flags;    /* flags the fake kernel reports back */
+static int rx_emit_pktinfo; /* 1 = also emit an IP_PKTINFO cmsg (dst 192.0.2.7, if 5) */
 
 static void
 rx_reset(void)
@@ -880,6 +958,7 @@ rx_reset(void)
     rx_ovfl_len = 0;
     rx_ovfl_val = 7;
     rx_msg_flags = 0;
+    rx_emit_pktinfo = 0;
 }
 
 ssize_t
@@ -892,7 +971,8 @@ mqvpn_seam_recvmsg(int fd, struct msghdr *msg, int flags)
      * below poisons them precisely so a caller that resets only once outside
      * the retry loop trips these asserts on the retry. */
     assert(msg->msg_namelen == sizeof(struct sockaddr_storage));
-    assert(msg->msg_controllen == CMSG_SPACE(sizeof(int)) + CMSG_SPACE(sizeof(uint32_t)));
+    assert(msg->msg_controllen == CMSG_SPACE(sizeof(int)) + CMSG_SPACE(sizeof(uint32_t)) +
+                                      CMSG_SPACE(sizeof(struct in6_pktinfo)));
     assert(msg->msg_flags == 0);
     assert(msg->msg_iovlen == 1);
     assert(msg->msg_iov[0].iov_base != NULL);
@@ -934,6 +1014,19 @@ mqvpn_seam_recvmsg(int fd, struct msghdr *msg, int flags)
         memcpy(CMSG_DATA(cm), &rx_cmsg_val, sizeof(rx_cmsg_val));
         used += CMSG_SPACE(sizeof(int));
     }
+    if (rx_emit_pktinfo) {
+        struct cmsghdr *cm = (struct cmsghdr *)((char *)msg->msg_control + used);
+        struct in_pktinfo pi;
+        memset(&pi, 0, sizeof pi);
+        pi.ipi_ifindex = 5;
+        pi.ipi_addr.s_addr = htonl(0xC0000207);     /* the header's destination */
+        pi.ipi_spec_dst.s_addr = htonl(0xC0000263); /* another local address */
+        cm->cmsg_level = IPPROTO_IP;
+        cm->cmsg_type = IP_PKTINFO;
+        cm->cmsg_len = CMSG_LEN(sizeof pi);
+        memcpy(CMSG_DATA(cm), &pi, sizeof pi);
+        used += CMSG_SPACE(sizeof pi);
+    }
     msg->msg_controllen = used;
     return (ssize_t)rx_payload_len;
 }
@@ -952,6 +1045,32 @@ rx_call(size_t *seg, socklen_t *plen)
     rx_drops = 0xDEAD; /* and must leave this alone without a SO_RXQ_OVFL cmsg */
     return mqvpn_udp_recv_segmented(3, buf, sizeof(buf), (struct sockaddr *)&peer, plen,
                                     seg, &rx_drops);
+}
+
+static void
+test_recv_pktinfo(void)
+{
+    static uint8_t buf[65536];
+    struct sockaddr_storage peer;
+    socklen_t plen = sizeof(peer);
+    size_t seg;
+    uint32_t drops = 0;
+    mqvpn_udp_local_t local;
+    rx_reset();
+    rx_emit_cmsg = 1;
+    rx_emit_pktinfo = 1;
+    memset(&local, 0xFF, sizeof local);
+    assert(mqvpn_udp_recv_segmented_to(3, buf, sizeof(buf), (struct sockaddr *)&peer,
+                                       &plen, &seg, &drops, &local) == 4200);
+    assert(seg == 1400); /* GRO still read alongside */
+    assert(local.family == AF_INET && local.ifindex == 5);
+    assert(local.addr.v4.s_addr == htonl(0xC0000207)); /* ipi_addr, not ipi_spec_dst */
+    rx_emit_pktinfo = 0;
+    plen = sizeof(peer);
+    assert(mqvpn_udp_recv_segmented_to(3, buf, sizeof(buf), (struct sockaddr *)&peer,
+                                       &plen, &seg, &drops, &local) == 4200);
+    assert(local.family == 0);
+    printf("test_recv_pktinfo OK\n");
 }
 
 static void
@@ -1156,5 +1275,7 @@ main(void)
     test_recv_truncated_dropped();
     test_recv_eintr_retried();
     test_recv_eagain();
+    test_recv_pktinfo();
+    test_send_from_src();
     return 0;
 }

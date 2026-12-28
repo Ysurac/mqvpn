@@ -26,8 +26,7 @@ swiftc -framework Security -import-objc-header "$DIR/../../../include/libmqvpn.h
     "$SHARED/TunnelSessionCoordinator.swift" \
     "$SHARED/TeardownSequence.swift" \
     "$SHARED/SystemTrust.swift" \
-    "$SHARED/PathReadSource.swift" \
-    "$SHARED/TunBacklog.swift" \
+    "$SHARED/TickLoop.swift" \
     "$APP/ControllerCore.swift" \
     "$APP/EventLog.swift" \
     "$APP/BandwidthHistory.swift" \

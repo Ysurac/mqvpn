@@ -14,7 +14,7 @@ on:
 # so the same risk is not there. Keep new actions in this workflow pinned;
 # dependabot updates the SHAs and keeps the comment in step.
 
-# Read-only by default; publish-release and publish-image declare the write scopes they need.
+# Read-only by default; publish-release, publish-image and publish-play declare the write scopes they need.
 # The build jobs run third-party code (Gradle plugins, native build scripts)
 # while actions/checkout keeps the job credential on disk, so they must not
 # hold a token that could create or edit a release and thereby sidestep the
@@ -25,9 +25,9 @@ permissions:
 env:
   WINTUN_VER: "0.14.1"
   WINTUN_SHA256: "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
-  # Keep in sync with ndkVersion in android/sdk-native/build.gradle.kts and
-  # NDK_VERSION in android-repro.yml.
-  NDK_VERSION: "28.2.13676358"
+  # Keep in sync with ndkVersion in android/{sdk-native,app,sdk-core}/
+  # build.gradle.kts and NDK_VERSION in android-repro.yml.
+  NDK_VERSION: "30.0.16248370"
   # SHA-256 fingerprint of the canonical mqvpn upload certificate (public).
   UPLOAD_CERT_SHA256: "F1:C5:D8:18:AE:C5:EA:4F:28:7B:44:CE:CC:1E:41:A0:AD:F2:B9:04:C8:EB:12:B3:41:F2:69:4F:BA:AB:B0:42"
 
@@ -43,22 +43,44 @@ jobs:
           # 22.04 yields Depends: libevent-2.1-7, which is satisfied natively
           # on 22.04 / Debian 12 and via Provides: libevent-2.1-7 on 24.04 /
           # Debian 13. glibc 2.35 baseline is forward-compatible with all of
-          # those. arm64 stays on 24.04 because GitHub has no 22.04 ARM runner.
-          - { os: linux,   arch: amd64, runner: ubuntu-22.04     }
+          # those. GitHub retires the ubuntu-22.04 runners on 2027-04-17
+          # (actions/runner-images#14254), so the job builds in an
+          # ubuntu:22.04 container on a 24.04 runner. arm64 is built on the
+          # 24.04 runner itself, so its deb depends on libevent-2.1-7t64.
+          - { os: linux,   arch: amd64, runner: ubuntu-24.04,     container: "ubuntu:22.04" }
           - { os: linux,   arch: arm64, runner: ubuntu-24.04-arm }
           # macos-15 (arm64) matches ci.yml's darwin job — the only Darwin
           # config that is continuously tested. Intel (x86_64) is deliberately
           # not built: no CI coverage, and Apple silicon covers current Macs.
           - { os: darwin,  arch: arm64, runner: macos-15         }
           # amd64 pinned to windows-2022 (VS 2022): windows-latest migrated to
-          # VS 2026 in June 2026. windows-11-arm has no VS 2022 label and moved
-          # to VS 2026 by October 2026, so arm64 builds with that generator.
-          # Revisit amd64 (bump vs) before windows-2022 retires.
-          - { os: windows, arch: amd64, runner: windows-2022,   vs: "Visual Studio 17 2022" }
-          - { os: windows, arch: arm64, runner: windows-11-arm, vs: "Visual Studio 18 2026" }
+          # VS 2026 in June 2026. windows-11-arm has no VS 2022 label and
+          # follows each new Visual Studio (VS 2027 next,
+          # actions/runner-images#15373), so the CMake steps name no
+          # generator: CMake picks the newest Visual Studio of the image, which
+          # is VS 2022 on windows-2022. Revisit amd64 before windows-2022
+          # retires.
+          - { os: windows, arch: amd64, runner: windows-2022   }
+          - { os: windows, arch: arm64, runner: windows-11-arm }
     runs-on: ${{ matrix.runner }}
+    # Empty for the entries without one, which run on the runner itself.
+    container: ${{ matrix.container }}
+    # A step without a shell of its own runs with bash -e on a Linux or macOS
+    # runner but with sh -e in a container; keep bash there too. pwsh is the
+    # Windows runners' default.
+    defaults:
+      run:
+        shell: ${{ matrix.os == 'windows' && 'pwsh' || 'bash -e {0}' }}
     timeout-minutes: 60
     steps:
+      # The image has neither the git that actions/checkout needs for the
+      # submodules nor the sudo that the steps below call.
+      - name: Prepare the container
+        if: matrix.container
+        run: |
+          apt-get update
+          apt-get -y install --no-install-recommends ca-certificates git sudo
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           submodules: recursive
@@ -89,7 +111,9 @@ jobs:
         run: |
           sudo apt-get update
           # The build dependencies are in packaging/build-deps.control.
-          sudo apt-get -y satisfy "$(sed -n 's/^Build-Depends: *//p' packaging/build-deps.control)" iptables
+          # python3: tests/check_cert_fixtures.sh runs it, and the
+          # ubuntu:22.04 image does not have it.
+          sudo apt-get -y satisfy "$(sed -n 's/^Build-Depends: *//p' packaging/build-deps.control)" iptables python3
 
       - name: Build BoringSSL
         if: matrix.os == 'linux'
@@ -113,8 +137,7 @@ jobs:
           cd third_party/xquic
           mkdir -p build && cd build
           cmake -DCMAKE_BUILD_TYPE=Release \
-                $(cat "$GITHUB_WORKSPACE/scripts/xquic-cmake-flags") \
-                -DCMAKE_C_FLAGS="-Wno-dangling-pointer" ..
+                $(cat "$GITHUB_WORKSPACE/scripts/xquic-cmake-flags") ..
           make -j$(nproc)
 
       - name: Build mqvpn
@@ -177,6 +200,9 @@ jobs:
           cp build/mqvpn-nat-config "$STAGING/lib/mqvpn/"
           cp build-tarball/systemd/mqvpn-server.service "$STAGING/systemd/"
           cp build-tarball/systemd/mqvpn-client@.service "$STAGING/systemd/"
+          cp build-tarball/systemd/mqvpn-desktop.service "$STAGING/systemd/"
+          mkdir -p "$STAGING/share/mqvpn"
+          cp packaging/desktop/desktop-linux.conf "$STAGING/share/mqvpn/desktop.conf"
           cp systemd/server.conf.example "$STAGING/etc/mqvpn/"
           cp systemd/client.conf.example "$STAGING/etc/mqvpn/"
           cp LICENSE "$STAGING/"
@@ -215,6 +241,20 @@ jobs:
                    systemd/mqvpn-server.service etc/mqvpn/server.conf.example; do
             if ! tar tzf "$tarball" | grep -qxF "./$f"; then
               echo "::error::tarball is missing $f (install.sh needs it)"
+              exit 1
+            fi
+          done
+
+      # The mqvpn-desktop deb takes its unit and desktop.conf from the tarball.
+      - name: Verify desktop service files in tarball
+        if: matrix.os == 'linux'
+        run: |
+          set -e
+          tarball=$(ls mqvpn_*.tar.gz)
+          listing=$(tar tzf "$tarball")
+          for f in systemd/mqvpn-desktop.service share/mqvpn/desktop.conf; do
+            if ! grep -qxF "./$f" <<<"$listing"; then
+              echo "::error::tarball is missing $f (the mqvpn-desktop deb needs it)"
               exit 1
             fi
           done
@@ -389,12 +429,6 @@ jobs:
         if: matrix.os == 'windows'
         uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1
 
-      - name: Setup Go (Windows, BoringSSL build)
-        if: matrix.os == 'windows'
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        with:
-          go-version: 'stable'
-
       - name: Install libevent via vcpkg (Windows)
         if: matrix.os == 'windows'
         run: vcpkg install libevent:${{ matrix.arch == 'amd64' && 'x64-windows-static' || 'arm64-windows-static' }}
@@ -442,7 +476,7 @@ jobs:
           # CMakeLists still reads it: left empty, its `NOT ... MATCHES "rel"`
           # guard compiles BORINGSSL_DISPATCH_TEST instrumentation into an
           # otherwise /O2 build. Same fix as the Linux jobs.
-          cmake -G "${{ matrix.vs }}" -A ${{ matrix.arch == 'amd64' && 'x64' || 'ARM64' }} `
+          cmake -A ${{ matrix.arch == 'amd64' && 'x64' || 'ARM64' }} `
             -DBUILD_SHARED_LIBS=0 `
             -DCMAKE_BUILD_TYPE=Release `
             ${{ matrix.arch == 'arm64' && '-DOPENSSL_NO_ASM=1' || '' }} ..
@@ -476,7 +510,7 @@ jobs:
           # Does not fix the 64-bit enum issue (cl.exe always uses int as
           # enum underlying type regardless of /std:c11) — that's handled by
           # the xquic submodule patch (see fix/msvc-enum-truncation).
-          cmake -G "${{ matrix.vs }}" -A ${{ matrix.arch == 'amd64' && 'x64' || 'ARM64' }} `
+          cmake -A ${{ matrix.arch == 'amd64' && 'x64' || 'ARM64' }} `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_C_STANDARD=11 `
             $(Get-Content "${{ github.workspace }}/scripts/xquic-cmake-flags") `
@@ -493,7 +527,7 @@ jobs:
           cd build
           # Same C11 reasoning as the xquic build, kept consistent across
           # the two CMake invocations.
-          cmake -G "${{ matrix.vs }}" -A ${{ matrix.arch == 'amd64' && 'x64' || 'ARM64' }} `
+          cmake -A ${{ matrix.arch == 'amd64' && 'x64' || 'ARM64' }} `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_C_STANDARD=11 `
             -DXQUIC_BUILD_DIR="${{ github.workspace }}/third_party/xquic/build/Release" `
@@ -661,18 +695,18 @@ jobs:
           CMAKE_VERSION=$(sed -n 's/^project(mqvpn VERSION \([0-9.][0-9.]*\).*/\1/p' CMakeLists.txt)
           echo "VERSION=$CMAKE_VERSION" >> "$GITHUB_ENV"
 
-      - name: Install pinned NDK
+      - name: Install pinned NDK and CMake
         id: ndk
         # The runner image's default NDK drifts with image updates; the
         # reproducibility contract requires the exact NDK the repro gate and
-        # Gradle pin, so install it explicitly.
+        # Gradle pin, so install it explicitly. The Gradle step downloads
+        # neither (android.builder.sdkDownload=false). The script retries an
+        # install that is not whole.
         run: |
-          NDK_PATH="$ANDROID_HOME/ndk/$NDK_VERSION"
-          if [ ! -d "$NDK_PATH" ]; then
-            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
-          fi
-          [ -d "$NDK_PATH" ] || { echo "ERROR: NDK $NDK_VERSION install failed"; exit 1; }
-          echo "ndk_path=$NDK_PATH" >> "$GITHUB_OUTPUT"
+          CMAKE_PIN=$(sed -n 's/^[[:space:]]*version = "\(.*\)"$/\1/p' android/sdk-native/build.gradle.kts)
+          test -n "$CMAKE_PIN" || { echo "CMake version pin not found"; exit 1; }
+          scripts/ci_install_android_sdk.sh "ndk;$NDK_VERSION" "cmake;$CMAKE_PIN"
+          echo "ndk_path=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_OUTPUT"
 
       # arm64-v8a only: matches sdk-native's abiFilters. APK will not run in
       # x86_64 emulators — sample is for real-device evaluation. Expanding
@@ -716,7 +750,7 @@ jobs:
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_REPOSITORY" == mp0rta/mqvpn ]]; then
+          if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_REPOSITORY" =~ ^(mp0rta|mqvpn)/mqvpn$ ]]; then
             if [ -z "$KEYSTORE_B64" ]; then
               # Never let an official tag release fall back to a throwaway key:
               # a wrongly-signed release breaks in-place updates permanently and
@@ -808,7 +842,7 @@ jobs:
         # window (the keystore is destroyed in the next step). The .aab is the
         # Play Store upload artifact and carries the same license assets.
         working-directory: android
-        run: ./gradlew :app:assembleRelease :app:bundleRelease --no-daemon --stacktrace
+        run: ./gradlew :app:assembleRelease :app:bundleRelease --no-daemon --stacktrace -Pandroid.builder.sdkDownload=false
 
       - name: Clear signing material
         # Signing is done; drop the keystore and blank the env vars so the
@@ -865,8 +899,7 @@ jobs:
 
       # The .aab stays a workflow artifact and is deliberately NOT attached to
       # the GitHub release: it is not user-installable, and Play re-signs and
-      # re-packages it anyway. Download it from this run for the Play Console
-      # upload.
+      # re-packages it anyway. publish-play sends it to Google Play.
       - name: Upload Android artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
@@ -891,7 +924,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - { arch: amd64, runner: ubuntu-22.04     }
+          - { arch: amd64, runner: ubuntu-24.04     }
           - { arch: arm64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -969,7 +1002,7 @@ jobs:
       id-token: write
       attestations: write
     env:
-      IMAGE: ghcr.io/mp0rta/mqvpn
+      IMAGE: ghcr.io/mqvpn/mqvpn
     steps:
       - name: Download the images
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
@@ -1031,10 +1064,10 @@ jobs:
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Attest the image
-        # Verify with: gh attestation verify oci://ghcr.io/mp0rta/mqvpn:<tag> --owner mp0rta
+        # Verify with: gh attestation verify oci://ghcr.io/mqvpn/mqvpn:<tag> --repo mqvpn/mqvpn
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
-          subject-name: ghcr.io/mp0rta/mqvpn
+          subject-name: ghcr.io/mqvpn/mqvpn
           subject-digest: ${{ steps.manifest.outputs.digest }}
           push-to-registry: true
 
@@ -1109,7 +1142,7 @@ jobs:
       - name: Attest build provenance
         # Signs Sigstore provenance (SLSA) for every released binary artifact.
         # Users verify with:
-        #   gh attestation verify <file> --owner mp0rta
+        #   gh attestation verify <file> --repo mqvpn/mqvpn
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: |
@@ -1150,3 +1183,70 @@ jobs:
             scripts/install.sh \
             LICENSE \
             NOTICE
+
+  publish-play:
+    # Sends the bundle build-android signed to the internal testing track on
+    # Google Play. It waits for publish-release, whose reproducibility gate
+    # covers the APK; the bundle comes out of the same Gradle run and is not
+    # compared with anything. Promoting it to production stays a manual step
+    # in the Play Console.
+    # Stable tags only: a -betaN tag sits on the same commit with the same
+    # versionCode, and Play accepts a versionCode once. For the same reason
+    # this job fails when a bundle with that versionCode was uploaded by hand,
+    # and when it is run again after a successful upload.
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+      && github.repository == 'mqvpn/mqvpn'
+    needs: [publish-release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    # No Google key is stored. Google Cloud trades this job's OIDC token for a
+    # token of the service account that the Play Console knows, and its
+    # provider admits only this repository's `release` environment, which in
+    # turn admits only v* tags.
+    environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download the bundle
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: release-android
+          path: artifacts
+
+      - name: Stage the release notes
+        # "What's new" on Play takes 500 characters. A longer changelog, or
+        # none, uploads the bundle without notes: write them in the Play
+        # Console when promoting the release.
+        run: |
+          set -euo pipefail
+          code=$(sed -n 's/^ *versionCode = \([0-9][0-9]*\).*/\1/p' android/app/build.gradle.kts)
+          notes="fastlane/metadata/android/en-US/changelogs/$code.txt"
+          mkdir whatsnew
+          if [ -f "$notes" ] && [ "$(wc -m < "$notes")" -le 500 ]; then
+            cp "$notes" whatsnew/whatsnew-en-US
+          else
+            echo "::warning::$notes is missing or over 500 characters; uploading without release notes"
+          fi
+
+      - name: Authenticate to Google Cloud
+        id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.PLAY_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.PLAY_SERVICE_ACCOUNT }}
+
+      - name: Upload to the internal testing track
+        uses: r0adkll/upload-google-play@e738b9dd8f2476ea806d921b64aacd24f34515a5 # v1.1.5
+        with:
+          serviceAccountJson: ${{ steps.auth.outputs.credentials_file_path }}
+          packageName: org.mqvpn.app
+          releaseFiles: artifacts/mqvpn_*_android.aab
+          # The action's default track is production. Keep the service
+          # account limited to testing tracks in the Play Console.
+          tracks: internal
+          status: completed
+          whatsNewDirectory: whatsnew
