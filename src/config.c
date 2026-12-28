@@ -239,32 +239,31 @@ add_user_entry(mqvpn_file_config_t *cfg, const char *name, const char *key,
         LOG_WRN("%s:%d: invalid user entry", path, lineno);
         return;
     }
-    if (strlen(name) >= sizeof(cfg->user_names[0])) {
+    if (strlen(name) >= sizeof(cfg->users[0].name)) {
         LOG_WRN("%s:%d: username exceeds %zu bytes; ignoring", path, lineno,
-                sizeof(cfg->user_names[0]) - 1);
+                sizeof(cfg->users[0].name) - 1);
         return;
     }
-    if (!mqvpn_user_name_ok(name, sizeof(cfg->user_names[0]))) {
+    if (!mqvpn_user_name_ok(name, sizeof(cfg->users[0].name))) {
         LOG_WRN("%s:%d: username contains invalid character", path, lineno);
         return;
     }
 
     /* Too long for the table: skip rather than store a shortened key (a
      * shortened name is refused above). */
-    if (strlen(key) >= sizeof(cfg->user_keys[0]) ||
-        (fixed_ip && strlen(fixed_ip) >= sizeof(cfg->user_fixed_ips[0]))) {
+    if (strlen(key) >= sizeof(cfg->users[0].key) ||
+        (fixed_ip && strlen(fixed_ip) >= sizeof(cfg->users[0].ip))) {
         LOG_WRN("%s:%d: user entry too long (name max %zu, key max %zu bytes); ignoring",
-                path, lineno, sizeof(cfg->user_names[0]) - 1,
-                sizeof(cfg->user_keys[0]) - 1);
+                path, lineno, sizeof(cfg->users[0].name) - 1,
+                sizeof(cfg->users[0].key) - 1);
         return;
     }
 
     for (int i = 0; i < cfg->n_users; i++) {
-        if (strcmp(cfg->user_names[i], name) == 0) {
-            snprintf(cfg->user_keys[i], sizeof(cfg->user_keys[i]), "%s", key);
+        if (strcmp(cfg->users[i].name, name) == 0) {
+            snprintf(cfg->users[i].key, sizeof(cfg->users[i].key), "%s", key);
             if (fixed_ip)
-                snprintf(cfg->user_fixed_ips[i], sizeof(cfg->user_fixed_ips[i]), "%s",
-                         fixed_ip);
+                snprintf(cfg->users[i].ip, sizeof(cfg->users[i].ip), "%s", fixed_ip);
             return;
         }
     }
@@ -275,13 +274,12 @@ add_user_entry(mqvpn_file_config_t *cfg, const char *name, const char *key,
         return;
     }
 
-    snprintf(cfg->user_names[cfg->n_users], sizeof(cfg->user_names[cfg->n_users]), "%s",
+    snprintf(cfg->users[cfg->n_users].name, sizeof(cfg->users[cfg->n_users].name), "%s",
              name);
-    snprintf(cfg->user_keys[cfg->n_users], sizeof(cfg->user_keys[cfg->n_users]), "%s",
+    snprintf(cfg->users[cfg->n_users].key, sizeof(cfg->users[cfg->n_users].key), "%s",
              key);
-    if (fixed_ip)
-        snprintf(cfg->user_fixed_ips[cfg->n_users],
-                 sizeof(cfg->user_fixed_ips[cfg->n_users]), "%s", fixed_ip);
+    snprintf(cfg->users[cfg->n_users].ip, sizeof(cfg->users[cfg->n_users].ip), "%s",
+             fixed_ip ? fixed_ip : "");
     cfg->n_users++;
 }
 
@@ -330,10 +328,12 @@ parse_user_pair(mqvpn_file_config_t *cfg, const char *val, int lineno, const cha
     return 0;
 }
 
-/* Parse JSON string array, silently capping at max_items (parity with INI
- * Path=/DNS= lists). Extra entries are type-checked but not copied. */
+/* Parse JSON string array into max_items rows of item_size bytes at out,
+ * silently capping at max_items (parity with INI Path=/DNS= lists). Extra
+ * entries are type-checked but not copied. */
 static int
-json_read_string_array(yyjson_val *arr, char out[][64], int max_items, int *n_items)
+json_read_string_array(yyjson_val *arr, char *out, size_t item_size, int max_items,
+                       int *n_items)
 {
     if (!yyjson_is_arr(arr) || !out || !n_items) return -1;
 
@@ -342,17 +342,20 @@ json_read_string_array(yyjson_val *arr, char out[][64], int max_items, int *n_it
     yyjson_arr_iter it = yyjson_arr_iter_with(arr);
     yyjson_val *el;
     while ((el = yyjson_arr_iter_next(&it)) != NULL) {
-        char spill[64];
-        if (json_copy_str(el, n < max_items ? out[n] : spill, sizeof(spill)) < 0)
-            return -1;
-        /* An entry that does not fit is skipped, never stored shortened. */
-        if (yyjson_get_len(el) >= sizeof(spill))
-            LOG_WRN("JSON: array entry longer than %zu bytes; ignoring it",
-                    sizeof(spill) - 1);
-        else if (n < max_items)
+        if (n < max_items) {
+            if (json_copy_str(el, out + (size_t)n * item_size, item_size) < 0) return -1;
+            /* An entry that does not fit is skipped, never stored shortened. */
+            if (yyjson_get_len(el) >= item_size) {
+                LOG_WRN("JSON: array entry longer than %zu bytes; ignoring it",
+                        item_size - 1);
+                continue;
+            }
             n++;
-        else
+        } else {
+            char spill[1]; /* an extra entry is only type-checked */
+            if (json_copy_str(el, spill, sizeof(spill)) < 0) return -1;
             dropped++;
+        }
     }
 
     if (dropped)
@@ -527,11 +530,14 @@ typedef struct {
 
 _Static_assert(sizeof(unsigned long long) == sizeof(uint64_t),
                "CFGK_U64 stores through a single 8-byte write");
-_Static_assert(sizeof(((mqvpn_file_config_t *)0)->listen) <= 280 &&
-                   sizeof(((mqvpn_file_config_t *)0)->server_addr) <= 280 &&
-                   sizeof(((mqvpn_file_config_t *)0)->control_listen) <= 280 &&
-                   sizeof(((mqvpn_file_config_t *)0)->client_mgmt_endpoint) <= 280,
-               "cfg_key_apply_json sbuf must cover the largest CFGK_STR field");
+_Static_assert(
+    sizeof(((mqvpn_file_config_t *)0)->tun_name) <= MQVPN_CONFIG_IFNAME_MAX &&
+        sizeof(((mqvpn_file_config_t *)0)->listen) <= MQVPN_CONFIG_IFNAME_MAX &&
+        sizeof(((mqvpn_file_config_t *)0)->server_addr) <= MQVPN_CONFIG_IFNAME_MAX &&
+        sizeof(((mqvpn_file_config_t *)0)->control_listen) <= MQVPN_CONFIG_IFNAME_MAX &&
+        sizeof(((mqvpn_file_config_t *)0)->client_mgmt_endpoint) <=
+            MQVPN_CONFIG_IFNAME_MAX,
+    "cfg_key_apply_json sbuf must cover the largest CFGK_STR field");
 _Static_assert(sizeof(mqvpn_reorder_mode_t) == sizeof(int) && MQVPN_REORDER_OFF == 0 &&
                    MQVPN_REORDER_ON == 1,
                "[Reorder] Enabled is a CFGK_BOOL row stored through an int");
@@ -666,6 +672,7 @@ static const cfg_key_desc_t cfg_keys[] = {
     CFG_INT(SEC_INTERFACE, "MTU", "mtu", tun_mtu, mqvpn_mtu_ok),
     CFG_INT(SEC_INTERFACE, "PathMTU", "path_mtu", path_mtu, mqvpn_mtu_ok),
     CFG_BOOL(SEC_INTERFACE, "PMTUD", "pmtud", pmtud),
+    CFG_BOOL(SEC_INTERFACE, "RoutedLan", "routed_lan", routed_lan),
     /* [Server] */
     CFG_STR(SEC_SERVER, "Address", "server_addr", server_addr),
     CFG_STR(SEC_SERVER, "ServerName", "tls_server_name", tls_server_name),
@@ -952,10 +959,9 @@ static int
 cfg_key_apply_json(mqvpn_file_config_t *cfg, yyjson_val *root, yyjson_val *ro,
                    yyjson_val *hy, yyjson_val *adv)
 {
-    /* Must cover the largest CFGK_STR destination (listen/server_addr/
-     * control_listen/client_mgmt_endpoint, all char[280]) or JSON strings would truncate
-     * shorter than INI ones. */
-    char sbuf[280];
+    /* Must cover the largest CFGK_STR destination (tun_name) or JSON strings
+     * would truncate shorter than INI ones. */
+    char sbuf[MQVPN_CONFIG_IFNAME_MAX];
     int bad = 0;
     for (size_t i = 0; i < sizeof(cfg_keys) / sizeof(cfg_keys[0]); i++) {
         const cfg_key_desc_t *d = &cfg_keys[i];
@@ -1152,6 +1158,42 @@ json_read_reorder_rules(mqvpn_file_config_t *cfg, yyjson_val *arr)
         }
     }
 
+    return 0;
+}
+
+/* "user_routes" JSON array: [{"user","prefix"}, ...] — prefixes routed to a
+ * user's tunnel (see mqvpn_user_route_t in config.h). No INI equivalent, as
+ * path_policy below. An entry that is not an object fails the load; one
+ * without a user or prefix that fits is skipped with a warning, as
+ * path_policy's; the prefix itself is checked when the server is set up. */
+static int
+json_read_user_routes(mqvpn_file_config_t *cfg, yyjson_val *arr)
+{
+    if (!cfg || !yyjson_is_arr(arr)) return -1;
+
+    yyjson_arr_iter it = yyjson_arr_iter_with(arr);
+    yyjson_val *obj;
+    while ((obj = yyjson_arr_iter_next(&it)) != NULL) {
+        if (!yyjson_is_obj(obj)) return -1;
+        mqvpn_user_route_t entry;
+        memset(&entry, 0, sizeof(entry));
+        yyjson_val *user_v = yyjson_obj_get(obj, "user");
+        yyjson_val *prefix_v = yyjson_obj_get(obj, "prefix");
+        int have_user = json_copy_str(user_v, entry.user, sizeof(entry.user)) == 0 &&
+                        yyjson_get_len(user_v) < sizeof(entry.user) &&
+                        entry.user[0] != '\0';
+        int have_prefix =
+            json_copy_str(prefix_v, entry.prefix, sizeof(entry.prefix)) == 0 &&
+            yyjson_get_len(prefix_v) < sizeof(entry.prefix) && entry.prefix[0] != '\0';
+        if (!have_user || !have_prefix) {
+            LOG_WRN("JSON: user_routes entry missing user/prefix; skipping");
+        } else if (cfg->n_user_routes >= MQVPN_CONFIG_MAX_USER_ROUTES) {
+            LOG_WRN("JSON: user_routes capped at %d entries; dropping extra",
+                    MQVPN_CONFIG_MAX_USER_ROUTES);
+        } else {
+            cfg->user_routes[cfg->n_user_routes++] = entry;
+        }
+    }
     return 0;
 }
 
@@ -1470,7 +1512,8 @@ mqvpn_config_load_json_filecfg(mqvpn_file_config_t *cfg, const char *json_text)
     char dns_buf[MQVPN_CONFIG_MAX_DNS][64];
     int n_dns = 0;
     v = yyjson_obj_get(root, "dns");
-    if (v && json_read_string_array(v, dns_buf, MQVPN_CONFIG_MAX_DNS, &n_dns) == 0) {
+    if (v && json_read_string_array(v, (char *)dns_buf, sizeof(dns_buf[0]),
+                                    MQVPN_CONFIG_MAX_DNS, &n_dns) == 0) {
         cfg->n_dns = 0;
         for (int i = 0; i < n_dns; i++) {
             snprintf(cfg->dns_servers[cfg->n_dns], sizeof(cfg->dns_servers[cfg->n_dns]),
@@ -1479,10 +1522,11 @@ mqvpn_config_load_json_filecfg(mqvpn_file_config_t *cfg, const char *json_text)
         }
     }
 
-    char path_buf[MQVPN_CONFIG_MAX_PATHS][64];
+    char path_buf[MQVPN_CONFIG_MAX_PATHS][MQVPN_CONFIG_IFNAME_MAX];
     int n_paths = 0;
     v = yyjson_obj_get(root, "paths");
-    if (v && json_read_string_array(v, path_buf, MQVPN_CONFIG_MAX_PATHS, &n_paths) == 0) {
+    if (v && json_read_string_array(v, (char *)path_buf, sizeof(path_buf[0]),
+                                    MQVPN_CONFIG_MAX_PATHS, &n_paths) == 0) {
         cfg->n_paths = 0;
         for (int i = 0; i < n_paths; i++) {
             size_t len = strlen(path_buf[i]);
@@ -1496,7 +1540,8 @@ mqvpn_config_load_json_filecfg(mqvpn_file_config_t *cfg, const char *json_text)
     /* "backup_paths" come after "paths", flagged as backups. */
     n_paths = 0;
     v = yyjson_obj_get(root, "backup_paths");
-    if (v && json_read_string_array(v, path_buf, MQVPN_CONFIG_MAX_PATHS, &n_paths) == 0) {
+    if (v && json_read_string_array(v, (char *)path_buf, sizeof(path_buf[0]),
+                                    MQVPN_CONFIG_MAX_PATHS, &n_paths) == 0) {
         if (!yyjson_obj_get(root, "paths")) cfg->n_paths = 0;
         for (int i = 0; i < n_paths; i++) {
             if (strlen(path_buf[i]) >= sizeof(cfg->paths[0])) {
@@ -1520,6 +1565,9 @@ mqvpn_config_load_json_filecfg(mqvpn_file_config_t *cfg, const char *json_text)
 
     v = yyjson_obj_get(root, "path_policy");
     if (v && json_read_path_policy(cfg, v) < 0) goto out;
+
+    v = yyjson_obj_get(root, "user_routes");
+    if (v && json_read_user_routes(cfg, v) < 0) goto out;
 
     rc = 0;
 out:
