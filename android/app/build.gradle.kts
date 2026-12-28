@@ -14,6 +14,12 @@ android {
         }
     }
 
+    // AGP strips the native libraries this APK packages with this module's
+    // NDK. Without a pin it looks for its bundled default, and where that is
+    // not installed (CI installs only the pinned one) it packages them
+    // unstripped. Keep in sync with sdk-native's ndkVersion.
+    ndkVersion = "30.0.16248370"
+
     // AGP embeds a Google-signed "dependency metadata" block in the APK
     // signing block by default. It is not reproducible and F-Droid rejects
     // it (its APK scanner flags an extra signing block), so keep it out.
@@ -26,8 +32,8 @@ android {
         applicationId = "org.mqvpn.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 50
-        versionName = "0.22.0"
+        versionCode = 52
+        versionName = "0.24.0"
         // arm64-v8a only: must match sdk-native's abiFilters. Adding ABIs here
         // without updating sdk-native produces APKs that crash with
         // UnsatisfiedLinkError on those ABIs (no .so packaged).
@@ -80,7 +86,7 @@ dependencies {
     implementation(project(":sdk-network"))
 
     // Compose
-    implementation(platform("androidx.compose:compose-bom:2026.11.01"))
+    implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.ui:ui-tooling-preview")
@@ -90,8 +96,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.0")
 
     // Hilt
-    implementation("com.google.dagger:hilt-android:2.60.1")
-    ksp("com.google.dagger:hilt-android-compiler:2.60.1")
+    implementation("com.google.dagger:hilt-android:2.61")
+    ksp("com.google.dagger:hilt-android-compiler:2.61")
     implementation("androidx.hilt:hilt-navigation-compose:1.4.0")
     implementation("androidx.navigation:navigation-compose:2.10.2")
 

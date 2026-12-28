@@ -40,10 +40,11 @@ include_directories(
 # LINKER_LANGUAGE CXX: BoringSSL (libssl.a) is C++ and needs clang++ for linking
 # to resolve C++ ABI symbols (__cxa_begin_catch, __gxx_personality_v0, etc.)
 # The reactor is platform code shared with the Linux host test
-# (tests/test_android_reactor); it is never part of libmqvpn.a.
+# (tests/test_mobile_reactor); it is never part of libmqvpn.a.
 add_library(mqvpn_jni SHARED
     mqvpn_jni.c
-    ${MQVPN_ROOT}/src/platform/android/reactor.c)
+    ${MQVPN_ROOT}/src/platform/mobile/reactor.c
+    ${MQVPN_ROOT}/src/platform/mobile/reactor_linux.c)
 set_target_properties(mqvpn_jni PROPERTIES LINKER_LANGUAGE CXX)
 
 target_link_libraries(mqvpn_jni
