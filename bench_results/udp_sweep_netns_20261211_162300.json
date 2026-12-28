@@ -1,0 +1,474 @@
+{
+  "test": "udp_sweep",
+  "env": "netns",
+  "timestamp": "2026-12-11T16:23:00+00:00",
+  "netem": {
+    "path_a": {
+      "delay_ms": 10,
+      "rate_mbit": 300
+    },
+    "path_b": {
+      "delay_ms": 30,
+      "rate_mbit": 80
+    }
+  },
+  "theoretical_max_mbps": 380,
+  "sweeps": [
+    {
+      "condition": "single_path",
+      "scheduler": "wlb",
+      "packet_size": 160,
+      "results": [
+        {
+          "target_mbps": 1,
+          "throughput_mbps": 1.0,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0109
+        },
+        {
+          "target_mbps": 5,
+          "throughput_mbps": 5.0,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0029
+        },
+        {
+          "target_mbps": 10,
+          "throughput_mbps": 10.0,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0015
+        },
+        {
+          "target_mbps": 20,
+          "throughput_mbps": 20.0,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0026
+        },
+        {
+          "target_mbps": 30,
+          "throughput_mbps": 30.0,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0051
+        },
+        {
+          "target_mbps": 50,
+          "throughput_mbps": 50.0,
+          "lost_percent": 0.048,
+          "jitter_ms": 0.0036
+        },
+        {
+          "target_mbps": 75,
+          "throughput_mbps": 74.99,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0022
+        },
+        {
+          "target_mbps": 100,
+          "throughput_mbps": 99.99,
+          "lost_percent": 0.0583,
+          "jitter_ms": 0.0014
+        },
+        {
+          "target_mbps": 150,
+          "throughput_mbps": 149.99,
+          "lost_percent": 0.2333,
+          "jitter_ms": 0.0018
+        },
+        {
+          "target_mbps": 200,
+          "throughput_mbps": 199.99,
+          "lost_percent": 10.9944,
+          "jitter_ms": 0.0091
+        }
+      ]
+    },
+    {
+      "condition": "multipath",
+      "scheduler": "wlb",
+      "packet_size": 160,
+      "results": [
+        {
+          "target_mbps": 1,
+          "throughput_mbps": 1.0,
+          "lost_percent": 0.0512,
+          "jitter_ms": 11.6744
+        },
+        {
+          "target_mbps": 5,
+          "throughput_mbps": 5.0,
+          "lost_percent": 0.0427,
+          "jitter_ms": 9.5902
+        },
+        {
+          "target_mbps": 10,
+          "throughput_mbps": 10.0,
+          "lost_percent": 0.0316,
+          "jitter_ms": 4.3224
+        },
+        {
+          "target_mbps": 20,
+          "throughput_mbps": 20.0,
+          "lost_percent": 0.0495,
+          "jitter_ms": 1.5967
+        },
+        {
+          "target_mbps": 30,
+          "throughput_mbps": 30.0,
+          "lost_percent": 0.0572,
+          "jitter_ms": 0.9445
+        },
+        {
+          "target_mbps": 50,
+          "throughput_mbps": 50.0,
+          "lost_percent": 0.0445,
+          "jitter_ms": 1.0122
+        },
+        {
+          "target_mbps": 75,
+          "throughput_mbps": 74.99,
+          "lost_percent": 0.0568,
+          "jitter_ms": 0.4133
+        },
+        {
+          "target_mbps": 100,
+          "throughput_mbps": 99.99,
+          "lost_percent": 0.0418,
+          "jitter_ms": 1.0036
+        },
+        {
+          "target_mbps": 150,
+          "throughput_mbps": 149.99,
+          "lost_percent": 0.0914,
+          "jitter_ms": 0.3536
+        },
+        {
+          "target_mbps": 200,
+          "throughput_mbps": 199.99,
+          "lost_percent": 1.2337,
+          "jitter_ms": 1.0628
+        }
+      ]
+    },
+    {
+      "condition": "multipath",
+      "scheduler": "minrtt",
+      "packet_size": 160,
+      "results": [
+        {
+          "target_mbps": 1,
+          "throughput_mbps": 1.0,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0099
+        },
+        {
+          "target_mbps": 5,
+          "throughput_mbps": 5.0,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0019
+        },
+        {
+          "target_mbps": 10,
+          "throughput_mbps": 10.0,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0016
+        },
+        {
+          "target_mbps": 20,
+          "throughput_mbps": 20.0,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0026
+        },
+        {
+          "target_mbps": 30,
+          "throughput_mbps": 30.0,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0045
+        },
+        {
+          "target_mbps": 50,
+          "throughput_mbps": 50.0,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0036
+        },
+        {
+          "target_mbps": 75,
+          "throughput_mbps": 74.99,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0025
+        },
+        {
+          "target_mbps": 100,
+          "throughput_mbps": 99.99,
+          "lost_percent": 0.0116,
+          "jitter_ms": 0.0035
+        },
+        {
+          "target_mbps": 150,
+          "throughput_mbps": 149.99,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0018
+        },
+        {
+          "target_mbps": 200,
+          "throughput_mbps": 199.99,
+          "lost_percent": 0.6663,
+          "jitter_ms": 0.008
+        }
+      ]
+    },
+    {
+      "condition": "single_path",
+      "scheduler": "wlb",
+      "packet_size": 1100,
+      "results": [
+        {
+          "target_mbps": 10,
+          "throughput_mbps": 10.0,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0167
+        },
+        {
+          "target_mbps": 25,
+          "throughput_mbps": 25.0,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0056
+        },
+        {
+          "target_mbps": 50,
+          "throughput_mbps": 50.0,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0047
+        },
+        {
+          "target_mbps": 75,
+          "throughput_mbps": 74.99,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.003
+        },
+        {
+          "target_mbps": 100,
+          "throughput_mbps": 99.99,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0066
+        },
+        {
+          "target_mbps": 125,
+          "throughput_mbps": 124.99,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0979
+        },
+        {
+          "target_mbps": 150,
+          "throughput_mbps": 149.99,
+          "lost_percent": 0.0649,
+          "jitter_ms": 0.0204
+        },
+        {
+          "target_mbps": 175,
+          "throughput_mbps": 174.99,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0179
+        },
+        {
+          "target_mbps": 200,
+          "throughput_mbps": 199.99,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0297
+        },
+        {
+          "target_mbps": 250,
+          "throughput_mbps": 249.98,
+          "lost_percent": 0.5224,
+          "jitter_ms": 0.0215
+        },
+        {
+          "target_mbps": 300,
+          "throughput_mbps": 299.98,
+          "lost_percent": 11.4796,
+          "jitter_ms": 0.0353
+        },
+        {
+          "target_mbps": 350,
+          "throughput_mbps": 349.97,
+          "lost_percent": 24.2367,
+          "jitter_ms": 0.0369
+        },
+        {
+          "target_mbps": 380,
+          "throughput_mbps": 379.97,
+          "lost_percent": 30.2017,
+          "jitter_ms": 0.0971
+        }
+      ]
+    },
+    {
+      "condition": "multipath",
+      "scheduler": "wlb",
+      "packet_size": 1100,
+      "results": [
+        {
+          "target_mbps": 10,
+          "throughput_mbps": 10.0,
+          "lost_percent": 0.0411,
+          "jitter_ms": 13.2362
+        },
+        {
+          "target_mbps": 25,
+          "throughput_mbps": 25.0,
+          "lost_percent": 0.0516,
+          "jitter_ms": 12.5731
+        },
+        {
+          "target_mbps": 50,
+          "throughput_mbps": 50.0,
+          "lost_percent": 0.0552,
+          "jitter_ms": 7.0075
+        },
+        {
+          "target_mbps": 75,
+          "throughput_mbps": 74.99,
+          "lost_percent": 0.0688,
+          "jitter_ms": 4.3061
+        },
+        {
+          "target_mbps": 100,
+          "throughput_mbps": 99.99,
+          "lost_percent": 0.064,
+          "jitter_ms": 3.2095
+        },
+        {
+          "target_mbps": 125,
+          "throughput_mbps": 124.99,
+          "lost_percent": 0.0582,
+          "jitter_ms": 2.6756
+        },
+        {
+          "target_mbps": 150,
+          "throughput_mbps": 149.99,
+          "lost_percent": 0.0505,
+          "jitter_ms": 2.1714
+        },
+        {
+          "target_mbps": 175,
+          "throughput_mbps": 174.99,
+          "lost_percent": 0.0453,
+          "jitter_ms": 3.235
+        },
+        {
+          "target_mbps": 200,
+          "throughput_mbps": 199.99,
+          "lost_percent": 0.0384,
+          "jitter_ms": 2.8433
+        },
+        {
+          "target_mbps": 250,
+          "throughput_mbps": 249.98,
+          "lost_percent": 0.0345,
+          "jitter_ms": 1.6736
+        },
+        {
+          "target_mbps": 300,
+          "throughput_mbps": 299.98,
+          "lost_percent": 0.1015,
+          "jitter_ms": 1.4223
+        },
+        {
+          "target_mbps": 350,
+          "throughput_mbps": 349.98,
+          "lost_percent": 2.7441,
+          "jitter_ms": 4.8677
+        },
+        {
+          "target_mbps": 380,
+          "throughput_mbps": 379.97,
+          "lost_percent": 10.9341,
+          "jitter_ms": 7.1775
+        }
+      ]
+    },
+    {
+      "condition": "multipath",
+      "scheduler": "minrtt",
+      "packet_size": 1100,
+      "results": [
+        {
+          "target_mbps": 10,
+          "throughput_mbps": 10.0,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0153
+        },
+        {
+          "target_mbps": 25,
+          "throughput_mbps": 25.0,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0075
+        },
+        {
+          "target_mbps": 50,
+          "throughput_mbps": 50.0,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0045
+        },
+        {
+          "target_mbps": 75,
+          "throughput_mbps": 74.99,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.003
+        },
+        {
+          "target_mbps": 100,
+          "throughput_mbps": 99.99,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0037
+        },
+        {
+          "target_mbps": 125,
+          "throughput_mbps": 124.99,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0306
+        },
+        {
+          "target_mbps": 150,
+          "throughput_mbps": 149.99,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.015
+        },
+        {
+          "target_mbps": 175,
+          "throughput_mbps": 174.99,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0249
+        },
+        {
+          "target_mbps": 200,
+          "throughput_mbps": 199.98,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0239
+        },
+        {
+          "target_mbps": 250,
+          "throughput_mbps": 249.98,
+          "lost_percent": 0.0,
+          "jitter_ms": 0.0586
+        },
+        {
+          "target_mbps": 300,
+          "throughput_mbps": 299.98,
+          "lost_percent": 0.001,
+          "jitter_ms": 0.0449
+        },
+        {
+          "target_mbps": 350,
+          "throughput_mbps": 349.97,
+          "lost_percent": 18.7756,
+          "jitter_ms": 0.0445
+        },
+        {
+          "target_mbps": 380,
+          "throughput_mbps": 379.97,
+          "lost_percent": 28.6329,
+          "jitter_ms": 0.065
+        }
+      ]
+    }
+  ]
+}

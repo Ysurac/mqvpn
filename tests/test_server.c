@@ -1183,6 +1183,9 @@ ipv4_set_csum(uint8_t *p)
  * before mqvpn_client_new; NULL keeps the historical insecure=1 setup. Resets
  * the server and client mock counters. ASSERT_* exits the process, so there
  * is no partial-setup cleanup path. */
+static void loopback_client_setup(loopback_t *lb, void (*tweak)(mqvpn_config_t *cfg),
+                                  const mqvpn_client_callbacks_t *cbs);
+
 static void
 loopback_setup(loopback_t *lb, void (*tweak)(mqvpn_config_t *cfg))
 {
@@ -1200,8 +1203,6 @@ loopback_setup(loopback_t *lb, void (*tweak)(mqvpn_config_t *cfg))
 
     lb->svr_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
     ASSERT_NE(lb->svr_fd, -1);
-    lb->cli_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
-    ASSERT_NE(lb->cli_fd, -1);
 
     memset(&lb->svr_addr, 0, sizeof(lb->svr_addr));
     lb->svr_addr.sin_family = AF_INET;
@@ -1211,17 +1212,8 @@ loopback_setup(loopback_t *lb, void (*tweak)(mqvpn_config_t *cfg))
     ASSERT_EQ(bind(lb->svr_fd, (struct sockaddr *)&lb->svr_addr, sizeof(lb->svr_addr)),
               0);
 
-    memset(&lb->cli_addr, 0, sizeof(lb->cli_addr));
-    lb->cli_addr.sin_family = AF_INET;
-    lb->cli_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    lb->cli_addr.sin_port = htons(0);
-    ASSERT_EQ(bind(lb->cli_fd, (struct sockaddr *)&lb->cli_addr, sizeof(lb->cli_addr)),
-              0);
-
     socklen_t alen = sizeof(lb->svr_addr);
     getsockname(lb->svr_fd, (struct sockaddr *)&lb->svr_addr, &alen);
-    alen = sizeof(lb->cli_addr);
-    getsockname(lb->cli_fd, (struct sockaddr *)&lb->cli_addr, &alen);
 
     /* Server */
     mqvpn_config_t *svr_cfg = make_server_config();
@@ -1261,6 +1253,31 @@ loopback_setup(loopback_t *lb, void (*tweak)(mqvpn_config_t *cfg))
               MQVPN_OK);
     ASSERT_EQ(mqvpn_server_start(lb->svr), MQVPN_OK);
 
+    mqvpn_client_callbacks_t cli_cbs = MQVPN_CLIENT_CALLBACKS_INIT;
+    cli_cbs.tun_output = mock_cli_tun_output;
+    cli_cbs.tunnel_config_ready = mock_cli_tunnel_ready;
+    cli_cbs.tunnel_closed = mock_cli_tunnel_closed;
+    cli_cbs.log = mock_cli_log;
+    loopback_client_setup(lb, tweak, &cli_cbs);
+}
+
+/* The client half of loopback_setup: a socket, a client with `cbs` on
+ * lb->svr (already set up), one path, connect. */
+static void
+loopback_client_setup(loopback_t *lb, void (*tweak)(mqvpn_config_t *cfg),
+                      const mqvpn_client_callbacks_t *cbs)
+{
+    lb->cli_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    ASSERT_NE(lb->cli_fd, -1);
+    memset(&lb->cli_addr, 0, sizeof(lb->cli_addr));
+    lb->cli_addr.sin_family = AF_INET;
+    lb->cli_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    lb->cli_addr.sin_port = htons(0);
+    ASSERT_EQ(bind(lb->cli_fd, (struct sockaddr *)&lb->cli_addr, sizeof(lb->cli_addr)),
+              0);
+    socklen_t alen = sizeof(lb->cli_addr);
+    getsockname(lb->cli_fd, (struct sockaddr *)&lb->cli_addr, &alen);
+
     /* Client */
     mqvpn_config_t *cli_cfg = mqvpn_config_new();
     mqvpn_config_set_server(cli_cfg, "127.0.0.1", ntohs(lb->svr_addr.sin_port));
@@ -1268,12 +1285,7 @@ loopback_setup(loopback_t *lb, void (*tweak)(mqvpn_config_t *cfg))
     mqvpn_config_set_log_level(cli_cfg, MQVPN_LOG_ERROR);
     if (tweak) tweak(cli_cfg);
 
-    mqvpn_client_callbacks_t cli_cbs = MQVPN_CLIENT_CALLBACKS_INIT;
-    cli_cbs.tun_output = mock_cli_tun_output;
-    cli_cbs.tunnel_config_ready = mock_cli_tunnel_ready;
-    cli_cbs.tunnel_closed = mock_cli_tunnel_closed;
-    cli_cbs.log = mock_cli_log;
-    lb->cli = mqvpn_client_new(cli_cfg, &cli_cbs, NULL);
+    lb->cli = mqvpn_client_new(cli_cfg, cbs, NULL);
     ASSERT_NOT_NULL(lb->cli);
     mqvpn_config_free(cli_cfg);
 
@@ -1952,6 +1964,277 @@ done_v6_packet(loopback_t *lb)
 {
     (void)lb;
     return g_cli_tun_output_called > 0 && g_tun_output_called > 0;
+}
+
+/* ── Routed mode: prefixes routed to a user's tunnel ── */
+
+static int done_never(loopback_t *lb);
+
+static void
+tweak_svr_routed_alice(mqvpn_config_t *cfg)
+{
+    ASSERT_EQ(mqvpn_config_add_user(cfg, "alice", "alice-key"), MQVPN_OK);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "192.168.50.0/24"), MQVPN_OK);
+    /* overlaps the tunnel subnet: left out, the server still starts */
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "10.0.0.0/16"), MQVPN_OK);
+}
+
+static void
+tweak_cli_alice(mqvpn_config_t *cfg)
+{
+    ASSERT_EQ(mqvpn_config_set_reconnect(cfg, 0, 0), MQVPN_OK);
+    ASSERT_EQ(mqvpn_config_set_auth_key(cfg, "alice-key"), MQVPN_OK);
+    ASSERT_EQ(mqvpn_config_set_auth_username(cfg, "alice"), MQVPN_OK);
+    ASSERT_EQ(mqvpn_config_set_routed_lan(cfg, 1), MQVPN_OK);
+}
+
+/* A 40-byte IPv4 packet (protocol 253, experimental) from src to dst. */
+static void
+routed_pkt(uint8_t *pkt, const char *src, const char *dst)
+{
+    memset(pkt, 0, 40);
+    pkt[0] = 0x45;
+    pkt[3] = 40;
+    pkt[8] = 64;
+    pkt[9] = 253;
+    ASSERT_EQ(inet_pton(AF_INET, src, pkt + 12), 1);
+    ASSERT_EQ(inet_pton(AF_INET, dst, pkt + 16), 1);
+    ipv4_set_csum(pkt);
+}
+
+static int
+done_cli_tun_output(loopback_t *lb)
+{
+    (void)lb;
+    return g_cli_tun_output_called > 0;
+}
+
+static int
+done_svr_tun_output(loopback_t *lb)
+{
+    (void)lb;
+    return g_tun_output_called > 0;
+}
+
+/* A user's LAN prefix: the server takes that source from the user's session
+ * and sends packets for the LAN to it; a source outside it stays refused. */
+TEST(server_routed_prefix_loopback)
+{
+    loopback_t lb;
+    uint8_t pkt[40];
+    g_lb_server_tweak = tweak_svr_routed_alice;
+    loopback_setup(&lb, tweak_cli_alice);
+    loopback_pump_until(&lb, done_established, 10000);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 1);
+    ASSERT_EQ(mqvpn_client_set_tun_active(lb.cli, 1, -1), MQVPN_OK);
+
+    /* Nobody sent from the LAN yet: the user's live session gets it. */
+    routed_pkt(pkt, "8.8.8.8", "192.168.50.7");
+    ASSERT_EQ(mqvpn_server_on_tun_packet(lb.svr, pkt, sizeof(pkt)), MQVPN_OK);
+    loopback_pump_until(&lb, done_cli_tun_output, 5000);
+    ASSERT_EQ(g_cli_tun_output_called, 1);
+
+    /* The client's LAN is accepted as a source... */
+    routed_pkt(pkt, "192.168.50.7", "8.8.8.8");
+    ASSERT_EQ(mqvpn_client_on_tun_packet(lb.cli, pkt, sizeof(pkt)), MQVPN_OK);
+    loopback_pump_until(&lb, done_svr_tun_output, 5000);
+    ASSERT_EQ(g_tun_output_called, 1);
+
+    /* ...an address outside it is not, and the server has no route back. */
+    routed_pkt(pkt, "192.168.51.7", "8.8.8.8");
+    ASSERT_EQ(mqvpn_client_on_tun_packet(lb.cli, pkt, sizeof(pkt)), MQVPN_OK);
+    routed_pkt(pkt, "8.8.8.8", "192.168.51.7");
+    ASSERT_EQ(mqvpn_server_on_tun_packet(lb.svr, pkt, sizeof(pkt)), MQVPN_OK);
+    routed_pkt(pkt, "8.8.8.8", "10.0.1.7"); /* the refused 10.0.0.0/16 */
+    ASSERT_EQ(mqvpn_server_on_tun_packet(lb.svr, pkt, sizeof(pkt)), MQVPN_OK);
+    loopback_pump_until(&lb, done_never, 300);
+    ASSERT_EQ(g_tun_output_called, 1);
+    ASSERT_EQ(g_cli_tun_output_called, 1);
+
+    /* Routes removed at runtime: the LAN is a spoofed source again. */
+    ASSERT_EQ(mqvpn_server_set_user_routes(lb.svr, "alice", NULL, 0), MQVPN_OK);
+    routed_pkt(pkt, "192.168.50.7", "8.8.8.8");
+    ASSERT_EQ(mqvpn_client_on_tun_packet(lb.cli, pkt, sizeof(pkt)), MQVPN_OK);
+    routed_pkt(pkt, "8.8.8.8", "192.168.50.7");
+    ASSERT_EQ(mqvpn_server_on_tun_packet(lb.svr, pkt, sizeof(pkt)), MQVPN_OK);
+    loopback_pump_until(&lb, done_never, 300);
+    ASSERT_EQ(g_tun_output_called, 1);
+    ASSERT_EQ(g_cli_tun_output_called, 1);
+
+    loopback_teardown(&lb);
+    g_lb_server_tweak = NULL;
+}
+
+/* Two routers of an HA pair: alice and bob route the same LAN. */
+static void
+tweak_svr_routed_pair(mqvpn_config_t *cfg)
+{
+    ASSERT_EQ(mqvpn_config_add_user(cfg, "alice", "alice-key"), MQVPN_OK);
+    ASSERT_EQ(mqvpn_config_add_user(cfg, "bob", "bob-key"), MQVPN_OK);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "192.168.50.0/24"), MQVPN_OK);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "bob", "192.168.50.0/24"), MQVPN_OK);
+}
+
+static void
+tweak_cli_bob(mqvpn_config_t *cfg)
+{
+    ASSERT_EQ(mqvpn_config_set_reconnect(cfg, 0, 0), MQVPN_OK);
+    ASSERT_EQ(mqvpn_config_set_auth_key(cfg, "bob-key"), MQVPN_OK);
+    ASSERT_EQ(mqvpn_config_set_auth_username(cfg, "bob"), MQVPN_OK);
+    ASSERT_EQ(mqvpn_config_set_routed_lan(cfg, 1), MQVPN_OK);
+}
+
+static int g_bob_ready, g_bob_tun_output;
+
+static void
+bob_tun_output(const uint8_t *pkt, size_t len, void *user_ctx)
+{
+    (void)pkt;
+    (void)len;
+    (void)user_ctx;
+    g_bob_tun_output++;
+}
+
+static void
+bob_tunnel_ready(const mqvpn_tunnel_info_t *info, void *user_ctx)
+{
+    (void)info;
+    (void)user_ctx;
+    g_bob_ready++;
+}
+
+/* Pumps the server and both clients until done() or max_ms. */
+static void
+pump_pair(loopback_t *a, loopback_t *b, int (*done)(void), int max_ms)
+{
+    for (int elapsed = 0; elapsed < max_ms && !done(); elapsed += 5) {
+        mqvpn_bind_posix_server_drain(a->svr_tctx, a->svr, 64);
+        mqvpn_bind_posix_path_drain(a->cli_tctx, a->cli, a->path_h, 64);
+        mqvpn_bind_posix_path_drain(b->cli_tctx, b->cli, b->path_h, 64);
+        mqvpn_server_tick(a->svr);
+        mqvpn_client_tick(a->cli);
+        mqvpn_client_tick(b->cli);
+        struct pollfd pfds[3] = {
+            {.fd = a->svr_fd, .events = POLLIN},
+            {.fd = a->cli_fd, .events = POLLIN},
+            {.fd = b->cli_fd, .events = POLLIN},
+        };
+        poll(pfds, 3, 5);
+    }
+}
+
+static int
+pair_up(void)
+{
+    return g_cli_tunnel_ready_called > 0 && g_bob_ready > 0;
+}
+static int g_pair_want_alice, g_pair_want_bob, g_pair_want_svr;
+static int
+pair_counts(void)
+{
+    return g_cli_tun_output_called >= g_pair_want_alice &&
+           g_bob_tun_output >= g_pair_want_bob && g_tun_output_called >= g_pair_want_svr;
+}
+static int
+pair_never(void)
+{
+    return 0;
+}
+
+/* The LAN follows the router that sent from it last, and goes back to the
+ * other one when that router's user is gone. */
+TEST(server_routed_prefix_follows_last_sender)
+{
+    loopback_t a, b;
+    uint8_t pkt[40];
+    g_bob_ready = g_bob_tun_output = 0;
+    g_lb_server_tweak = tweak_svr_routed_pair;
+    loopback_setup(&a, tweak_cli_alice);
+    b = a;
+    mqvpn_client_callbacks_t cbs = MQVPN_CLIENT_CALLBACKS_INIT;
+    cbs.tun_output = bob_tun_output;
+    cbs.tunnel_config_ready = bob_tunnel_ready;
+    loopback_client_setup(&b, tweak_cli_bob, &cbs);
+    pump_pair(&a, &b, pair_up, 10000);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 1);
+    ASSERT_EQ(g_bob_ready, 1);
+    ASSERT_EQ(mqvpn_client_set_tun_active(a.cli, 1, -1), MQVPN_OK);
+    ASSERT_EQ(mqvpn_client_set_tun_active(b.cli, 1, -1), MQVPN_OK);
+
+    /* alice's router sends from the LAN: the LAN is hers. */
+    routed_pkt(pkt, "192.168.50.7", "8.8.8.8");
+    ASSERT_EQ(mqvpn_client_on_tun_packet(a.cli, pkt, sizeof(pkt)), MQVPN_OK);
+    g_pair_want_svr = 1;
+    g_pair_want_alice = g_pair_want_bob = 0;
+    pump_pair(&a, &b, pair_counts, 5000);
+    routed_pkt(pkt, "8.8.8.8", "192.168.50.7");
+    ASSERT_EQ(mqvpn_server_on_tun_packet(a.svr, pkt, sizeof(pkt)), MQVPN_OK);
+    g_pair_want_alice = 1;
+    pump_pair(&a, &b, pair_counts, 5000);
+    ASSERT_EQ(g_cli_tun_output_called, 1);
+    ASSERT_EQ(g_bob_tun_output, 0);
+
+    /* Failover: bob's router sends from it, the LAN moves to bob. */
+    routed_pkt(pkt, "192.168.50.8", "8.8.8.8");
+    ASSERT_EQ(mqvpn_client_on_tun_packet(b.cli, pkt, sizeof(pkt)), MQVPN_OK);
+    g_pair_want_svr = 2;
+    pump_pair(&a, &b, pair_counts, 5000);
+    ASSERT_EQ(g_tun_output_called, 2);
+    routed_pkt(pkt, "8.8.8.8", "192.168.50.7");
+    ASSERT_EQ(mqvpn_server_on_tun_packet(a.svr, pkt, sizeof(pkt)), MQVPN_OK);
+    g_pair_want_bob = 1;
+    pump_pair(&a, &b, pair_counts, 5000);
+    ASSERT_EQ(g_bob_tun_output, 1);
+    ASSERT_EQ(g_cli_tun_output_called, 1);
+
+    /* bob's user is gone: back to alice's session, which sent from it before. */
+    ASSERT_EQ(mqvpn_server_remove_user(a.svr, "bob"), MQVPN_OK);
+    pump_pair(&a, &b, pair_never, 200);
+    routed_pkt(pkt, "8.8.8.8", "192.168.50.7");
+    ASSERT_EQ(mqvpn_server_on_tun_packet(a.svr, pkt, sizeof(pkt)), MQVPN_OK);
+    g_pair_want_alice = 2;
+    pump_pair(&a, &b, pair_counts, 5000);
+    ASSERT_EQ(g_cli_tun_output_called, 2);
+    ASSERT_EQ(g_bob_tun_output, 1);
+
+    mqvpn_client_destroy(b.cli);
+    close(b.cli_fd);
+    loopback_teardown(&a);
+    g_lb_server_tweak = NULL;
+}
+
+TEST(server_set_user_routes_checks)
+{
+    mqvpn_config_t *cfg = make_server_config();
+    ASSERT_EQ(mqvpn_config_add_user(cfg, "alice", "alice-key"), MQVPN_OK);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "0.0.0.0/0"), MQVPN_ERR_INVALID_ARG);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "10.1.0.0/7"), MQVPN_ERR_INVALID_ARG);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "::/8"), MQVPN_ERR_INVALID_ARG);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "192.168.1.0/33"), MQVPN_ERR_INVALID_ARG);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "192.168.1.0/"), MQVPN_ERR_INVALID_ARG);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "lan"), MQVPN_ERR_INVALID_ARG);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "", "192.168.1.0/24"), MQVPN_ERR_INVALID_ARG);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "fd00:1::/64"), MQVPN_OK);
+    ASSERT_EQ(mqvpn_config_add_user_route(cfg, "alice", "fd00:1::/64"), MQVPN_OK);
+    mqvpn_server_callbacks_t cbs = MQVPN_SERVER_CALLBACKS_INIT;
+    cbs.tun_output = mock_tun_output;
+    cbs.tunnel_config_ready = mock_tunnel_config_ready;
+    mqvpn_server_t *s = mqvpn_server_new(cfg, &cbs, NULL);
+    mqvpn_config_free(cfg);
+    ASSERT_NOT_NULL(s);
+
+    const char *ok[] = {"192.168.1.0/24", "192.168.1.9/24", "fd00:2::/64"};
+    ASSERT_EQ(mqvpn_server_set_user_routes(s, "alice", ok, 3), MQVPN_OK);
+    ASSERT_EQ(mqvpn_server_set_user_routes(s, "bob", ok, 1), MQVPN_ERR_INVALID_ARG);
+    const char *pool[] = {"192.168.2.0/24", "10.0.0.128/25"};
+    ASSERT_EQ(mqvpn_server_set_user_routes(s, "alice", pool, 2), MQVPN_ERR_INVALID_ARG);
+    const char *bad[] = {"192.168.2.0/24", NULL};
+    ASSERT_EQ(mqvpn_server_set_user_routes(s, "alice", bad, 2), MQVPN_ERR_INVALID_ARG);
+    ASSERT_EQ(mqvpn_server_set_user_routes(s, "alice", NULL, 1), MQVPN_ERR_INVALID_ARG);
+    ASSERT_EQ(mqvpn_server_set_user_routes(s, "alice", NULL, 0), MQVPN_OK);
+    ASSERT_EQ(mqvpn_server_remove_user(s, "alice"), MQVPN_OK);
+    ASSERT_EQ(mqvpn_server_set_user_routes(s, "alice", ok, 1), MQVPN_ERR_INVALID_ARG);
+    mqvpn_server_destroy(s);
 }
 
 TEST(client_path_mtu_v6_minimum)
@@ -4696,6 +4979,419 @@ TEST(server_status_lists_live_paths_after_path_churn)
     status_churn_stop(&f);
 }
 
+/* ── Path IDs: the client reconnects only once the server stops granting ──
+ *
+ * Every remove/add of a path (a WAN that failed and came back) takes a new
+ * path ID, closed paths keep theirs until the connection ends, and the
+ * server grants more on PATHS_BLOCKED (8 at a time) only up to its lifetime
+ * cap (max_path_id_grant_max_value, 128). Past the cap the re-added path can
+ * never be created on this connection, so the client must reconnect for it
+ * to join a new one; while a grant is merely on its way it must not. */
+
+static int g_path_ids_left_log = 0;
+
+static void
+path_ids_log(mqvpn_log_level_t level, const char *msg, void *user_ctx)
+{
+    (void)level;
+    (void)user_ctx;
+    if (msg && strstr(msg, "no path ID left on this connection")) g_path_ids_left_log++;
+}
+
+/* Remove the second path as a platform does when its network goes away:
+ * PATH_ABANDON, close the socket, report the release. */
+static void
+status_churn_remove_path(status_churn_t *f)
+{
+    ASSERT_EQ(mqvpn_client_remove_path(f->cli, f->ph[1]), MQVPN_OK);
+    close(f->cli_fd[1]);
+    ASSERT_EQ(mqvpn_client_on_platform_path_released(f->cli, f->ph[1]), MQVPN_OK);
+    f->cli_tctx[1] = NULL;
+    f->cli_fd[1] = -1;
+}
+
+/* Server and client (reconnect after 1 s) with the given initial maximum
+ * path ID on both ends, two loopback paths, tunnel up, both paths ACTIVE. */
+static void
+status_churn_setup(status_churn_t *f, uint64_t init_max_path_id)
+{
+    reset_mocks();
+    g_client_connected_called = 0;
+    g_client_disconnected_called = 0;
+    g_cli_tunnel_ready_called = 0;
+    g_path_ids_left_log = 0;
+    memset(f, 0, sizeof(*f));
+    /* All of them: a 0 left here polls stdin, which /dev/null keeps readable. */
+    for (int k = 0; k < STATUS_CHURN_MAX_PATHS; k++)
+        f->cli_fd[k] = -1;
+
+    f->svr_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    ASSERT_NE(f->svr_fd, -1);
+    struct sockaddr_in svr_addr;
+    memset(&svr_addr, 0, sizeof(svr_addr));
+    svr_addr.sin_family = AF_INET;
+    svr_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ASSERT_EQ(bind(f->svr_fd, (struct sockaddr *)&svr_addr, sizeof(svr_addr)), 0);
+    socklen_t alen = sizeof(svr_addr);
+    getsockname(f->svr_fd, (struct sockaddr *)&svr_addr, &alen);
+
+    mqvpn_config_t *svr_cfg = make_server_config();
+    mqvpn_config_set_multipath(svr_cfg, 1);
+    ASSERT_EQ(mqvpn_config_set_init_max_path_id(svr_cfg, init_max_path_id), MQVPN_OK);
+    mqvpn_server_callbacks_t svr_cbs = MQVPN_SERVER_CALLBACKS_INIT;
+    svr_cbs.tun_output = mock_tun_output;
+    svr_cbs.tunnel_config_ready = mock_tunnel_config_ready;
+    svr_cbs.on_client_connected = mock_on_client_connected;
+    svr_cbs.on_client_disconnected = mock_on_client_disconnected;
+    f->svr = mqvpn_server_new(svr_cfg, &svr_cbs, NULL);
+    ASSERT_NOT_NULL(f->svr);
+    mqvpn_config_free(svr_cfg);
+    mqvpn_bind_posix_opts_t svr_bopts = {0};
+    svr_bopts.struct_size = sizeof(svr_bopts);
+    svr_bopts.socket_buf_bytes = -1;
+    ASSERT_EQ(mqvpn_bind_posix_server_new(f->svr_fd, &svr_bopts, &f->svr_tctx), MQVPN_OK);
+    ASSERT_EQ(mqvpn_server_set_transport(f->svr, mqvpn_bind_posix_server_ops(),
+                                         f->svr_tctx, (struct sockaddr *)&svr_addr,
+                                         sizeof(svr_addr)),
+              MQVPN_OK);
+    ASSERT_EQ(mqvpn_server_start(f->svr), MQVPN_OK);
+
+    mqvpn_config_t *cli_cfg = mqvpn_config_new();
+    mqvpn_config_set_server(cli_cfg, "127.0.0.1", ntohs(svr_addr.sin_port));
+    mqvpn_config_set_insecure(cli_cfg, 1);
+    mqvpn_config_set_multipath(cli_cfg, 1);
+    ASSERT_EQ(mqvpn_config_set_init_max_path_id(cli_cfg, init_max_path_id), MQVPN_OK);
+    mqvpn_config_set_reconnect(cli_cfg, 1, 1);
+    mqvpn_config_set_log_level(cli_cfg, MQVPN_LOG_WARN);
+    mqvpn_client_callbacks_t cli_cbs = MQVPN_CLIENT_CALLBACKS_INIT;
+    cli_cbs.tun_output = mock_cli_tun_output;
+    cli_cbs.tunnel_config_ready = mock_cli_tunnel_ready;
+    cli_cbs.log = path_ids_log;
+    f->cli = mqvpn_client_new(cli_cfg, &cli_cbs, NULL);
+    ASSERT_NOT_NULL(f->cli);
+    mqvpn_config_free(cli_cfg);
+
+    status_churn_open_path(f, 0);
+    status_churn_open_path(f, 1);
+    mqvpn_client_set_server_addr(f->cli, (struct sockaddr *)&svr_addr, sizeof(svr_addr));
+    ASSERT_EQ(mqvpn_client_connect(f->cli), MQVPN_OK);
+    for (int elapsed = 0; elapsed < 15000 && g_cli_tunnel_ready_called == 0;
+         elapsed += 20)
+        status_churn_pump(f, 20);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 1);
+    mqvpn_client_set_tun_active(f->cli, 1, -1);
+    ASSERT_EQ(status_churn_pump_until_active(f, 2, 15000), 1);
+}
+
+static void
+status_churn_teardown(status_churn_t *f)
+{
+    mqvpn_client_destroy(f->cli);
+    mqvpn_server_destroy(f->svr);
+    close(f->svr_fd);
+    for (int k = 0; k < 2; k++)
+        if (f->cli_fd[k] >= 0) close(f->cli_fd[k]);
+}
+
+/* Past the server's cap: the path, tried once more 15 s after the first
+ * refusal, is refused again, the client reconnects, and the path joins the
+ * new connection. Both ends start at 128 path IDs so the cap is reached
+ * without grant round trips. */
+TEST(client_reconnects_when_path_ids_run_out)
+{
+    status_churn_t f;
+    status_churn_setup(&f, 128);
+
+    int cycles = 0;
+    for (; cycles < 200; cycles++) {
+        status_churn_remove_path(&f);
+        status_churn_open_path(&f, 1);
+        /* No path ID left: the path stays out (it would be up within ms). */
+        if (!status_churn_pump_until_active(&f, 2, 2000)) break;
+    }
+    /* Paths 0 and 1 plus one ID per cycle: the cycle that found none. */
+    ASSERT_EQ(cycles, 127);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 1);
+
+    /* No grant comes: the path is refused again 15 s later, the client
+     * reconnects, and the tunnel comes up again; the platform then brings
+     * the TUN up as after any connect. */
+    for (int elapsed = 0; elapsed < 30000 && g_cli_tunnel_ready_called < 2; elapsed += 20)
+        status_churn_pump(&f, 20);
+    ASSERT_EQ(g_path_ids_left_log, 1);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 2);
+    mqvpn_client_set_tun_active(f.cli, 1, -1);
+    ASSERT_EQ(status_churn_pump_until_active(&f, 2, 15000), 1);
+
+    status_churn_teardown(&f);
+}
+
+/* Not at the cap: a refusal only asks for a grant, the path is created as
+ * soon as the grant makes a path ID usable, and the connection stays. Both
+ * ends start at the default 8 IDs, so from the 8th re-creation on the cycles
+ * below run on granted IDs. */
+TEST(client_keeps_connection_while_path_ids_are_granted)
+{
+    status_churn_t f;
+    status_churn_setup(&f, 0);
+
+    for (int cycle = 0; cycle < 20; cycle++) {
+        status_churn_remove_path(&f);
+        status_churn_open_path(&f, 1);
+        ASSERT_EQ(status_churn_pump_until_active(&f, 2, 2000), 1);
+    }
+    ASSERT_EQ(g_path_ids_left_log, 0);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 1);
+
+    status_churn_teardown(&f);
+}
+
+/* A grant that loss or an outage holds up for seconds, but less than 15 s:
+ * the path is created when it comes, and the connection stays. */
+TEST(client_keeps_connection_while_a_grant_is_late)
+{
+    status_churn_t f;
+    status_churn_setup(&f, 0);
+
+    /* IDs 2..8 go to the first seven re-creations; the eighth finds none. */
+    for (int cycle = 0; cycle < 7; cycle++) {
+        status_churn_remove_path(&f);
+        status_churn_open_path(&f, 1);
+        ASSERT_EQ(status_churn_pump_until_active(&f, 2, 2000), 1);
+    }
+    status_churn_remove_path(&f);
+    status_churn_open_path(&f, 1);
+
+    /* The server does not run for 9 s: the PATHS_BLOCKED waits in its
+     * socket. */
+    uint64_t refused_us = mqvpn_clock_us();
+    while (mqvpn_clock_us() - refused_us < 9000000) {
+        drain_and_tick2(NULL, NULL, f.cli, f.cli_tctx, f.ph);
+        struct pollfd pfds[2] = {
+            {.fd = f.cli_fd[0], .events = POLLIN},
+            {.fd = f.cli_fd[1], .events = POLLIN},
+        };
+        poll(pfds, 2, 10);
+    }
+    ASSERT_EQ(g_path_ids_left_log, 0);
+    ASSERT_EQ(count_active_paths(f.cli), 1);
+
+    /* It runs again and grants; the path is created. */
+    ASSERT_EQ(status_churn_pump_until_active(&f, 2, 15000), 1);
+    ASSERT_EQ(g_path_ids_left_log, 0);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 1);
+
+    status_churn_teardown(&f);
+}
+
+/* Past the cap, a refused path that goes away before the 15 s are up: no
+ * path waits for a path ID, so the connection stays, and when the network
+ * comes back its refusal starts a new wait instead of reconnecting at once. */
+TEST(client_forgets_a_refusal_when_no_path_waits)
+{
+    status_churn_t f;
+    status_churn_setup(&f, 128);
+
+    int cycles = 0;
+    for (; cycles < 200; cycles++) {
+        status_churn_remove_path(&f);
+        status_churn_open_path(&f, 1);
+        if (!status_churn_pump_until_active(&f, 2, 2000)) break;
+    }
+    ASSERT_EQ(cycles, 127);
+    status_churn_remove_path(&f);
+
+    uint64_t removed_us = mqvpn_clock_us();
+    while (mqvpn_clock_us() - removed_us < 16000000)
+        status_churn_pump(&f, 100);
+    ASSERT_EQ(g_path_ids_left_log, 0);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 1);
+
+    status_churn_open_path(&f, 1);
+    uint64_t readded_us = mqvpn_clock_us();
+    while (mqvpn_clock_us() - readded_us < 3000000)
+        status_churn_pump(&f, 100);
+    ASSERT_EQ(g_path_ids_left_log, 0);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 1);
+    ASSERT_EQ(count_active_paths(f.cli), 1);
+
+    status_churn_teardown(&f);
+}
+
+/* Past the cap, a refused path on its retry timer, as a path whose creation
+ * failed otherwise would be: its retries are refused too, and the one 15 s
+ * after the first refusal makes the client reconnect. */
+TEST(client_reconnects_when_a_retrying_path_runs_out_of_path_ids)
+{
+    status_churn_t f;
+    status_churn_setup(&f, 128);
+
+    int cycles = 0;
+    for (; cycles < 200; cycles++) {
+        status_churn_remove_path(&f);
+        status_churn_open_path(&f, 1);
+        if (!status_churn_pump_until_active(&f, 2, 2000)) break;
+    }
+    ASSERT_EQ(cycles, 127);
+    ASSERT_EQ(
+        mqvpn_client_apply_path_activation_failure(f.cli, f.ph[1], mqvpn_clock_us()), 0);
+
+    for (int elapsed = 0; elapsed < 30000 && g_cli_tunnel_ready_called < 2; elapsed += 20)
+        status_churn_pump(&f, 20);
+    ASSERT_EQ(g_path_ids_left_log, 1);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 2);
+    mqvpn_client_set_tun_active(f.cli, 1, -1);
+    ASSERT_EQ(status_churn_pump_until_active(&f, 2, 15000), 1);
+
+    status_churn_teardown(&f);
+}
+
+/* Past the cap, with the live path's network gone too (its sends fail), the
+ * CONNECTION_CLOSE the watchdog asks for cannot be sent: the connection ends
+ * at once instead of waiting for its idle timeout, and the client reconnects. */
+TEST(client_reconnects_when_path_ids_run_out_and_its_close_cannot_be_sent)
+{
+    status_churn_t f;
+    status_churn_setup(&f, 128);
+
+    int cycles = 0;
+    for (; cycles < 200; cycles++) {
+        status_churn_remove_path(&f);
+        status_churn_open_path(&f, 1);
+        if (!status_churn_pump_until_active(&f, 2, 2000)) break;
+    }
+    ASSERT_EQ(cycles, 127);
+
+    /* Path 0's socket now fails every send to the IPv4 server (ENETUNREACH). */
+    int dead = socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    ASSERT_NE(dead, -1);
+    int v6only = 1;
+    ASSERT_EQ(setsockopt(dead, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only)), 0);
+    ASSERT_EQ(dup2(dead, f.cli_fd[0]), f.cli_fd[0]);
+    close(dead);
+
+    for (int elapsed = 0; elapsed < 30000 && g_path_ids_left_log == 0; elapsed += 20)
+        status_churn_pump(&f, 20);
+    ASSERT_EQ(g_path_ids_left_log, 1);
+    for (int elapsed = 0;
+         elapsed < 1000 && mqvpn_client_get_state(f.cli) != MQVPN_STATE_RECONNECTING;
+         elapsed += 20)
+        status_churn_pump(&f, 20);
+    ASSERT_EQ(mqvpn_client_get_state(f.cli), MQVPN_STATE_RECONNECTING);
+
+    status_churn_teardown(&f);
+}
+
+/* Past the cap, a refusal 15 s after the first one marks the connection, and
+ * the path is removed before the client ticks again: no refused path waits
+ * any more, so the watchdog closes nothing. */
+TEST(client_keeps_connection_when_the_refused_path_goes_before_the_watchdog)
+{
+    status_churn_t f;
+    status_churn_setup(&f, 128);
+
+    int cycles = 0;
+    for (; cycles < 200; cycles++) {
+        status_churn_remove_path(&f);
+        status_churn_open_path(&f, 1);
+        if (!status_churn_pump_until_active(&f, 2, 2000)) break;
+    }
+    ASSERT_EQ(cycles, 127);
+    /* The refused path waits on its retry timer, its first retry pushed a
+     * minute out, so nothing tries it before the reactivation below. */
+    uint64_t refused_us = mqvpn_clock_us();
+    ASSERT_EQ(
+        mqvpn_client_apply_path_activation_failure(f.cli, f.ph[1], refused_us + 60000000),
+        0);
+    while (mqvpn_clock_us() - refused_us < 16000000)
+        status_churn_pump(&f, 100);
+    ASSERT_EQ(g_path_ids_left_log, 0);
+
+    ASSERT_EQ(mqvpn_client_reactivate_path(f.cli, f.ph[1]), MQVPN_ERR_ENGINE);
+    status_churn_remove_path(&f);
+
+    uint64_t removed_us = mqvpn_clock_us();
+    while (mqvpn_clock_us() - removed_us < 3000000)
+        status_churn_pump(&f, 100);
+    ASSERT_EQ(g_path_ids_left_log, 0);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 1);
+    ASSERT_EQ(count_active_paths(f.cli), 1);
+
+    status_churn_teardown(&f);
+}
+
+/* Past the cap, a refused path removed and added back before the client ticks
+ * again, as a platform does when a network flaps: the refusal of the path
+ * added back starts a wait of its own, so the connection is not closed when
+ * the old wait would have run out a few seconds later. */
+TEST(client_gives_a_path_added_back_before_the_next_tick_its_own_wait)
+{
+    status_churn_t f;
+    status_churn_setup(&f, 128);
+
+    int cycles = 0;
+    for (; cycles < 200; cycles++) {
+        status_churn_remove_path(&f);
+        status_churn_open_path(&f, 1);
+        if (!status_churn_pump_until_active(&f, 2, 2000)) break;
+    }
+    ASSERT_EQ(cycles, 127);
+    /* The refusal came about 2 s ago; stay clear of its 15 s. */
+    uint64_t start_us = mqvpn_clock_us();
+    while (mqvpn_clock_us() - start_us < 11000000)
+        status_churn_pump(&f, 100);
+    ASSERT_EQ(g_path_ids_left_log, 0);
+
+    status_churn_remove_path(&f);
+    status_churn_open_path(&f, 1);
+
+    uint64_t readded_us = mqvpn_clock_us();
+    while (mqvpn_clock_us() - readded_us < 6000000)
+        status_churn_pump(&f, 100);
+    ASSERT_EQ(g_path_ids_left_log, 0);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 1);
+    ASSERT_EQ(count_active_paths(f.cli), 1);
+
+    status_churn_teardown(&f);
+}
+
+/* Past the cap, a refusal 15 s after the first one marks the connection, and
+ * xquic reports a usable path ID before the client ticks again: the server
+ * has granted after all, the wait ends, and the connection stays. */
+TEST(client_keeps_connection_when_a_path_id_turns_usable_before_the_watchdog)
+{
+    status_churn_t f;
+    status_churn_setup(&f, 128);
+
+    int cycles = 0;
+    for (; cycles < 200; cycles++) {
+        status_churn_remove_path(&f);
+        status_churn_open_path(&f, 1);
+        if (!status_churn_pump_until_active(&f, 2, 2000)) break;
+    }
+    ASSERT_EQ(cycles, 127);
+    /* As in client_keeps_connection_when_the_refused_path_goes_before_the_watchdog:
+     * the path waits on its retry timer, nothing tries it before the call
+     * below. */
+    uint64_t refused_us = mqvpn_clock_us();
+    ASSERT_EQ(
+        mqvpn_client_apply_path_activation_failure(f.cli, f.ph[1], refused_us + 60000000),
+        0);
+    while (mqvpn_clock_us() - refused_us < 16000000)
+        status_churn_pump(&f, 100);
+    ASSERT_EQ(g_path_ids_left_log, 0);
+
+    ASSERT_EQ(mqvpn_client_reactivate_path(f.cli, f.ph[1]), MQVPN_ERR_ENGINE);
+    mqvpn_client_test_ready_to_create_path(f.cli);
+
+    uint64_t ready_us = mqvpn_clock_us();
+    while (mqvpn_clock_us() - ready_us < 3000000)
+        status_churn_pump(&f, 100);
+    ASSERT_EQ(g_path_ids_left_log, 0);
+    ASSERT_EQ(g_cli_tunnel_ready_called, 1);
+
+    status_churn_teardown(&f);
+}
 /* mp0rta/mqvpn#517: with 3 or more paths, the paths after the second came
  * up only at their 5 s retry. The first ready_to_create_path notify
  * activated every PENDING slot while xquic had a path ID for the first one
@@ -5061,6 +5757,9 @@ TEST(remove_last_user_keeps_auth_required)
     loopback_t lb;
     lb_connect(&lb, srv_alice50_bob, cli_key_ka);
     ASSERT_EQ(mqvpn_server_remove_user(lb.svr, "alice"), MQVPN_OK);
+    /* The removed user's session ends at once; its connection closes later. */
+    ASSERT_EQ(ev_count('D'), 1);
+    ASSERT_EQ(mqvpn_server_get_n_clients(lb.svr), 0);
     ASSERT_EQ(mqvpn_server_remove_user(lb.svr, "bob"), MQVPN_OK);
 
     fx_cli_t v = fx_lb_view(&lb);
@@ -5069,9 +5768,6 @@ TEST(remove_last_user_keeps_auth_required)
     fx_cli_t *cl[] = {&stranger, &v};
     fx_pump(&lb, cl, 2, done_ready, &stranger, 1500);
     ASSERT_EQ(stranger.ready, 0);
-    /* The removed user's connection closes asynchronously: wait for it. */
-    ev_want_t gone = {'D', 1};
-    fx_pump(&lb, cl, 2, done_ev, &gone, 10000);
     ASSERT_EQ(mqvpn_server_get_n_clients(lb.svr), 0);
 
     ASSERT_EQ(mqvpn_server_add_user(lb.svr, "carol", "kc"), MQVPN_OK);
@@ -5183,6 +5879,59 @@ TEST(remove_then_reassign_while_old_conn_lingers)
     loopback_teardown(&lb);
 }
 
+/* xquic keeps a closed connection for 3×PTO; the session must not wait for it. */
+TEST(client_close_ends_session_before_teardown)
+{
+    loopback_t lb;
+    lb_connect(&lb, srv_alice50_bob, cli_key_ka);
+    fx_cli_t v = fx_lb_view(&lb);
+    fx_cli_t *cl[] = {&v};
+    mqvpn_client_disconnect(lb.cli);
+    ev_want_t gone = {'D', 1};
+    fx_pump(&lb, cl, 1, done_ev, &gone, 5000);
+    ASSERT_EQ(ev_count('D'), 1);
+    ASSERT_EQ(ev_count('X'), 0);
+    ASSERT_EQ(mqvpn_server_get_n_clients(lb.svr), 0);
+
+    ev_want_t x1 = {'X', 1};
+    fx_pump(&lb, cl, 1, done_ev, &x1, 5000);
+    ASSERT_EQ(ev_count('X'), 1);
+    ASSERT_EQ(ev_count('D'), 1);
+    loopback_teardown(&lb);
+}
+
+static uint8_t g_tun_pkt[40];
+static int g_tun_rc;
+
+/* Feeds the client one TUN packet per round, until it refuses one. */
+static int
+done_tun_refused(loopback_t *lb)
+{
+    g_tun_rc = mqvpn_client_on_tun_packet(lb->cli, g_tun_pkt, sizeof(g_tun_pkt));
+    return g_tun_rc != MQVPN_OK;
+}
+
+/* Closed by the server: the client stops sending while xquic drains it.
+ * shortcut: a 3×PTO stall inside one pump round ends the drain unseen and fails
+ * the count check; hold the clock (mqvpn_clock_test_sources) if it ever flakes. */
+TEST(server_close_stops_client_sends)
+{
+    loopback_t lb;
+    lb_connect(&lb, srv_alice50_bob, cli_key_ka);
+    fx_inner_pkt(g_tun_pkt, g_cli_tunnel_info.assigned_ip, (const uint8_t[]){8, 8, 8, 8});
+    ASSERT_EQ(mqvpn_client_on_tun_packet(lb.cli, g_tun_pkt, sizeof(g_tun_pkt)), MQVPN_OK);
+
+    ASSERT_EQ(mqvpn_server_remove_user(lb.svr, "alice"), MQVPN_OK);
+    loopback_pump_until(&lb, done_tun_refused, 5000);
+    ASSERT_EQ(g_tun_rc, MQVPN_ERR_INVALID_ARG); /* MQVPN_ERR_ENGINE if xquic saw it */
+    ASSERT_EQ(g_cli_tunnel_closed_count, 0);    /* while closing, not after teardown */
+
+    loopback_pump_until(&lb, done_client_closed, 5000);
+    /* not PROTOCOL: tunnel_ok stays set while closing */
+    ASSERT_EQ(g_cli_tunnel_closed_reason, MQVPN_ERR_CLOSED);
+    loopback_teardown(&lb);
+}
+
 TEST(add_user_ip_rejects_without_side_effects)
 {
     mqvpn_server_t *s = fx_plain_server(srv_alice50_bob);
@@ -5289,6 +6038,9 @@ main(void)
     run_server_client_info_bytes_tx_is_sent_bytes();
     run_server_path_mtu_negotiated();
     run_client_path_mtu_v6_minimum();
+    run_server_routed_prefix_loopback();
+    run_server_set_user_routes_checks();
+    run_server_routed_prefix_follows_last_sender();
     run_server_reorder_mtu_only_when_negotiated();
     run_server_runtime_added_path_not_stuck_pending();
     run_client_backup_path_validates_into_standby();
@@ -5343,6 +6095,15 @@ main(void)
 
     run_server_status_lists_live_paths_after_path_churn();
     run_client_four_paths_active_without_retry_wait();
+    run_client_reconnects_when_path_ids_run_out();
+    run_client_keeps_connection_while_path_ids_are_granted();
+    run_client_keeps_connection_while_a_grant_is_late();
+    run_client_forgets_a_refusal_when_no_path_waits();
+    run_client_reconnects_when_a_retrying_path_runs_out_of_path_ids();
+    run_client_reconnects_when_path_ids_run_out_and_its_close_cannot_be_sent();
+    run_client_keeps_connection_when_the_refused_path_goes_before_the_watchdog();
+    run_client_gives_a_path_added_back_before_the_next_tick_its_own_wait();
+    run_client_keeps_connection_when_a_path_id_turns_usable_before_the_watchdog();
 
     run_server_new_rejects_fixed_ip_outside_pool();
     run_fixed_ip_assigned();
@@ -5353,6 +6114,8 @@ main(void)
     run_runtime_reserve_evicts_occupant();
     run_runtime_reserve_change_two_sessions();
     run_remove_then_reassign_while_old_conn_lingers();
+    run_client_close_ends_session_before_teardown();
+    run_server_close_stops_client_sends();
     run_add_user_ip_rejects_without_side_effects();
     run_remove_user_frees_reservation();
 
