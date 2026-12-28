@@ -49,6 +49,11 @@ else
     CMAKE_GEN="Unix Makefiles"
 fi
 
+# The NDK the build trees below were configured with: CMake keeps the
+# compilers it found first, and the BoringSSL and xquic archives are reused
+# as they are, so a tree built with another NDK starts over.
+NDK_REVISION="$(sed -n 's/^Pkg\.Revision *= *//p' "${NDK_ROOT}/source.properties" 2>/dev/null || true)"
+
 XQUIC_DIR="${PROJECT_ROOT}/third_party/xquic"
 BORINGSSL_DIR="${XQUIC_DIR}/third_party/boringssl"
 source "${PROJECT_ROOT}/scripts/bssl_build_guard.sh"
@@ -65,7 +70,13 @@ for ABI in $ABIS; do
     echo "━━━ Building for $ABI ━━━"
     BUILD_DIR="${PROJECT_ROOT}/build-android/${ABI}"
     PREBUILT_DIR="${PREBUILT_BASE}/${ABI}"
+    if [[ -d "$BUILD_DIR" ]] \
+       && [[ "$(cat "${BUILD_DIR}/ndk-revision" 2>/dev/null || true)" != "$NDK_REVISION" ]]; then
+        echo "  Existing build was configured with another NDK — wiping"
+        rm -rf "$BUILD_DIR"
+    fi
     mkdir -p "$BUILD_DIR" "$PREBUILT_DIR"
+    printf '%s\n' "$NDK_REVISION" > "${BUILD_DIR}/ndk-revision"
 
     # ── 1. BoringSSL ──
     BSSL_BUILD="${BUILD_DIR}/boringssl"
@@ -73,12 +84,23 @@ for ABI in $ABIS; do
     # previous pin satisfy the check below and the bump never builds at all
     # (bssl_build_guard.sh). A wiped dir falls through to a fresh build.
     bssl_guard_build_dir "$BORINGSSL_DIR" "$BSSL_BUILD"
+    # A build configured by an older checkout of this script, without the ASM
+    # path mapping below, would keep the build directory in libcrypto.a.
+    if [[ -f "${BSSL_BUILD}/CMakeCache.txt" ]] \
+       && ! grep -q "^CMAKE_ASM_FLAGS:STRING=.*-ffile-prefix-map=" "${BSSL_BUILD}/CMakeCache.txt"; then
+        echo "  [1/3] Existing BoringSSL build lacks the ASM path mapping — wiping"
+        rm -rf "$BSSL_BUILD"
+    fi
     if [[ ! -f "${BSSL_BUILD}/libssl.a" ]] && [[ ! -f "${BSSL_BUILD}/ssl/libssl.a" ]]; then
         echo "  [1/3] Building BoringSSL..."
         mkdir -p "$BSSL_BUILD"
+        # CMAKE_ASM_FLAGS too: BoringSSL's assembly is compiled as ASM, which
+        # the C and C++ flags do not reach, and its debug info would keep the
+        # build directory.
         cmake -S "$BORINGSSL_DIR" -B "$BSSL_BUILD" \
             -DCMAKE_C_FLAGS="-ffile-prefix-map=$PROJECT_ROOT=/mqvpn" \
             -DCMAKE_CXX_FLAGS="-ffile-prefix-map=$PROJECT_ROOT=/mqvpn" \
+            -DCMAKE_ASM_FLAGS="-ffile-prefix-map=$PROJECT_ROOT=/mqvpn" \
             -DCMAKE_TOOLCHAIN_FILE="$NDK_CMAKE" \
             -DANDROID_ABI="$ABI" \
             -DANDROID_NATIVE_API_LEVEL="$API_LEVEL" \

@@ -1,10 +1,12 @@
-# ハイブリッドモード（TCP レーン）
+# TCP boost
+
+アプリで **TCP boost** と表示される機能は、設定ファイルの `[Hybrid]` セクションで設定します。実装上はハイブリッドモードとも呼ばれます。
 
 ハイブリッドモードは内側 TCP 接続をクライアント上でローカル終端し（組み込みの [lwIP](https://savannah.nongnu.org/projects/lwip/) スタックを使用）、datagram の CONNECT-IP パスの代わりに専用の HTTP/3 リクエスト**ストリーム**で中継します。
 
-ハイブリッドモードが必要なのは、素のマルチパスがフローの datagram を複数パスに分散し、単一の内側 TCP フローがパス間の並び替わり（reordering）をロスと解釈して送信を絞ってしまうためです。TCP ストリームレーンはこの内側 TCP のエンドツーエンド前提を外し、QUIC のストリーム層が順序を復元するため、**単一の TCP フローでも全パスの帯域を集約できます**。ベンチマークでは 2×100 Mbps のボンドで単一 `iperf3` フローが 96 Mbps（raw）から約 187 Mbps（hybrid）に向上しています。[ベンチマーク](../benchmarks/#ハイブリッド-tcp-レーン集約-v0-9-0)を参照してください。
+ハイブリッドモードが必要なのは、素のマルチパスがフローの datagram を複数パスに分散し、単一の内側 TCP フローがパス間の並び替わり（reordering）をロスと解釈して送信を絞ってしまうためです。TCP ストリームレーンはこの内側 TCP のエンドツーエンド前提を外し、QUIC のストリーム層が順序を復元するため、**単一の TCP フローでも全パスの帯域を集約できます**。ベンチマークでは 2×100 Mbps のボンドで単一 `iperf3` フローが 90 Mbps（raw）から約 183 Mbps（hybrid）に向上しています。[ベンチマーク](../benchmarks/#ハイブリッド-tcp-レーン集約-v0-23-0)を参照してください。
 
-トレードオフはフローあたりの小さなオーバーヘッド（ローカル TCP 終端 + ストリームフレーミング）と、中継フローの TCP ハンドシェイクに応答するのが最終的な宛先ではなくサーバになる点です。
+トレードオフはフローあたりの小さなオーバーヘッド（ローカル TCP 終端 + ストリームフレーミング）と、中継フローの TCP ハンドシェイクに応答するのが最終的な宛先ではなくクライアント自身になる点です。サーバが宛先への接続に失敗した場合、アプリには後からリセットとして伝わります。
 
 ## パケットの分類
 
@@ -28,7 +30,7 @@ classifier (per packet: protocol + Tcp mode + carve-outs for the tunnel subnet a
 
 ## 有効化
 
-ハイブリッドモードは**デフォルト無効**で、既存のデプロイメントの挙動は変わりません。両側で有効化する必要があります。install.sh が生成するサーバ設定では、最初から有効になっています。
+ハイブリッドモードは**デフォルト無効**で、既存のデプロイメントの挙動は変わりません。両側で有効化する必要があります。install.sh が生成するサーバ設定では、最初から有効になっています。サーバ側で有効になっていない場合、TCP レーンに乗る TCP 接続はすべてリセットされます。このときクライアントのログに `server does not serve TCP boost` と出て、[`mqvpnctl --json status`](./mqvpnctl) の `negotiated` に `"hybrid": "refused"` と表示されます。
 
 ### サーバ
 
@@ -73,16 +75,16 @@ EgressDeny = 203.0.113.0/24
 
 ## モニタリング
 
-control API の `get_stats` がレーンのランタイムカウンタをクライアント・サーバ両方で公開します: `tcp_flows_active`、`tcp_flows_total`、`tcp_flows_rejected`、およびレーン別パケットカウンタ（`pkts_lane_*`）。フィールドの意味は [docs/control-api.md §5.4](https://github.com/mp0rta/mqvpn/blob/main/docs/control-api.md) を参照してください。
+クライアントでは `mqvpnctl stats hybrid` またはクライアント管理 API の `stats.hybrid` を使います。サーバでは control API の `get_stats` で TCP フローのカウンタ（`tcp_flows_active`、`tcp_flows_total`、`tcp_flows_rejected`）を確認できます。レーン別パケットカウンタ（`pkts_lane_*`）はクライアント側の分類を数えるもので、サーバでは常に 0 です。フィールドの意味は [docs/control-api.md §5.4](https://github.com/mqvpn/mqvpn/blob/main/docs/control-api.md) を参照してください。
 
 ## iOS ビルド
 
 iOS ビルド（`ios/build-ios.sh`）では、iOS Network Extension のメモリ上限に収めるため、lwIP のフットプリントを削減した構成（`MQVPN_LWIP_IOS_PROFILE` ビルドフラグ: 他プロファイルの 512 KiB ウィンドウに対し約 256 KiB、フロー上限 64）でレーンをコンパイルします。Android ビルドは専用プロファイル（desktop と同じウィンドウ + 512 pcb プール = 256 フロー上限）を使用します。desktop / router ビルドは 8192 pcb プールで 4096 フロー上限です。このプロファイルは [`[Advanced] RecvRateLimit`](./configuration#advanced) とセットで使います。小さくした lwIP のウィンドウが内側の TCP のメモリを抑え、`RecvRateLimit` が QUIC 接続の保持する受信データ（最大 16 MiB に TCP 接続 1 本あたり 68 KiB を足した量）を抑えるので、iOS クライアントは両方を設定します。どのクライアントでもサーバでも、受信側が読まなくなった TCP 接続は送信側を止めるので、未読データが際限なくたまることはありません。予算計算と実測値の詳細は
-[docs/hybrid_h2_memory_budget.md §5](https://github.com/mp0rta/mqvpn/blob/main/docs/hybrid_h2_memory_budget.md) を参照してください。
+[docs/hybrid_h2_memory_budget.md §5](https://github.com/mqvpn/mqvpn/blob/main/docs/hybrid_h2_memory_budget.md) を参照してください。
 
 ## 既知の制限
 
 - **プライベート宛先への TCP には明示的な `EgressAllow` が必要です。** クライアントはサーバの ACL を参照できないため、サーバの egress `connect()` が試行される前に lwIP が内側 SYN にローカルで応答します。ACL による拒否は即時の接続拒否ではなく、後からの RST としてアプリケーションに現れます。
-- **`/24` より広いクライアントアドレスプールでは、クライアント間の VPN 内 TCP が拒否されることがあります。** クライアントが TCP レーンから除外するのは、自分自身の `/24`（と接続先のサーバアドレス）だけです。より広いプールを使う場合はプールをカバーする `EgressAllow` を追加してください（この構成ではサーバが起動時に警告をログします）。
+- **`/24` より広いクライアントアドレスプールでは、クライアント間の VPN 内 TCP が拒否されることがあります。** クライアントが TCP レーンから除外するのは、自分自身の `/24`（と接続先のサーバアドレス）だけです。より広いプールを使う場合は、プールを `/24` 以下に狭めるか、接続を開始するクライアントで `Tcp = raw` を指定してください。`EgressAllow` では解決できません。サーバは `EgressAllow` を見る前にトンネルサブネット宛てを拒否するためです（この構成ではサーバが起動時に警告をログします）。
 - lwIP が配送できない一部の IPv6 形式（v4-mapped、マルチキャスト、未指定送信元）は TCP レーンではなく raw レーンにルーティングされます。
 - **接続先のサーバアドレスへの TCP は通常のトンネル経路を通ります。** TCP レーンを使わないので、同時に複数の回線を使うことはなく、サーバ側の `EgressAllow` でも変わりません。

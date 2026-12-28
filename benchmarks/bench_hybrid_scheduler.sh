@@ -4,10 +4,12 @@
 #
 # bench_hybrid_scheduler.sh — Hybrid TCP-lane on/off × scheduler benchmark.
 #
-# Measures mqvpn v0.9.0 hybrid mode (TCP STREAM lane: client-side lwIP
-# termination ↔ server-side egress relay) against the plain CONNECT-IP tunnel
-# (raw IP over DATAGRAM), for the MinRTT and WLB multipath schedulers, over a
-# symmetric 2-path link, sweeping the iperf3 parallel-stream count P.
+# Measures mqvpn hybrid mode (TCP STREAM lane: client-side lwIP termination ↔
+# server-side egress relay) against the plain CONNECT-IP tunnel (raw IP over
+# DATAGRAM), for the MinRTT and WLB multipath schedulers, over a 2-path link
+# (symmetric by default, see NETEM_HI), sweeping the iperf3 parallel-stream
+# count P. A third arm, single, is the same measurement over path A alone
+# without hybrid: the baseline that shows what bonding adds.
 #
 # Topology (built on benchmarks/bench_env_setup.sh — the same env the hybrid
 # e2e test test_e2e_hybrid_h2.sh uses, so the STREAM lane actually engages):
@@ -34,7 +36,9 @@
 #     else status=NO_LANE.
 #   - both paths carried load: get_status per-path bytes_tx+bytes_rx; the
 #     lighter path <5% of the total → status=1PATH.
-# Only VPN_FAIL / ZERO_BW / NO_LANE reps are excluded from the mean; 1PATH and
+#   - single arm: get_status reports exactly one path, else
+#     status=NOT_SINGLE.
+# Only VPN_FAIL / ZERO_BW / NO_LANE / NOT_SINGLE reps are excluded from the mean; 1PATH and
 # NO_PATHDATA carry a valid throughput and are counted but flagged (minrtt
 # legitimately single-paths a single flow at low P — that is a finding, not a
 # failure).
@@ -44,6 +48,7 @@
 # Usage: sudo [MQVPN=/path/to/mqvpn] ./bench_hybrid_scheduler.sh
 # Env:   REPEAT=3 PVALUES="1 2 4 8 16" SCHEDULERS="minrtt wlb"
 #        NETEM="delay 25ms rate 100mbit limit 2000" DURATION=15 CTRL_PORT=9097
+#        NETEM_HI=<netem of path B; default: the same as NETEM>
 #
 # ── Design notes (empirically validated) ────────────────────────────────────
 # Two earlier attempts failed the "did the lane actually engage" check; both
@@ -137,6 +142,15 @@ try: print(json.load(sys.stdin).get('tcp_flows_total',0))
 except Exception: print(0)"
 }
 
+# server_path_count <ctrl_port> — number of paths the server sees for the
+# client ("0" if unavailable). Query while server alive.
+server_path_count() {
+    bench_query_control "$1" get_status | python3 -c "
+import sys, json
+try: print(len(json.load(sys.stdin)['clients'][0]['paths']))
+except Exception: print(0)"
+}
+
 # perpath_bytes <ctrl_port> — server-side per-path load (tx+rx), ascending, as
 # "lo hi"; empty string if unavailable / <2 paths. Query while server alive.
 perpath_bytes() {
@@ -158,12 +172,14 @@ _stats() {
 
 # ── one cell (all reps) ─────────────────────────────────────────────────────
 
-# run_cell <scheduler> <hybrid:on|off> <P>
+# run_cell <scheduler> <hybrid:single|off|on> <P>
 run_cell() {
     local sched="$1" hybrid="$2" P="$3"
     local key="${sched}_${hybrid}_P${P}"
     BENCH_SCHEDULER="$sched"
     local cfg=""; [ "$hybrid" = "on" ] && cfg="--config $INI_ON"
+    local paths="--path $(bench_path_veth_client 0)"
+    if [ "$hybrid" != "single" ]; then paths="$paths --path $(bench_path_veth_client 1)"; fi
 
     local rep
     for rep in $(seq 1 "$REPEAT"); do
@@ -174,26 +190,37 @@ run_cell() {
         # signal comes from the server API, not the client's 30s [STATUS] line).
         local slog; slog="$(mktemp)"
         if ! bench_start_vpn_server "--control-port $CTRL_PORT $cfg" "$slog" >/dev/null 2>&1 \
-           || ! bench_start_vpn_client "--path $(bench_path_veth_client 0) --path $(bench_path_veth_client 1) $cfg" "${CLIENT_LOG:+${CLIENT_LOG}.${key}.rep${rep}}" >/dev/null 2>&1 \
+           || ! bench_start_vpn_client "$paths $cfg" "${CLIENT_LOG:+${CLIENT_LOG}.${key}.rep${rep}}" >/dev/null 2>&1 \
            || ! bench_wait_tunnel 25 >/dev/null 2>&1; then
             echo "VPN_FAIL"; { echo "      ── server log tail ──"; tail -5 "$slog"; } >&2
             echo "${sched},${hybrid},${P},${rep},,,,,VPN_FAIL" >>"$CSV"
             bench_stop_vpn >/dev/null 2>&1; rm -f "$slog"; continue
         fi
-        bench_wait_for_n_paths 2 20 "$CTRL_PORT" >/dev/null 2>&1 || true
+        if [ "$hybrid" != "single" ]; then
+            bench_wait_for_n_paths 2 20 "$CTRL_PORT" >/dev/null 2>&1 || true
+        fi
 
         local bw; bw="$(run_iperf_p "$TARGET" "$DURATION" "$P")"
         # Query server counters while it is still alive.
         local flows_total; flows_total="$(server_tcp_flows_total "$CTRL_PORT")"
-        local plo phi; read -r plo phi <<<"$(perpath_bytes "$CTRL_PORT")"
+        local plo="" phi="" npaths=""
+        if [ "$hybrid" = "single" ]; then
+            npaths="$(server_path_count "$CTRL_PORT")"
+        else
+            read -r plo phi <<<"$(perpath_bytes "$CTRL_PORT")"
+        fi
         bench_stop_vpn >/dev/null 2>&1; rm -f "$slog"
 
-        # Status precedence: ZERO_BW > NO_LANE > NO_PATHDATA > 1PATH > OK.
+        # Status precedence: ZERO_BW > NOT_SINGLE > NO_LANE > NO_PATHDATA > 1PATH > OK.
+        # NOT_SINGLE (the single arm came up with other than one path) is not
+        # the baseline it claims to be → excluded from the mean.
         # NO_LANE (hybrid on but the server opened no egress TCP flow) means the
         # "on" run actually rode RAW → excluded from the mean.
         local status="OK"
         if ! awk -v b="$bw" 'BEGIN{exit !(b+0>0)}'; then
             status="ZERO_BW"
+        elif [ "$hybrid" = "single" ]; then
+            if [ "$npaths" != "1" ]; then status="NOT_SINGLE"; fi
         elif [ "$hybrid" = "on" ] && [ "${flows_total:-0}" = "0" ]; then
             status="NO_LANE"
         elif [ -z "${plo:-}" ] || [ -z "${phi:-}" ]; then
@@ -236,7 +263,7 @@ ip netns exec "$NS_SERVER" ip addr add "${TARGET}/32" dev lo
 bench_apply_netem "$NETEM" "${NETEM_HI:-$NETEM}" || { echo "FATAL: tc netem apply failed" >&2; exit 1; }
 
 for sched in $SCHEDULERS; do
-    for hybrid in off on; do
+    for hybrid in single off on; do
         echo ""
         echo "━━━ scheduler=${sched}  hybrid=${hybrid} ━━━"
         for P in $PVALUES; do
@@ -252,25 +279,27 @@ echo "================================================================"
 echo "  Results — receiver throughput (Mbps), mean of valid reps"
 echo "================================================================"
 echo ""
-printf "  %-6s │ %-2s │ %-22s │ %-22s │ %-5s │ %s\n" \
-    "sched" "P" "hyb=off  mean(min-max) n" "hyb=on   mean(min-max) n" "gain" "sp o/n"
-echo "  ───────┼────┼────────────────────────┼────────────────────────┼───────┼──────"
+printf "  %-6s │ %-2s │ %-22s │ %-22s │ %-22s │ %-5s │ %s\n" \
+    "sched" "P" "single   mean(min-max) n" "hyb=off  mean(min-max) n" "hyb=on   mean(min-max) n" "gain" "sp o/n"
+printf '  %s\n' "$(printf '─%.0s' $(seq 1 104))"
 for sched in $SCHEDULERS; do
     for P in $PVALUES; do
+        read -r sm sl sh sn <<<"$(_stats "${R_BW[${sched}_single_P${P}]:-}")"
         read -r om onl oh no <<<"$(_stats "${R_BW[${sched}_off_P${P}]:-}")"
         read -r nm onn nh nn <<<"$(_stats "${R_BW[${sched}_on_P${P}]:-}")"
         gain="-"
         if [[ "$om" =~ ^[0-9] ]] && [[ "$nm" =~ ^[0-9] ]]; then
             gain=$(awk "BEGIN{ if($om>0) printf \"%+.0f%%\", ($nm/$om-1)*100; else print \"-\" }")
         fi
-        printf "  %-6s │ %-2s │ %6s (%5s-%5s) %d │ %6s (%5s-%5s) %d │ %-5s │ %d/%d\n" \
-            "$sched" "$P" "$om" "$onl" "$oh" "$no" "$nm" "$onn" "$nh" "$nn" "$gain" \
+        printf "  %-6s │ %-2s │ %6s (%5s-%5s) %d │ %6s (%5s-%5s) %d │ %6s (%5s-%5s) %d │ %-5s │ %d/%d\n" \
+            "$sched" "$P" "$sm" "$sl" "$sh" "$sn" "$om" "$onl" "$oh" "$no" "$nm" "$onn" "$nh" "$nn" "$gain" \
             "${R_SP[${sched}_off_P${P}]:-0}" "${R_SP[${sched}_on_P${P}]:-0}"
     done
-    echo "  ───────┼────┼────────────────────────┼────────────────────────┼───────┼──────"
+    printf '  %s\n' "$(printf '─%.0s' $(seq 1 104))"
 done
 echo ""
-echo "  n = valid reps of ${REPEAT} (VPN_FAIL / ZERO_BW / NO_LANE excluded; see CSV)."
+echo "  single = path A alone, no hybrid: what one link gives."
+echo "  n = valid reps of ${REPEAT} (VPN_FAIL / ZERO_BW / NO_LANE / NOT_SINGLE excluded; see CSV)."
 echo "  sp o/n = reps that used a single path (off/on), counted not excluded —"
 echo "     expected for minrtt at low P: a single flow does not stripe across paths."
 echo "  gain% is the intended hybrid A/B, NOT pure lane efficiency: the RAW (off)"
