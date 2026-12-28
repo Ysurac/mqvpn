@@ -150,7 +150,7 @@ The file must be strict JSON (RFC 8259): no comments, no trailing commas, and ke
 
 The `[Interface]` and `[Multipath]` keys these examples leave out are also
 top-level keys in JSON: `mtu` (`MTU`), `path_mtu` (`PathMTU`), `pmtud`
-(`PMTUD`), `manage_routes` (`ManageRoutes`), `init_max_path_id`
+(`PMTUD`), `routed_lan` (`RoutedLan`), `manage_routes` (`ManageRoutes`), `init_max_path_id`
 (`InitMaxPathId`), `bbr2_fast_convergence` (`Bbr2FastConvergence`),
 `bbr2_rttvar_compensation` (`Bbr2RttvarCompensation`), `reinjection`
 (`Reinjection`), `reinjection_srtt_factor_pct` (`ReinjectionSrttFactorPct`),
@@ -207,7 +207,7 @@ sudo mqvpn --config /etc/mqvpn/server.json
 | `TunName` | TUN device name. On Windows a name containing `"` is refused | `mqvpn0` |
 | `DNS` | DNS servers (comma-separated, client only, up to 4), as IPv4 or IPv6 addresses. With a host name, the client does not start. On Windows mqvpn also adds a name resolution policy (NRPT) rule so that every DNS query goes to these servers and none to other network adapters' servers; the rule is removed when mqvpn exits, and one left behind by a crashed mqvpn is removed at its next start (or at reboot). | — |
 | `LogLevel` | Log level (`debug`, `info`, `warn`, `error`) | `info` |
-| `KillSwitch` | Block traffic outside the VPN tunnel (client only). Active from startup until the process exits, including while disconnected or reconnecting and after the connection is given up (`Reconnect = false`). Always blocks IPv6 outside the tunnel too, even when the tunnel carries IPv4 only; DHCP and IPv6 neighbor discovery stay allowed. Also stops applications that bind to a specific network adapter from bypassing the tunnel. With the kill switch on, re-resolving a server host name during a reconnect only works if the DNS resolver is reachable while blocked; otherwise the previously resolved address is kept. It blocks only this computer's own outgoing traffic, not traffic it passes on for other devices, so it is not meant for a router. If another program rewrites the firewall (for example a firewall reload), the block is gone until the client next connects or reconnects. With `[ClientManagement] Persistent`, the block ends with each connection and nothing is blocked while the client is not connected. The Linux client needs both `iptables` and `ip6tables` and does not start if it cannot set up the block (`ip6tables` is not needed on a system whose kernel has no IPv6 support). | `false` |
+| `KillSwitch` | Block traffic outside the VPN tunnel (client only). On Linux it is active from startup until the process exits, including while disconnected or reconnecting and after the connection is given up (`Reconnect = false`). On macOS and Windows it starts with the first connection and holds while the client is reconnecting. Always blocks IPv6 outside the tunnel too, even when the tunnel carries IPv4 only; DHCP and IPv6 neighbor discovery stay allowed. Also stops applications that bind to a specific network adapter from bypassing the tunnel. With the kill switch on, re-resolving a server host name during a reconnect only works if the DNS resolver is reachable while blocked; otherwise the previously resolved address is kept. It blocks only this computer's own outgoing traffic, not traffic it passes on for other devices, so it is not meant for a router. For as long as the block is up, the computer also stops answering connections from its own network, such as SSH from the LAN. If another program rewrites the firewall (for example a firewall reload), the block is gone until the client next connects or reconnects. With `[ClientManagement] Persistent`, the block ends with each connection and nothing is blocked while the client is not connected. The Linux client needs both `iptables` and `ip6tables` and does not start if it cannot set up the block (`ip6tables` is not needed on a system whose kernel has no IPv6 support). | `false` |
 | `Reconnect` | Enable automatic reconnection (client only) | `true` |
 | `ReconnectInterval` | Wait in seconds before the first reconnection attempt (client only). Each further failed attempt doubles the wait, up to 60 seconds; values above 60 act as 60. The wait starts again from this value after a successful connection. | `5` |
 | `StatusInterval` | Seconds between the `[STATUS]` lines the client logs at `info` level (connection and per-path counters). `0` turns them off. | `30` |
@@ -217,6 +217,7 @@ sudo mqvpn --config /etc/mqvpn/server.json
 | `MTU` | TUN MTU (1280–9000). Client: cap — if the negotiated MTU is lower, the negotiated value is used. Server: sets the TUN MTU directly. | auto (client ~1382 negotiated, server 1382) |
 | `PathMTU` | Largest IP packet the network between client and server carries without fragmenting (1280–9000). mqvpn sizes its QUIC packets to fit, assuming an IPv6 header so the value is safe for IPv4 too. Each end tells the other a value below 1500, so a client's smaller value also limits what the server sends it. See [Using a larger tunnel MTU](#using-a-larger-tunnel-mtu). | `0` (1400-byte packets) |
 | `PMTUD` | Discover the path MTU instead of trusting a fixed size. Packets start small and grow while larger probes get through; `PathMTU`, when set, is the upper limit. Both ends must enable it. See [Discovering the path MTU](#discovering-the-path-mtu). | `false` |
+| `RoutedLan` | Client only. Also send packets whose source is not the tunnel address, such as the LAN of a router that routes it through the tunnel without NAT. The server accepts only the prefixes it routes to the user (`user_routes`). | `false` |
 
 Give `Subnet` and `Subnet6` as network addresses (`10.0.0.0/24`, `2001:db8:1::/112`). An address that is not the start of its network is used as given, not rounded down: the server takes the next address and clients the ones after it, so the whole pool is shifted. For IPv6, a shifted pool that no longer fits in the prefix is refused at startup; for IPv4 the pool is cut short at the prefix's last host (with a warning), so fewer client addresses are available.
 
@@ -274,7 +275,7 @@ Enables the [Control API](#control-api), in both client and server mode. Disable
 | `AllowClientScheduler` | Server only (`allow_client_scheduler` in JSON, or pass `--allow-client-scheduler`). When `true`, a client that asks for a scheduler gets it for its own connection's download direction; other clients keep the server's `Scheduler`. The request is not applied, and the connection keeps the scheduler it already has (at first, the server's `Scheduler`), when the client asks for `backup_fec`, when the server's `Scheduler` is `backup_fec`, when the same connection already changed its scheduler once, or when the connection already uses more than one path. | `false` |
 | `RequestServerScheduler` | Client only (`request_server_scheduler` in JSON, or pass `--request-server-scheduler`). When `true`, the client asks the server to use this client's `Scheduler` for its download direction too. Setting `Scheduler` alone still affects only the upload direction, as before. Takes effect only on servers with `AllowClientScheduler = true`. | `false` |
 | `CC` (alias `CongestionControl`) | Congestion control algorithm: `bbr2`, `bbr`, `cubic`, `new_reno`, `copa`, `unlimited` or `none` | `bbr2` |
-| `Path` | Network interface to bind (repeatable, client only, up to 8) | Default interface |
+| `Path` | Network interface to bind (repeatable, client only, up to 8) | Default interface on Linux; required on Windows |
 | `BackupPath` | Failover interface (repeatable, client only; `backup_paths` in JSON, or pass `--backup-path`). Like `Path`, but it is brought up in standby and carries no traffic while a `Path` interface works; it takes over when every `Path` is down or failing. Exceptions: `redundant` also sends its copies over it, `backup_fec` sends its repair data over it, and `backup` may also use it while the `Path` interfaces are slow or overloaded. With no `BackupPath`, under `backup_fec` or `Scheduler = failover` every path after the first is a backup. See [Failover](./multipath#failover). | — |
 | `Fec` / `FecEnable` | Enable forward error correction (needs an FEC-enabled build) | `false` |
 | `FecScheme` | FEC scheme: `galois_calculation`, `packet_mask`, `reed_solomon` or `xor` | `reed_solomon` |
@@ -308,7 +309,7 @@ Older configs may set `ReinjectionControl` (JSON `reinjection_control`) to true,
 
 A flow-aware reorder buffer for inner UDP traffic. It targets a single inner connection (e.g. inner QUIC) that is itself spread across multiple paths by mqvpn's multipath aggregation: by holding briefly out-of-order datagrams and delivering them in order, it reduces the reordering the inner endpoint sees. Disabled by default (`Enabled = false`); when off the section has no effect and packets are forwarded unchanged. It only takes effect when both the server and the client set `Enabled = true`; the client log then shows `peer advertised mqvpn-reorder`. Both ends must also run a version that uses the same Reorder format; when they differ, the tunnel still works, without reordering.
 
-> **Scope:** the reorder buffer applies to **inner UDP flows only. Inner TCP is not handled by the reorder buffer.** For inner TCP, enable hybrid mode ([`[Hybrid]`](#hybrid) below) instead — the QUIC stream layer restores ordering.
+> **Scope:** the reorder buffer applies to **inner UDP flows only. Inner TCP is not handled by the reorder buffer.** For inner TCP, enable TCP boost ([`[Hybrid]`](#hybrid) below) instead — the QUIC stream layer restores ordering.
 
 | Key | Description | Default |
 |-----|-------------|---------|
@@ -373,7 +374,7 @@ The same works in JSON. The `reorder` object uses snake_case keys mapping 1:1 to
 
 ### Profile presets
 
-Each profile carries an empirically-tuned `(MaxWaitMs, CapPackets)` preset. The values were chosen from a multipath `netem` sweep across 16 link environments — full methodology and per-environment data are in the [reorder-only multipath report](https://github.com/mp0rta/mqvpn/blob/main/docs/report/2026-06-18-reorder-only-datagram-multipath-connect-ip-en.md):
+Each profile carries an empirically-tuned `(MaxWaitMs, CapPackets)` preset. The values were chosen from a multipath `netem` sweep across 16 link environments — full methodology and per-environment data are in the [reorder-only multipath report](https://github.com/mqvpn/mqvpn/blob/main/docs/report/2026-06-18-reorder-only-datagram-multipath-connect-ip-en.md):
 
 | Profile | `MaxWaitMs` | `CapPackets` | Notes |
 |---------|------------:|-------------:|-------|
@@ -411,7 +412,7 @@ Reorder is **off by default** and is meant to be opt-in only within its useful r
 
 ### `[Hybrid]`
 
-Terminates inner TCP locally and relays it over an HTTP/3 request stream so a single TCP flow can aggregate multiple paths. Disabled by default. See [Hybrid Mode](./hybrid-mode) for the lane diagram, egress ACL semantics, and known limitations.
+Configures TCP boost: it terminates inner TCP locally and relays it over an HTTP/3 request stream so a single TCP flow can aggregate multiple paths. Disabled by default. See [TCP boost](./hybrid-mode) for the lane diagram, egress ACL semantics, and known limitations.
 
 | Key | Description | Applies to | Default |
 |-----|-------------|------------|---------|
@@ -464,13 +465,13 @@ In JSON, the section is a `"hybrid"` object with snake_case keys (`enabled`, `tc
 > on the server host itself, even with no `EgressAllow`/`EgressDeny`
 > configured — a safety default against a compromised client using the server
 > as an internal-network pivot. Details are in
-> [Hybrid Mode → Server-side egress ACL](./hybrid-mode#server-side-egress-acl).
+> [TCP boost → Server-side egress ACL](./hybrid-mode#server-side-egress-acl).
 
 ### `[Advanced]`
 
 | Key | Description | Default |
 |-----|-------------|---------|
-| `RecvRateLimit` | Limits how much received data the client keeps in memory, given as a rate in bytes/sec. It is meant for memory-constrained devices (mobile clients set it internally); leave `0` otherwise. It affects only TCP connections carried in [hybrid mode](./hybrid-mode); other tunnel traffic is not slowed. Each of those TCP connections gets roughly a quarter of this rate, so a single download is slower than the rate, while several together can use all of it. In return, up to three connections whose application stops reading do not block the others. With more, every TCP connection in hybrid mode can stall until the stalled ones are closed or time out (`TcpIdleTimeoutSec`). Client-side only — the server ignores it (a server-side cap would throttle client upload). Maximum `10000000000` (10 GB/s); larger values are rejected with a warning and the key falls back to `0` | `0` (off) |
+| `RecvRateLimit` | Limits how much received data the client keeps in memory, given as a rate in bytes/sec. It is meant for memory-constrained devices (mobile clients set it internally); leave `0` otherwise. It affects only TCP connections carried by [TCP boost](./hybrid-mode); other tunnel traffic is not slowed. Each of those TCP connections gets roughly a quarter of this rate, so a single download is slower than the rate, while several together can use all of it. In return, up to three connections whose application stops reading do not block the others. With more, every TCP connection carried by TCP boost can stall until the stalled ones are closed or time out (`TcpIdleTimeoutSec`). Client-side only — the server ignores it (a server-side cap would throttle client upload). Maximum `10000000000` (10 GB/s); larger values are rejected with a warning and the key falls back to `0` | `0` (off) |
 | `UdpGso` | Batches UDP sends with kernel GSO for lower CPU use at high throughput. Automatically falls back to regular batched sends on kernels without support (< 4.18). Linux and Android only; no effect elsewhere. Set to `false` to restore the previous per-packet send path | `true` |
 | `UdpGro` | Lets the kernel hand over received packets in batches, lowering CPU use at high throughput. Automatically falls back to one-at-a-time receives on kernels without support (< 5.0). Linux only; no effect elsewhere. Set to `false` to restore the previous receive path | `true` |
 | `TunOffload` | Lets the kernel hand large batches of traffic to the tunnel interface in one read; mqvpn splits them, lowering CPU use at high throughput. Automatically falls back to one packet per read when the kernel does not support it. Linux only; no effect elsewhere. Set to `false` to restore the previous tunnel interface | `true` |
@@ -509,7 +510,9 @@ JSON configs are flat (except the `reorder`, `hybrid` and `advanced` objects abo
 | `[Multipath]` `InitMaxPathId`, `Reinjection`, `ReinjectionSrttFactorPct`, `ReinjectionHardDeadlineMs`, `ReinjectionDeadlineLowerBoundMs` | `init_max_path_id`, `reinjection`, `reinjection_srtt_factor_pct`, `reinjection_hard_deadline_ms`, `reinjection_deadline_lower_bound_ms` |
 | `[Multipath]` `Fec` / `FecEnable`, `FecScheme`, `SyncPathLabels`, `PushPathLabels` | `fec` / `fec_enable`, `fec_scheme`, `sync_path_labels`, `push_path_labels` |
 
-`mode` (`"client"` or `"server"`) exists only in JSON. Without it, `listen` implies server mode; an explicit `mode` always wins. `path_policy` (server-side persisted per-path weights) and `reorder_rules` are JSON-only arrays.
+`mode` (`"client"` or `"server"`) exists only in JSON. Without it, `listen` implies server mode; an explicit `mode` always wins. `path_policy` (server-side persisted per-path weights), `user_routes` and `reorder_rules` are JSON-only arrays.
+
+`user_routes` (server only) routes a prefix to a user's tunnel, for a router whose LAN goes through the tunnel without NAT (with `RoutedLan` on that client): `"user_routes": [{"user": "alice", "prefix": "192.168.1.0/24"}]`. The server takes that source from the user's sessions and sends packets for the prefix to the session that last sent from it. Two users may route the same prefix, for two routers that share a LAN: it follows the one that sent from it last. A prefix shorter than /8 (IPv4) or /16 (IPv6), or one that overlaps the tunnel subnet, is ignored with a warning. The control API's `set_user_routes` changes them at runtime.
 
 ## MTU Guidelines
 
@@ -578,7 +581,7 @@ With `PMTUD = true` on both ends, mqvpn finds the packet size the path carries i
 - If the path is smaller than that, mqvpn goes down to QUIC's minimum packet size (1200 bytes) and searches up from there, so an IPv4-only tunnel keeps working with a TUN MTU below 1280. A tunnel that carries IPv6 cannot: the client closes the connection with an error saying IPv6 needs an inner MTU of 1280.
 - Larger probe packets are sent at increasing sizes. A probe that gets through raises the packet size; a lost one only means it does not fit, and does not slow the connection down. The search takes a few round trips per size tried and stops within 4 bytes of the largest size that fits, at most the `PathMTU` size if one is set, or 1436 bytes (TUN MTU 1418).
 - The UDP sockets send with the Don't Fragment bit set, so packets are never fragmented on the way. Discovery does not need ICMP: it works on networks that filter it.
-- If the path gets smaller during a connection, larger packets stop arriving while smaller ones still do. mqvpn checks with a few probes at the current size, and if they are lost too, goes back to the start size within a few round trips (about a second on a 100 ms path) and searches again. Lost data sent at the old size is resent in packets that fit.
+- If the path gets smaller during a connection, larger packets stop arriving while smaller ones still do. mqvpn checks with a few probes at the current size, and if they are lost too, goes back to the start size within a few round trips (about a second on a 100 ms path) and searches again. Lost QUIC stream data, including TCP boost traffic, is resent in packets that fit. Lost CONNECT-IP datagrams are not resent by QUIC: recovery is left to the protocol inside the tunnel.
 - Ten minutes after a search ends below the limit, a new one starts from the top, in case the path got larger.
 
 The client's TUN MTU follows the discovered size, down as well as up. The server keeps its TUN MTU and answers packets that are too large for one client with ICMP Packet Too Big carrying that client's size.

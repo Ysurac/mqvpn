@@ -25,7 +25,7 @@ class MqvpnPollerTest {
     private fun poller(
         waiter: ParkWaiter = ParkWaiter(),
         tickFn: () -> Int = { 0 },
-        interestFn: () -> IntArray = { intArrayOf(10, 0, 0) },
+        interestFn: () -> IntArray = { intArrayOf(10, 0) },
         onBadFd: (Long) -> Unit = {},
     ) = MqvpnPoller(waiter, tickFn = tickFn, interestFn = interestFn, onBadFd = onBadFd)
 
@@ -62,7 +62,7 @@ class MqvpnPollerTest {
         val latch = CountDownLatch(5)
         val p = poller(
             tickFn = { synchronized(tickThreads) { tickThreads.add(Thread.currentThread().id) }; latch.countDown(); 0 },
-            interestFn = { intArrayOf(30, 0, 0) }, // short waits: several timed-out waits
+            interestFn = { intArrayOf(30, 0) }, // short waits: several timed-out waits
         )
         p.start()
         val taskThread = withTimeout(5_000) { p.call { Thread.currentThread().id } }
@@ -95,7 +95,7 @@ class MqvpnPollerTest {
     @Test
     fun `idle extends sleep interval`() {
         val tickCount = AtomicInteger(0)
-        val p = poller(tickFn = { tickCount.incrementAndGet(); 0 }, interestFn = { intArrayOf(25_000, 0, 1) })
+        val p = poller(tickFn = { tickCount.incrementAndGet(); 0 }, interestFn = { intArrayOf(25_000, 1) })
         p.start()
 
         Thread.sleep(300)
@@ -106,8 +106,21 @@ class MqvpnPollerTest {
     }
 
     @Test
+    fun `idle caps the wait at 25 s, a busy client's timer is kept`() {
+        for ((idle, expected) in listOf(1 to 25_000, 0 to 60_000)) {
+            val waiter = ParkWaiter()
+            val p = poller(waiter, interestFn = { intArrayOf(60_000, idle) })
+            p.start()
+            val deadline = System.currentTimeMillis() + 5_000
+            while (waiter.lastTimeoutMs < 0 && System.currentTimeMillis() < deadline) Thread.sleep(5)
+            assertEquals("isIdle=$idle", expected, waiter.lastTimeoutMs)
+            p.stop()
+        }
+    }
+
+    @Test
     fun `wakeup interrupts sleep`() = runBlocking {
-        val p = poller(interestFn = { intArrayOf(10_000, 0, 0) }) // 10 s wait
+        val p = poller(interestFn = { intArrayOf(10_000, 0) }) // 10 s wait
         p.start()
         Thread.sleep(200) // let the loop enter the long wait
 
@@ -123,7 +136,7 @@ class MqvpnPollerTest {
     @Test
     fun `lost wake - a task enqueued before the loop waits still runs promptly`() {
         val ran = CountDownLatch(1)
-        val p = poller(interestFn = { intArrayOf(10_000, 0, 0) })
+        val p = poller(interestFn = { intArrayOf(10_000, 0) })
         p.start()
         p.enqueue { ran.countDown() } // may land before the first wait
         assertTrue("task must not wait for the 10 s timer", ran.await(2, TimeUnit.SECONDS))
@@ -135,7 +148,7 @@ class MqvpnPollerTest {
         val waiter = ParkWaiter()
         val badFds = AtomicInteger(0)
         val ticks = AtomicInteger(0)
-        val p = poller(waiter, tickFn = { ticks.incrementAndGet(); 0 }, interestFn = { intArrayOf(10_000, 0, 0) }, onBadFd = { badFds.incrementAndGet() })
+        val p = poller(waiter, tickFn = { ticks.incrementAndGet(); 0 }, interestFn = { intArrayOf(10_000, 0) }, onBadFd = { badFds.incrementAndGet() })
         p.start()
         Thread.sleep(100)
         val before = waiter.awaitCount
@@ -151,7 +164,7 @@ class MqvpnPollerTest {
     fun `stop runs queued tasks then the finalizer last and closes the waiter on the poller thread`() {
         val waiter = ParkWaiter()
         val order = mutableListOf<String>()
-        val p = poller(waiter, interestFn = { intArrayOf(10_000, 0, 0) })
+        val p = poller(waiter, interestFn = { intArrayOf(10_000, 0) })
         p.start()
         Thread.sleep(100)
         p.enqueue { synchronized(order) { order.add("task") } }
@@ -169,7 +182,7 @@ class MqvpnPollerTest {
     @Test
     fun `a throwing finalizer still stops accepting and closes the waiter`() {
         val waiter = ParkWaiter()
-        val p = poller(waiter, interestFn = { intArrayOf(10_000, 0, 0) })
+        val p = poller(waiter, interestFn = { intArrayOf(10_000, 0) })
         p.start()
         Thread.sleep(50)
         p.stop { throw RuntimeException("cleanup failed") }
@@ -218,7 +231,7 @@ class MqvpnPollerTest {
     @Test
     fun `enqueue racing stop - nothing runs after the finalizer and nothing hangs`() {
         val waiter = ParkWaiter()
-        val p = poller(waiter, interestFn = { intArrayOf(10_000, 0, 0) })
+        val p = poller(waiter, interestFn = { intArrayOf(10_000, 0) })
         p.start()
         val finalized = AtomicBoolean(false)
         val ranAfterFinalizer = AtomicInteger(0)
@@ -307,7 +320,7 @@ class MqvpnPollerTest {
         val seen = mutableListOf<Long>()
         val seenOn = AtomicLong(0)
         val latch = CountDownLatch(1)
-        val p = poller(waiter, interestFn = { intArrayOf(10_000, 0, 0) }, onBadFd = { h ->
+        val p = poller(waiter, interestFn = { intArrayOf(10_000, 0) }, onBadFd = { h ->
             synchronized(seen) { seen.add(h) }
             seenOn.set(Thread.currentThread().id)
             latch.countDown()
