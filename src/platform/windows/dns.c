@@ -40,13 +40,15 @@ typedef struct _DNS_INTERFACE_SETTINGS {
 } DNS_INTERFACE_SETTINGS;
 
 #    define DNS_INTERFACE_SETTINGS_VERSION1 1
-#    define DNS_SETTING_NAMESERVER          0x0004
+#    define DNS_SETTING_NAMESERVER          0x0002 /* 0x0004 is the search list */
 #  endif
 
-typedef DWORD(WINAPI *SetInterfaceDnsSettings_fn)(REFGUID InterfaceGuid,
+/* The GUID goes by value, as netioapi.h declares it: x64 passes a 16-byte
+ * struct by reference either way, arm64 passes it in two registers. */
+typedef DWORD(WINAPI *SetInterfaceDnsSettings_fn)(GUID Interface,
                                                   const DNS_INTERFACE_SETTINGS *Settings);
 
-typedef DWORD(WINAPI *GetInterfaceDnsSettings_fn)(REFGUID InterfaceGuid,
+typedef DWORD(WINAPI *GetInterfaceDnsSettings_fn)(GUID Interface,
                                                   DNS_INTERFACE_SETTINGS *Settings);
 
 static SetInterfaceDnsSettings_fn pSetInterfaceDnsSettings = NULL;
@@ -98,12 +100,14 @@ run_netsh(const WCHAR *args)
     return (exit_code == 0) ? 0 : -1;
 }
 
-/* Fallback: use netsh to set DNS (via CreateProcessW, no shell) */
+/* Fallback: use netsh to set DNS (via CreateProcessW, no shell). adapter_name
+ * is UTF-8; the command stays UTF-16 from here on. */
 static int
 set_dns_netsh(const char *adapter_name, const char **servers, int n)
 {
-    WCHAR wname[256], waddr[64], args[512];
-    MultiByteToWideChar(CP_ACP, 0, adapter_name, -1, wname, 256);
+    WCHAR wname[IF_MAX_STRING_SIZE + 1], waddr[64], args[512];
+    if (mgmt_win_utf8_to_wide(adapter_name, wname, sizeof(wname) / sizeof(wname[0])) < 0)
+        return -1;
 
     /* Set primary DNS */
     MultiByteToWideChar(CP_ACP, 0, servers[0], -1, waddr, 64);
@@ -129,8 +133,9 @@ set_dns_netsh(const char *adapter_name, const char **servers, int n)
 static void
 clear_dns_netsh(const char *adapter_name)
 {
-    WCHAR wname[256], args[512];
-    MultiByteToWideChar(CP_ACP, 0, adapter_name, -1, wname, 256);
+    WCHAR wname[IF_MAX_STRING_SIZE + 1], args[512];
+    if (mgmt_win_utf8_to_wide(adapter_name, wname, sizeof(wname) / sizeof(wname[0])) < 0)
+        return;
     _snwprintf(args, 512, L"interface ip set dnsservers \"%s\" dhcp", wname);
     run_netsh(args);
 }
@@ -437,7 +442,7 @@ win_setup_dns(platform_win_ctx_t *p)
         settings.Flags = DNS_SETTING_NAMESERVER;
         settings.NameServer = ns;
 
-        err = pSetInterfaceDnsSettings(&if_guid, &settings);
+        err = pSetInterfaceDnsSettings(if_guid, &settings);
         if (err != NO_ERROR) {
             LOG_WRN("SetInterfaceDnsSettings: error %lu, trying netsh", err);
             goto fallback;
@@ -481,7 +486,7 @@ win_cleanup_dns(platform_win_ctx_t *p)
             settings.Flags = DNS_SETTING_NAMESERVER;
             settings.NameServer = L"";
 
-            pSetInterfaceDnsSettings(&if_guid, &settings);
+            pSetInterfaceDnsSettings(if_guid, &settings);
         }
     } else if (p->dns_method == WIN_DNS_METHOD_NETSH) {
         clear_dns_netsh(p->tun.name);

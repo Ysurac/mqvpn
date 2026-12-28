@@ -125,7 +125,7 @@ udp_tx_sends: 65
 udp_tx_datagrams: 84
 ```
 
-`rx_bytes` と `tx_bytes` は受信・送信したバイト数です。`dgram_*` は、送信・受信・損失・確認応答されたデータグラムの数です。`srtt_ms` は接続全体の往復時間です。`mqvpnctl stats hybrid` は[ハイブリッドモード](./hybrid-mode)のカウンター、`mqvpnctl stats reorder` は並べ替えバッファのカウンターを表示します。その機能で通信がなければ、どちらも 0 です。
+`rx_bytes` と `tx_bytes` は受信・送信したバイト数です。`dgram_*` は、送信・受信・損失・確認応答されたデータグラムの数です。`srtt_ms` は接続全体の往復時間です。`mqvpnctl stats hybrid` は[TCP boost](./hybrid-mode) のカウンター、`mqvpnctl stats reorder` は並べ替えバッファのカウンターを表示します。その機能で通信がなければ、どちらも 0 です。
 
 ### `mqvpnctl events`
 
@@ -145,7 +145,7 @@ $ mqvpnctl events
 2026-12-04T15:39:56.031Z info path.active Path state changed to active (wlan0)
 ```
 
-各行には、時刻（UTC）、重要度（`info`、`warning`、`error`）、イベントの種類、短い説明が並びます。パスのイベントは、行の最後にネットワークインターフェースをかっこで示します。パスの準備中に `path.adding` が複数回出ることがあります。
+各行には、時刻（UTC）、重要度（`info`、`warning`、`error`）、イベントの種類、短い説明が並びます。接続に失敗した理由のように、イベントに理由があるときは、説明の後にコロンと理由が続きます（例: `Path did not come up: no answer from the server on this path`）。パスのイベントは、行の最後にネットワークインターフェースをかっこで示します。パスの準備中に `path.adding` が複数回出ることがあります。
 
 イベントの種類:
 
@@ -154,7 +154,7 @@ $ mqvpnctl events
 | `client.started` | クライアントが起動した。 |
 | `session.connecting` … `session.closed` | 接続状態が変わった。`session.` の後の語が新しい状態で、`mqvpnctl status` の `State` 行と同じ語です。 |
 | `session.reconnect_scheduled` | 接続できなかった、または接続が切れたため、クライアントが再接続の時刻を決めた。 |
-| `path.adding` … `path.closed` | パスが変わった。`path.` の後の語が新しい状態で、`mqvpnctl status` の `STATE` 列と同じ語です。 |
+| `path.adding` … `path.closed` | パスが変わった。または、接続の試みが失敗し、パスがつながらなかった。`path.` の後の語はパスの状態で、`mqvpnctl status` の `STATE` 列と同じ語です。 |
 
 オプション:
 
@@ -200,7 +200,7 @@ State: connected
 
 ## スクリプトから使う
 
-`--json` を付けると、結果を 1 行の JSON で出力します。項目名は[クライアント管理 API リファレンス](https://github.com/mp0rta/mqvpn/blob/main/docs/client-mgmt-api.md)にあります（英語）。
+`--json` を付けると、結果を 1 行の JSON で出力します。項目名は[クライアント管理 API リファレンス](https://github.com/mqvpn/mqvpn/blob/main/docs/client-mgmt-api.md)にあります（英語）。
 
 ```
 $ mqvpnctl stats --json

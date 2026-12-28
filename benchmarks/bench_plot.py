@@ -46,6 +46,7 @@ def plot_failover(data, output_path):
     fault_inject = data['fault_inject_sec']
     fault_recover = data['fault_recover_sec']
     pre_fault_avg = data.get('pre_fault_avg_mbps', 0)
+    fault_path = data.get('fault_path') or 'A'
 
     # --- Compute failover & recovery metrics ---
     # Failover: check for zero-throughput intervals after fault inject
@@ -70,11 +71,11 @@ def plot_failover(data, output_path):
 
     # Fault injection / recovery vertical lines
     ax.axvline(x=fault_inject, color=COLOR_RED, linestyle='--', linewidth=1.5,
-               alpha=0.8, label=f'Path A down (t={fault_inject}s)')
+               alpha=0.8, label=f'Path {fault_path} down (t={fault_inject}s)')
     ax.axvline(x=fault_recover, color=COLOR_RED, linestyle=':', linewidth=1.5,
-               alpha=0.8, label=f'Path A restored (t={fault_recover}s)')
+               alpha=0.8, label=f'Path {fault_path} restored (t={fault_recover}s)')
 
-    # Degraded band (path A down, traffic on path B only)
+    # Degraded band (one path down, traffic on the other only)
     ax.axvspan(fault_inject, fault_recover, alpha=0.08, color=COLOR_ORANGE,
                label='Degraded (single path)')
 
@@ -82,7 +83,7 @@ def plot_failover(data, output_path):
     if recovery_time is not None:
         recovery_end = fault_recover + recovery_time
         ax.axvspan(fault_recover, recovery_end, alpha=0.10, color='#22aa44',
-                   label=f'Recovery: {recovery_time:.0f}s')
+                   label=f'Recovery: {recovery_time:.1f}s')
 
     # Failover annotation
     if has_outage:
@@ -201,6 +202,26 @@ def plot_aggregate(data, output_path):
     print(f'  Saved: {output_path}')
 
 
+def pair_label(data):
+    """The two paths of an aggregate result, e.g. '2×100 Mbit / 25 ms'."""
+    a, b = data['netem']['path_a'], data['netem']['path_b']
+    one = lambda p: f"{p['rate_mbit']} Mbit / {p['one_way_delay_ms']} ms"
+    return f'2×{one(a)}' if one(a) == one(b) else f'{one(a)} + {one(b)}'
+
+
+ERROR_KW = dict(ecolor='#222', elinewidth=1.0, capsize=3)
+
+
+def run_spread(results, key):
+    """Whiskers of a bar series, lowest to highest run. None for one run a point."""
+    runs = [r.get(f'{key}_runs') for r in results]
+    if not all(runs):
+        return None
+    means = [r[f'{key}_mbps'] for r in results]
+    return [[m - min(v) for m, v in zip(means, runs)],
+            [max(v) - m for m, v in zip(means, runs)]]
+
+
 def plot_aggregate_compare(datasets, output_path):
     """Plot comparison of multiple aggregate results (e.g. WLB vs MinRTT)."""
     plt.style.use('default')
@@ -220,12 +241,14 @@ def plot_aggregate_compare(datasets, output_path):
     # Single-path baseline (from last dataset)
     single = [r['single_path_mbps'] for r in datasets[-1]['results']]
     offset = -(n_datasets) / 2 * bar_width
+    spread = run_spread(datasets[-1]['results'], 'single_path')
     bars_s = ax.bar([p + offset for p in x_pos], single, bar_width,
-                    label='Single-path', color=COLOR_GRAY, alpha=0.7)
-    for bar in bars_s:
+                    label='Single-path', color=COLOR_GRAY, alpha=0.7,
+                    yerr=spread, error_kw=ERROR_KW)
+    for bar, top in zip(bars_s, spread[1] if spread else [0] * len(single)):
         height = bar.get_height()
         if height > 0:
-            ax.text(bar.get_x() + bar.get_width() / 2, height + 2,
+            ax.text(bar.get_x() + bar.get_width() / 2, height + top + 2,
                     f'{height:.0f}', ha='center', va='bottom',
                     fontsize=7, color='black')
 
@@ -235,12 +258,14 @@ def plot_aggregate_compare(datasets, output_path):
         multi = [r['multipath_mbps'] for r in data['results']]
         offset = (-(n_datasets) / 2 + (i + 1)) * bar_width
         color = multipath_colors[i % len(multipath_colors)]
+        spread = run_spread(data['results'], 'multipath')
         bars = ax.bar([p + offset for p in x_pos], multi, bar_width,
-                      label=f'Multipath ({sched})', color=color, alpha=0.85)
-        for bar in bars:
+                      label=f'Multipath ({sched})', color=color, alpha=0.85,
+                      yerr=spread, error_kw=ERROR_KW)
+        for bar, top in zip(bars, spread[1] if spread else [0] * len(multi)):
             height = bar.get_height()
             if height > 0:
-                ax.text(bar.get_x() + bar.get_width() / 2, height + 2,
+                ax.text(bar.get_x() + bar.get_width() / 2, height + top + 2,
                         f'{height:.0f}', ha='center', va='bottom',
                         fontsize=7, color='black')
 
@@ -255,8 +280,8 @@ def plot_aggregate_compare(datasets, output_path):
     sched_names = [d.get('scheduler', '?') for d in reversed(datasets)]
     ax.set_xlabel('iperf3 Parallel Streams (-P)', fontsize=12, color='black')
     ax.set_ylabel('Throughput (Mbps)', fontsize=12, color='black')
-    ax.set_title(f'Bandwidth Aggregation — {" vs ".join(sched_names)} ({env})',
-                 fontsize=14, color='black')
+    ax.set_title(f'Bandwidth Aggregation — {" vs ".join(sched_names)}, '
+                 f'{pair_label(base)} ({env})', fontsize=13, color='black')
     ax.set_xticks(x_pos)
     ax.set_xticklabels([str(s) for s in streams])
     ax.tick_params(colors='black')
@@ -437,8 +462,9 @@ def main():
             os.makedirs(DOCS_DIR, exist_ok=True)
             env = datasets[0].get('env', 'unknown')
             sched_names = [d.get('scheduler', 'unknown') for d in reversed(datasets)]
+            sym = '_sym' if pair_label(datasets[0]).startswith('2×') else ''
             output_path = os.path.join(DOCS_DIR,
-                f'aggregate_compare_{"_vs_".join(sched_names)}_{env}.png')
+                f'aggregate_compare_{"_vs_".join(sched_names)}_{env}{sym}.png')
             print(f'Comparing: {" vs ".join(sched_names)}')
             plot_aggregate_compare(datasets, output_path)
             return
