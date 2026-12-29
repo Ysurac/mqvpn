@@ -512,6 +512,8 @@ platform_set_path_dscp_mask(platform_ctx_t *p, const char *iface, uint64_t dscp_
 
 /* ── Pull in the implementation under test ──────────────────────────────── */
 #include "../src/platform/linux/control_socket.c"
+/* After the implementation, so exact_shapes fails if it stops including this itself. */
+#include <xquic/xquic.h>
 
 /* ── Test infrastructure ─────────────────────────────────────────────────── */
 static int g_run = 0;

@@ -1566,6 +1566,7 @@ if(BUILD_TESTING)
     if(Libevent_FOUND OR EVENT_LIB)
         add_executable(test_control_socket tests/test_control_socket.c src/reorder_rx.c src/json_stats.c third_party/yyjson/yyjson.c)
         target_include_directories(test_control_socket PRIVATE
+            ${XQUIC_INCLUDE_DIR}
             ${CMAKE_SOURCE_DIR}/src
             ${CMAKE_SOURCE_DIR}/src/platform/linux
             ${CMAKE_SOURCE_DIR}/src/platform/posix
