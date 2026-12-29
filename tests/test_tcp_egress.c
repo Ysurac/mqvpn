@@ -3573,24 +3573,29 @@ TEST(mqvpn_tcp_rejected_request_body_is_discarded)
     int never = 0;
     harness_pump(&h, &never, 300);
 
-    long long before = test_heap_in_use();
-    for (int i = 0; i < 4; i++)
-        ASSERT_EQ(probe_send_body_retry(&h, &h.probe, junk, sizeof(junk), 2000), 0);
     /* The heap counts both engines: until the server has read and ACKed the
      * last bytes, the probe still holds them. Pump until it is back near the
      * baseline, on real time (harness_pump's budget can run ahead of it on a
-     * loaded runner); a server that keeps the body never gets there. */
-    long long after = test_heap_in_use();
-    uint64_t settle_start_us = test_now_us();
-    while (before >= 0 && after - before > (1 << 20) &&
-           test_now_us() - settle_start_us < 5000000ull) {
-        harness_pump(&h, &never, 20);
-        after = test_heap_in_use();
+     * loaded runner). xquic also never frees sent-packet buffers, so a new
+     * in-flight peak raises the heap for good, but only once: measure again
+     * from the new level. A server that keeps the body grows every round. */
+    long long growth = 0;
+    for (int round = 0; round < 3; round++) {
+        long long before = test_heap_in_use();
+        for (int i = 0; i < 4; i++)
+            ASSERT_EQ(probe_send_body_retry(&h, &h.probe, junk, sizeof(junk), 2000), 0);
+        growth = test_heap_in_use() - before;
+        uint64_t settle_start_us = test_now_us();
+        while (growth > (1 << 20) && test_now_us() - settle_start_us < 5000000ull) {
+            harness_pump(&h, &never, 20);
+            growth = test_heap_in_use() - before;
+        }
+        if (growth <= (1 << 20)) break;
     }
-    if (before >= 0 && after - before > (1 << 20)) {
+    if (growth > (1 << 20)) {
         printf("FAIL\n    %s:%d: heap grew by %lld bytes while streaming 4 MiB into "
                "a rejected request\n",
-               __FILE__, __LINE__, after - before);
+               __FILE__, __LINE__, growth);
         exit(1);
     }
     ASSERT_EQ(harness_global_flow_count(&h), 0);
