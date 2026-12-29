@@ -116,8 +116,8 @@ static int g_set_routes_rc = MQVPN_OK;
 static int g_set_routes_n = -1;
 static char g_set_routes_last[64];
 int
-mqvpn_server_set_user_routes(mqvpn_server_t *s, const char *n, const char *const *prefixes,
-                             int count)
+mqvpn_server_set_user_routes(mqvpn_server_t *s, const char *n,
+                             const char *const *prefixes, int count)
 {
     (void)s;
     (void)n;
@@ -830,8 +830,8 @@ TEST(set_user_routes_success)
 TEST(set_user_routes_empty_clears)
 {
     char resp[256];
-    call_dispatch("{\"cmd\":\"set_user_routes\",\"name\":\"alice\",\"routes\":[]}",
-                  resp, sizeof(resp));
+    call_dispatch("{\"cmd\":\"set_user_routes\",\"name\":\"alice\",\"routes\":[]}", resp,
+                  sizeof(resp));
     ASSERT_STR_EQ(resp, "{\"ok\":true}");
     ASSERT_TRUE(g_set_routes_n == 0);
 }

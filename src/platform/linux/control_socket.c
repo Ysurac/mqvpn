@@ -82,7 +82,7 @@
 #include "log.h"
 
 #include <event2/event.h>
-#include <xquic/xquic.h> /* for XQC_ENABLE_* compile-time defines */
+#include <xquic/xquic.h>    /* for XQC_ENABLE_* compile-time defines */
 #include "mqvpn_internal.h" /* the server's internal stats getters and labels */
 
 #include <stdlib.h>

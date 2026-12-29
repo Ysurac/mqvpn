@@ -76,7 +76,7 @@ mqvpn_prefix_parse(const char *s, mqvpn_prefix_t *out)
         return -1;
     out->plen = plen;
     for (int bit = plen; bit < max; bit++)
-        out->addr[bit / 8] &= (uint8_t)~(0x80u >> (bit % 8));
+        out->addr[bit / 8] &= (uint8_t) ~(0x80u >> (bit % 8));
     return 0;
 }
 
