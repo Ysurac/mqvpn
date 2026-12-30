@@ -46,7 +46,7 @@ jobs:
     timeout-minutes: 5
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         # No submodules needed: yyjson is vendored in-tree, not a submodule
 
       # Direct compilation — avoids the full cmake configure (which needs xquic).
