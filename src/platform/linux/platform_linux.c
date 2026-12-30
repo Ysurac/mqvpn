@@ -749,6 +749,8 @@ platform_add_path(platform_ctx_t *p, const char *iface, int backup)
 
     if (!attach_extra_path(p, iface, backup ? MQVPN_PATH_FLAG_BACKUP : 0)) return -1;
     LOG_INF("path added: %s", iface);
+    mqvpn_client_tick(p->client);
+    schedule_next_tick(p);
     return 0;
 }
 

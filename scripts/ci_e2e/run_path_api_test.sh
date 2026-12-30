@@ -7,6 +7,7 @@
 #   2. Keep the tunnel alive after the initial path is removed — Bug 2 fix
 #      in tick_reconnect() which now rotates away from the dead path.
 #   3. list_paths control API command returns correct data.
+#   4. Come up at once on an idle tunnel: add_path itself wakes the client.
 #
 # Topology (triple-path, single-server):
 #   vpn-client                    vpn-server
@@ -94,6 +95,13 @@ wait_for_log() {
         elapsed=$((elapsed + 1))
     done
     return 1
+}
+
+# Time in ms of the first client log line that matches $1; fails if none does.
+log_ms() {
+    local line
+    line=$(grep -m 1 -E "$1" "${WORK_DIR}/client.log") || return 1
+    date -d "${line%% *}" +%s%3N
 }
 
 # Send a JSON command to the client control socket; print the response.
@@ -261,6 +269,9 @@ echo "OK: control socket ready"
 
 echo ""
 echo "=== Phase 2: add secondary paths via control API ==="
+# Let the last ping's ACK timers run out. From then on, an idle client wakes
+# only for its 3 s path recovery timer, due about 0.8 s from here.
+sleep 0.2
 if ! ctrl_ok '{"cmd":"add_path","iface":"veth-b0"}'; then
     echo "FAIL: add_path command rejected"
     dump_logs; exit 1
@@ -296,6 +307,15 @@ if ! wait_for_log "${WORK_DIR}/client.log" "path.*activated.*veth-c0|activated.*
     fi
 fi
 echo "OK: path C is active (not stuck PENDING)"
+
+for IFACE in veth-b0 veth-c0; do
+    ADDED=$(log_ms "path added: ${IFACE}\$")
+    if ! UP=$(log_ms "activated: .* iface=${IFACE} ") || [ $((UP - ADDED)) -gt 500 ]; then
+        echo "FAIL: ${IFACE} did not come up within 500 ms of add_path"
+        dump_logs; exit 1
+    fi
+    echo "OK: ${IFACE} came up $((UP - ADDED)) ms after add_path"
+done
 
 if ip netns exec "$NS_CLIENT" ping -c 3 -W 2 "$TUNNEL_IP" >/dev/null 2>&1; then
     echo "OK: tunnel ping works with primary + secondary paths"
