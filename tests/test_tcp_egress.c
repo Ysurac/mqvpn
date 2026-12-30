@@ -814,6 +814,7 @@ struct harness {
                                * ever answered (keeps an H3 stream from ever
                                * finishing its close). */
     int egress_registers;     /* egress_fd_register callback invocations */
+    int egress_rearms;        /* registrations that turned read interest back on */
     int freeze_egress;        /* 1: harness_pump dispatches no egress fd events,
                                * so a connect-tcp flow stays CONNECTING even
                                * once its loopback connect() has completed. */
@@ -842,6 +843,7 @@ harness_egress_fd_register(int fd, int want_read, int want_write, void *fd_ctx,
     h->egress_registers++;
     for (int i = 0; i < HARNESS_MAX_EGRESS_FDS; i++) {
         if (h->egress_fds[i].active && h->egress_fds[i].fd == fd) {
+            if (want_read && !h->egress_fds[i].want_read) h->egress_rearms++;
             h->egress_fds[i].fd_ctx = fd_ctx;
             h->egress_fds[i].want_read = want_read;
             h->egress_fds[i].want_write = want_write;
@@ -3253,10 +3255,13 @@ TEST(mqvpn_tcp_downlink_stalled_probe_resumes)
     uint8_t chunk[65536];
 
     /* A sustained stall: read interest off for 500 ms straight while the
-     * destination's send() is blocked (a momentarily full send queue turns
-     * interest back on; exhausted flow-control credit does not). */
-    uint64_t t0 = test_now_us(), off_since = 0;
-    int stalled = 0, dst_blocked = 0;
+     * destination's send() is blocked. A momentarily full send queue turns
+     * interest back on, often only within one pump, so a re-arm restarts the
+     * 500 ms; exhausted flow-control credit leaves interest off. A slow build
+     * takes long to fill the stream window, so the deadline restarts while
+     * the destination's bytes go out. */
+    uint64_t t0 = test_now_us(), off_since = 0, last_sent = 0;
+    int stalled = 0, dst_blocked = 0, rearms = h.egress_rearms;
     while (!stalled && test_now_us() - t0 < 10000000ull) {
         dst_blocked = 0;
         while (sent < total) {
@@ -3273,14 +3278,19 @@ TEST(mqvpn_tcp_downlink_stalled_probe_resumes)
             dst_blocked = 1;
             break;
         }
+        if (sent != last_sent) {
+            last_sent = sent;
+            t0 = test_now_us();
+        }
         bp_pump(&h, &sink, 2);
         const harness_egress_fd_t *slot = bp_egress_slot(&h);
-        if (slot && !slot->want_read) {
+        if (slot && !slot->want_read && h.egress_rearms == rearms) {
             if (!off_since) off_since = test_now_us();
             if (dst_blocked && test_now_us() - off_since >= 500000ull) stalled = 1;
         } else {
             off_since = 0;
         }
+        rearms = h.egress_rearms;
     }
     ASSERT_EQ(stalled, 1);
     ASSERT_EQ(r.body_rcvd, 0);
