@@ -1,0 +1,5 @@
+# libxquic.so is private to libmqvpn.so.4 and has no SONAME version: xquic
+# and mqvpn ship as a pinned pair (docs/design-decisions.md §13). No package
+# ships a link to build against it.
+libmqvpn4: shared-library-lacks-version usr/lib/libxquic.so libxquic.so
+libmqvpn4: lacks-unversioned-link-to-shared-library example: usr/lib/libxquic.so [usr/lib/libxquic.so]

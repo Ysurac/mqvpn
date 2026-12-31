@@ -1,0 +1,15 @@
+# /etc/mqvpn holds PSKs and TLS private keys, so it is 0750 (debian/rules,
+# debian/mqvpn.postinst).
+mqvpn: non-standard-dir-perm 0750 != 0755 [etc/mqvpn/]
+
+# The prerm stops and disables the services itself, the same way with every
+# debhelper: the one of Ubuntu 22.04 does not see the units in
+# usr/lib/systemd/system (debian/rules), and deb-systemd-helper does not track
+# the mqvpn-client@ instances that the admin enabled.
+mqvpn: maintainer-script-calls-systemctl [prerm:*]
+
+# mqvpn and mqvpnctl print their usage with --help, and the user guide on
+# https://docs.mqvpn.org/ documents the three programs.
+mqvpn: no-manual-page [usr/bin/mqvpn]
+mqvpn: no-manual-page [usr/bin/mqvpnctl]
+mqvpn: no-manual-page [usr/bin/mqvpn-server-info]
